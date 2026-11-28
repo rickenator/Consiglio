@@ -28,6 +28,8 @@ add_library(HermesAcp STATIC
     src/hermesremote.h
     src/hostmanager.cpp
     src/hostmanager.h
+    src/localmodel.cpp
+    src/localmodel.h
     src/appsandbox.cpp
     src/appsandbox.h
     src/sessioncatalog.cpp
@@ -183,6 +185,10 @@ add_executable(test_sessionmetrics tests/test_sessionmetrics.cpp)
 target_link_libraries(test_sessionmetrics PRIVATE Qt5::Test HermesUi)
 add_test(NAME SessionMetricsTests COMMAND test_sessionmetrics)
 set_tests_properties(SessionMetricsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_localmodel tests/test_localmodel.cpp)
+target_link_libraries(test_localmodel PRIVATE Qt5::Test HermesAcp)
+add_test(NAME LocalModelTests COMMAND test_localmodel)
 
 add_executable(test_hostmanager tests/test_hostmanager.cpp)
 target_link_libraries(test_hostmanager PRIVATE Qt5::Test HermesAcp)

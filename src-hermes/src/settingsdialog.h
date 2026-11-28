@@ -28,6 +28,7 @@ namespace ui { class Spinner; class StatusDot; }
 //   Hermes Agent   connection, version, executable, restart, updates,
 //                  provider setup, doctor
 //   Connection     which host runs Hermes: this machine, or a saved SSH host
+//   Local model    a small llama.cpp model, so the chain works with no LLM
 //   Configuration  `hermes config show`, rendered; set a value; open the file
 //   Shortcuts      every keyboard shortcut
 class SettingsDialog : public QDialog {
@@ -54,12 +55,15 @@ private:
     QWidget *buildSession();
     QWidget *buildAgent();
     QWidget *buildConnection();
+    QWidget *buildLocalModel();
     QWidget *buildConfig();
     QWidget *buildShortcuts();
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
     void refreshAgent();
     void testConnection();
+    void refreshLocalModel();
+    void runLocalModelAction(const QString &action);
     void runToOutput(const QString &title, const QStringList &args, int timeoutMs = 120000,
                      std::function<void(int)> after = {});
     void renderConfig(const QString &output);
@@ -92,6 +96,17 @@ private:
     QLineEdit *m_remoteLauncher = nullptr;
     QLabel *m_remoteResult = nullptr;
     ui::Spinner *m_remoteSpinner = nullptr;
+
+    // Local model
+    QLabel *m_lmServer = nullptr;
+    QLabel *m_lmModel = nullptr;
+    QLabel *m_lmService = nullptr;
+    QLabel *m_lmProgress = nullptr;
+    QPushButton *m_lmInstall = nullptr;
+    QPushButton *m_lmStart = nullptr;
+    QPushButton *m_lmStop = nullptr;
+    QPushButton *m_lmUse = nullptr;
+    QPushButton *m_lmRemove = nullptr;
 
     // Agent
     ui::StatusDot *m_agentDot = nullptr;

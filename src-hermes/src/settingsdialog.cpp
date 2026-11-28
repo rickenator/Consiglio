@@ -5,11 +5,14 @@
 #include "hermescli.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
+#include "localmodel.h"
 #include "hermessetupdialog.h"
 #include "theme.h"
 #include "uiutil.h"
 
+#include <QPointer>
 #include <QProcess>
+#include <thread>
 #include <QTimer>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -135,6 +138,7 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         {"session", "sliders-horizontal", tr("Session"), &SettingsDialog::buildSession},
         {"agent", "bot", tr("Hermes Agent"), &SettingsDialog::buildAgent},
         {"connection", "network", tr("Connection"), &SettingsDialog::buildConnection},
+        {"localmodel", "cpu", tr("Local Model"), &SettingsDialog::buildLocalModel},
         {"config", "file-code", tr("Configuration"), &SettingsDialog::buildConfig},
         {"shortcuts", "keyboard", tr("Shortcuts"), &SettingsDialog::buildShortcuts},
     };
@@ -884,6 +888,160 @@ void SettingsDialog::testConnection() {
         m_remoteResult->setText(probe.ok ? tr("Found: %1").arg(probe.text())
                                          : tr("Not usable: %1").arg(probe.text()));
     });
+}
+
+// ─── Local model ─────────────────────────────────────────────────────────
+
+QWidget *SettingsDialog::buildLocalModel() {
+    QWidget *w;
+    QVBoxLayout *l;
+    QWidget *pageWidget = page(tr("Local Model"),
+                               tr("A small model, so Consiglio has something to talk to before any "
+                                  "provider is set up. It runs on this machine, on the CPU, and belongs "
+                                  "to you — no account, no keys, no cloud."),
+                               &w, &l);
+
+    QVBoxLayout *cl;
+    auto *status = card(w, &cl);
+    auto row = [&](const QString &name, QLabel **target) {
+        auto *r = new QHBoxLayout();
+        auto *k = new QLabel(name, status);
+        k->setProperty("role", "muted");
+        k->setMinimumWidth(th().px(90));
+        *target = new QLabel(QString(), status);
+        (*target)->setWordWrap(true);
+        (*target)->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        r->addWidget(k);
+        r->addWidget(*target, 1);
+        cl->addLayout(r);
+    };
+    row(tr("Server"), &m_lmServer);
+    cl->addWidget(divider(status));
+    row(tr("Model"), &m_lmModel);
+    cl->addWidget(divider(status));
+    row(tr("Service"), &m_lmService);
+    l->addWidget(status);
+
+    l->addWidget(label(tr("ACTIONS"), "section", w));
+    QVBoxLayout *al;
+    auto *actions = card(w, &al);
+    auto *buttons = new QWidget(actions);
+    auto *flow = new ui::FlowLayout(buttons, th().px(8), th().px(8));
+    flow->setContentsMargins(0, 0, 0, 0);
+    m_lmInstall = button(tr("Install Model…"), "download",
+                         tr("Download llama.cpp and a 0.5B model (about 500 MB, once)"), buttons);
+    m_lmStart = button(tr("Start"), "circle-play", tr("Start the model server"), buttons);
+    m_lmStop = button(tr("Stop"), "circle-pause", tr("Stop the model server"), buttons);
+    m_lmUse = button(tr("Use with Hermes"), "plug",
+                     tr("Point this machine's Hermes at the local endpoint (hermes config set)"), buttons, "primary");
+    m_lmRemove = button(tr("Remove"), "trash-2", tr("Delete the model and the server"), buttons);
+    for (auto *b : {m_lmInstall, m_lmStart, m_lmStop, m_lmUse, m_lmRemove}) flow->addWidget(b);
+    al->addWidget(buttons);
+    m_lmProgress = label(QString(), "faint", actions);
+    m_lmProgress->setWordWrap(true);
+    m_lmProgress->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    al->addWidget(m_lmProgress);
+    l->addWidget(actions);
+
+    l->addWidget(label(tr("Loopback only · writes four model.* settings into Hermes, never a key · "
+                          "serves a 64K window (Hermes's minimum)."),
+                       "faint", w));
+    l->addStretch(1);
+
+    connect(m_lmInstall, &QPushButton::clicked, this, [this]() { runLocalModelAction("install"); });
+    connect(m_lmStart, &QPushButton::clicked, this, [this]() { runLocalModelAction("start"); });
+    connect(m_lmStop, &QPushButton::clicked, this, [this]() { runLocalModelAction("stop"); });
+    connect(m_lmUse, &QPushButton::clicked, this, [this]() { runLocalModelAction("configure"); });
+    connect(m_lmRemove, &QPushButton::clicked, this, [this, w]() {
+        const auto answer = QMessageBox::question(this, tr("Remove the local model"),
+                                                  tr("Delete the downloaded server and model? Hermes keeps its "
+                                                     "settings, so it will report a dead endpoint until you point "
+                                                     "it somewhere else."),
+                                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes) return;
+        LocalModel::remove();
+        refreshLocalModel();
+        m_lmProgress->setText(tr("Removed."));
+        emit connectionChanged();
+    });
+
+    refreshLocalModel();
+    return pageWidget;
+}
+
+void SettingsDialog::refreshLocalModel() {
+    if (!m_lmServer) return;
+    const LocalModelStatus s = LocalModel::status();
+    // File names and sizes on the row; the absolute paths live in the tooltip.
+    // Full paths here wrapped to three lines and pushed the page into a scroll.
+    m_lmServer->setText(s.serverKnown ? tr("llama.cpp %1 — installed here").arg(LocalModel::serverTag())
+                                      : tr("not installed"));
+    m_lmServer->setToolTip(s.serverPath);
+    m_lmModel->setText(s.modelInstalled
+                           ? tr("%1 (q4_k_m, about 470 MB)").arg(LocalModel::modelName())
+                           : tr("%1 — not downloaded (about 470 MB)").arg(LocalModel::modelName()));
+    m_lmModel->setToolTip(LocalModel::modelFile());
+    m_lmService->setText(s.running ? tr("running on %1").arg(LocalModel::baseUrl())
+                                   : s.detail);
+    m_lmInstall->setEnabled(!s.modelInstalled || !s.serverKnown);
+    m_lmStart->setEnabled(s.serverKnown && s.modelInstalled && !s.running);
+    m_lmStop->setEnabled(s.running);
+    m_lmUse->setEnabled(s.serverKnown && s.modelInstalled);
+    m_lmRemove->setEnabled(s.serverKnown || s.modelInstalled);
+    m_lmProgress->setText(s.detail);
+}
+
+// Long work (a 500 MB download, unpacking, a model load) runs off the GUI
+// thread; every UI touch goes through the dialog's own thread.
+void SettingsDialog::runLocalModelAction(const QString &action) {
+    if (!m_lmProgress) return;
+    for (auto *b : {m_lmInstall, m_lmStart, m_lmStop, m_lmUse, m_lmRemove}) b->setEnabled(false);
+    m_lmProgress->setText(tr("Working…"));
+
+    QPointer<SettingsDialog> self(this);
+    const QString hermesExecutable = HermesCli::executable();
+    auto post = [self](const QString &line) {
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, line]() {
+            if (self && self->m_lmProgress) self->m_lmProgress->setText(line);
+        }, Qt::QueuedConnection);
+    };
+    auto finish = [self](const QString &detail, bool ok) {
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, detail, ok]() {
+            if (!self) return;
+            self->refreshLocalModel();
+            if (self->m_lmProgress) self->m_lmProgress->setText(ok ? detail : tr("Failed: %1").arg(detail));
+            if (ok) emit self->connectionChanged();
+        }, Qt::QueuedConnection);
+    };
+
+    std::thread([action, hermesExecutable, post, finish]() {
+        QString error;
+        bool ok = false;
+        QString detail;
+        if (action == QLatin1String("install")) {
+            ok = LocalModel::installServer(&error, post) && LocalModel::installModel(&error, post);
+            if (ok) {
+                post(QObject::tr("Starting the model server (first load takes a moment)…"));
+                ok = LocalModel::start(&error);
+            }
+            detail = ok ? QObject::tr("Installed and running on %1.").arg(LocalModel::baseUrl()) : error;
+        } else if (action == QLatin1String("start")) {
+            post(QObject::tr("Starting the model server…"));
+            ok = LocalModel::start(&error);
+            detail = ok ? QObject::tr("Running on %1.").arg(LocalModel::baseUrl()) : error;
+        } else if (action == QLatin1String("stop")) {
+            ok = LocalModel::stop(&error);
+            detail = ok ? QObject::tr("Stopped.") : error;
+        } else if (action == QLatin1String("configure")) {
+            ok = LocalModel::configureHermes(hermesExecutable, &error, post);
+            detail = ok ? QObject::tr("Hermes now uses %1. New sessions pick it up; restart the agent if a "
+                                      "session is open.").arg(LocalModel::modelName())
+                        : error;
+        }
+        finish(detail, ok);
+    }).detach();
 }
 
 // ─── Configuration ────────────────────────────────────────────────────────
