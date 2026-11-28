@@ -7,6 +7,7 @@
 #include "hermescli.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
+#include "remotemount.h"
 #include "sessionmetrics.h"
 #include "settingsdialog.h"
 #include "sparkline.h"
@@ -1477,6 +1478,20 @@ void MainWindow::onContextUsage(int used, int size) {
 
 // Redraw the trend from what Hermes reported for this session. The series is
 // percentages of the window, so two sessions stay comparable (fixed 0…100).
+// The files panel shows the workspace of the host the session runs on: local
+// paths locally, and an sshfs mount of the remote workspace for a remote host.
+void MainWindow::openFilesPanel() {
+    if (!m_files) return;
+    const HostProfile host = HostManager::active();
+    if (!host.isLocal()) {
+        const QString remote = cwd();
+        m_files->openRemote(host.destination.trimmed(), QProcess::splitCommand(host.options), remote);
+        return;
+    }
+    m_files->setRoot(cwd());
+    m_files->refresh();
+}
+
 void MainWindow::updateContextTrend() {
     if (!m_contextSpark) return;
     auto &metrics = SessionMetrics::instance();
@@ -1669,10 +1684,7 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:files")) {
         const bool show = m_actions.value(id)->isChecked();
         m_files->setVisible(show);
-        if (show) {
-            m_files->setRoot(cwd());
-            m_files->refresh();
-        }
+        if (show) openFilesPanel();
     }
     else if (id == QLatin1String("app:focus-composer")) m_chat->focusComposer();
     else if (id == QLatin1String("app:zoom-in")) applyZoom(0.1);

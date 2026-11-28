@@ -2,6 +2,7 @@
 // a network mount, and the panel itself (listing, filter, preview).
 #include "filepane.h"
 #include "filescanner.h"
+#include "remotemount.h"
 #include "theme.h"
 
 #include <QApplication>
@@ -109,6 +110,48 @@ private slots:
             }
         }
         QTRY_VERIFY(pane.previewText().contains("binary"));
+    }
+
+    // The remote half: the argv is explicit, and "is this really a mount?" is
+    // answered by the mount table and nothing else.
+    void sshfsArgvCarriesEveryOption() {
+        RemoteMount::setMountBaseForTests(m_dir->path() + QStringLiteral("/mounts"));
+        const QString point = RemoteMount::mountPointFor(QStringLiteral("deploy@box"));
+        QVERIFY(QDir(point).path().startsWith(m_dir->path() + QStringLiteral("/mounts/")));
+        QCOMPARE(QFileInfo(point).fileName().size(), 12);
+
+        const QStringList argv = RemoteMount::sshfsArgv(QStringLiteral("deploy@box"),
+                                                        {QStringLiteral("ConnectTimeout=10")},
+                                                        QStringLiteral("/srv/app"), point);
+        const QString joined = argv.join(QLatin1Char(' '));
+        QVERIFY(joined.contains(QStringLiteral("BatchMode=yes")));
+        QVERIFY(joined.contains(QStringLiteral("reconnect")));
+        QVERIFY(joined.contains(QStringLiteral("ConnectTimeout=10")));
+        QVERIFY(joined.contains(QStringLiteral("deploy@box:/srv/app")));
+        QCOMPARE(argv.last(), point);
+        // Default remote path is the remote home, not the local one.
+        QVERIFY(RemoteMount::sshfsArgv(QStringLiteral("h"), {}, QString(), point).join(' ')
+                    .contains(QStringLiteral("h:/")));
+    }
+
+    void onlyTheMountTableMakesAPathRemote() {
+        const QString mounts = m_dir->filePath(QStringLiteral("mtab"));
+        QFile f(mounts);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("proc /proc proc rw 0 0\n"
+                "deploy@box:/srv/app /home/rick/fake\\040space fuse.sshfs rw 0 0\n");
+        f.close();
+        RemoteMount::setMountsFileForTests(mounts);
+
+        QVERIFY(RemoteMount::isMounted(QStringLiteral("/home/rick/fake space")));
+        QVERIFY(!RemoteMount::isMounted(QStringLiteral("/home/rick/Projects")));
+        QVERIFY(!RemoteMount::isMounted(QString()));
+        // A directory that merely looks like a mount point is not one; this is
+        // the check that keeps the pane from writing into a local folder.
+        const QString plain = m_dir->filePath(QStringLiteral("plain"));
+        QDir().mkpath(plain);
+        QVERIFY(!RemoteMount::isMounted(plain));
+        RemoteMount::setMountsFileForTests(QString());
     }
 
 private:

@@ -1,6 +1,7 @@
 #include "filepane.h"
 
 #include "filescanner.h"
+#include "remotemount.h"
 #include "theme.h"
 #include "uiutil.h"
 
@@ -143,6 +144,34 @@ FilePane::FilePane(QWidget *parent) : QWidget(parent) {
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_selectedPath));
     });
     connect(&Theme::instance(), &Theme::changed, this, &FilePane::restyle);
+}
+
+bool FilePane::openRemote(const QString &destination, const QStringList &sshOptions,
+                          const QString &remotePath) {
+    const MountResult m = RemoteMount::mount(destination, sshOptions, remotePath);
+    if (!m.ok) {
+        m_previewTitle->setText(tr("Remote workspace unavailable"));
+        m_previewImage->clear();
+        m_previewImage->setVisible(false);
+        m_previewText->setVisible(true);
+        m_previewText->setPlainText(m.error);
+        m_list->setModel(nullptr);
+        m_pathLabel->setFullText(tr("%1:%2").arg(destination, remotePath));
+        m_pathLabel->setToolTip(m.error);
+        m_proxy->setSourceModel(nullptr);
+        return false;
+    }
+    m_proxy->setSourceModel(m_model);
+    m_list->setModel(m_proxy);
+    navigate(m.localPath);
+    m_pathLabel->setFullText(tr("%1:%2").arg(destination, remotePath));
+    m_pathLabel->setToolTip(tr("%1 (mounted at %2)").arg(destination, m.localPath));
+    return true;
+}
+
+void FilePane::showMessage(const QString &text) {
+    m_previewText->setVisible(true);
+    m_previewText->setPlainText(text);
 }
 
 void FilePane::setRoot(const QString &path) {

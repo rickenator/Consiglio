@@ -155,6 +155,7 @@ private:
     void applyZoom(double delta);
     // Redraw the status-bar context trend from the session's recorded samples.
     void updateContextTrend();
+    void openFilesPanel();
     void updateResponsive();   // fit the chrome to the window width (no clipped toolbar)
     bool handleCommandAppLink(const CommandPlan &plan);
     void seedCommandHost(class CommandHostDialog *dialog);
