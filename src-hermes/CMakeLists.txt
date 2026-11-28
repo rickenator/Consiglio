@@ -72,6 +72,10 @@ add_library(HermesUi STATIC
     src/sparkline.h
     src/filepicker.cpp
     src/filepicker.h
+    src/filescanner.cpp
+    src/filescanner.h
+    src/filepane.cpp
+    src/filepane.h
     src/fontsettings.cpp
     src/fontsettings.h
     src/mainwindow.cpp
@@ -185,6 +189,11 @@ add_executable(test_sessionmetrics tests/test_sessionmetrics.cpp)
 target_link_libraries(test_sessionmetrics PRIVATE Qt5::Test HermesUi)
 add_test(NAME SessionMetricsTests COMMAND test_sessionmetrics)
 set_tests_properties(SessionMetricsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_filescanner tests/test_filescanner.cpp)
+target_link_libraries(test_filescanner PRIVATE Qt5::Test HermesUi)
+add_test(NAME FileScannerTests COMMAND test_filescanner)
+set_tests_properties(FileScannerTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_localmodel tests/test_localmodel.cpp)
 target_link_libraries(test_localmodel PRIVATE Qt5::Test HermesAcp)

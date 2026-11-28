@@ -15,6 +15,7 @@
 #include "commandpalette.h"
 #include "commandui.h"
 #include "filepicker.h"
+#include "filepane.h"
 #include "fontsettings.h"
 #include "sessionrail.h"
 
@@ -54,6 +55,7 @@ public:
     AcpClient *client() { return &m_client; }
     CommandCatalog *catalog() { return &m_catalog; }
     ChatPane *chat() const { return m_chat; }
+    FilePane *filesPane() const { return m_files; }
     SessionRail *rail() const { return m_rail; }
     CommandPalette *palette() const { return m_palette; }
     QToolBar *toolbar() const { return m_toolbar; }
@@ -165,6 +167,7 @@ private:
     SessionRail *m_rail = nullptr;
     CommandPalette *m_palette = nullptr;
     FilePicker *m_filePicker = nullptr;
+    FilePane *m_files = nullptr;
     FontSettings m_fonts;
     QPointer<SettingsDialog> m_settings;
     QString m_executable;
