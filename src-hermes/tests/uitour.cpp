@@ -246,6 +246,17 @@ static void tourDialogs(MainWindow &w, bool real) {
     shot(console, "command-console");
     console->deleteLater();
 
+    // Files panel: the workspace, read-only, with a preview.
+    if (QAction *files = w.action(QStringLiteral("app:files"))) {
+        files->setChecked(true);
+        QMetaObject::invokeMethod(&w, "onPaletteAction", Q_ARG(QString, QStringLiteral("app:files")));
+        settle(500);
+        shot(&w, "files-panel");
+        files->setChecked(false);
+        QMetaObject::invokeMethod(&w, "onPaletteAction", Q_ARG(QString, QStringLiteral("app:files")));
+        settle(200);
+    }
+
     // Settings pages.
     SettingsDialog *s = w.openSettings(QStringLiteral("appearance"));
     s->resize(980, 680);

@@ -299,6 +299,14 @@ void MainWindow::setupUI() {
 
     m_chat = new ChatPane(central);
     layout->addWidget(m_chat, 1);
+
+    // The workspace files, beside the conversation. Read-only on purpose; the
+    // agent owns writes, and it has approvals.
+    m_files = new FilePane(central);
+    m_files->setMinimumWidth(theme().px(280));
+    m_files->setVisible(false);
+    layout->addWidget(m_files, 0);
+
     setCentralWidget(central);
 
     m_chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
@@ -321,6 +329,7 @@ void MainWindow::setupUI() {
     connect(m_rail, &SessionRail::resumeRequested, this, &MainWindow::onResumeRequested);
     connect(m_rail, &SessionRail::dirChanged, this, [this](const QString &dir) {
         m_cwd = dir;
+        if (m_files && m_files->isVisible()) m_files->setRoot(dir);
         QSettings().setValue(QStringLiteral("session/workspace"), dir);
         refreshSessionList();
         updateEmptyState();
@@ -394,6 +403,11 @@ void MainWindow::setupActions() {
                                tr("Show or hide the sessions sidebar"));
     sidebar->setCheckable(true);
     sidebar->setChecked(QSettings().value(QStringLiteral("view/sidebar"), true).toBool());
+    auto *files = makeAction("app:files", tr("&Files Panel"), "folder",
+                             QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E),
+                             tr("Show the workspace files beside the conversation"));
+    files->setCheckable(true);
+    files->setChecked(false);
     makeAction("app:focus-composer", tr("&Focus Message Box"), "text-cursor-input", QKeySequence(Qt::CTRL | Qt::Key_L),
                tr("Move the cursor to the message box"));
     makeAction("app:zoom-in", tr("Zoom &In"), "", QKeySequence(Qt::CTRL | Qt::Key_Equal), tr("Make the interface larger"));
@@ -457,6 +471,7 @@ void MainWindow::setupMenuBar() {
     QMenu *view = bar->addMenu(tr("&View"));
     view->addAction(a("app:palette"));
     view->addAction(a("app:sidebar"));
+    view->addAction(a("app:files"));
     view->addAction(a("app:focus-composer"));
     view->addSeparator();
     QMenu *themeMenu = view->addMenu(theme().icon("palette"), tr("&Theme"));
@@ -1650,6 +1665,14 @@ void MainWindow::onPaletteAction(const QString &id) {
         m_rail->setVisible(show);
         m_railAutoHidden = false;
         QSettings().setValue(QStringLiteral("view/sidebar"), show);
+    }
+    else if (id == QLatin1String("app:files")) {
+        const bool show = m_actions.value(id)->isChecked();
+        m_files->setVisible(show);
+        if (show) {
+            m_files->setRoot(cwd());
+            m_files->refresh();
+        }
     }
     else if (id == QLatin1String("app:focus-composer")) m_chat->focusComposer();
     else if (id == QLatin1String("app:zoom-in")) applyZoom(0.1);
