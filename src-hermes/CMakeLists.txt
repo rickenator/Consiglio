@@ -74,6 +74,8 @@ add_library(HermesUi STATIC
     src/filepicker.h
     src/filescanner.cpp
     src/filescanner.h
+    src/remotemount.cpp
+    src/remotemount.h
     src/filepane.cpp
     src/filepane.h
     src/fontsettings.cpp

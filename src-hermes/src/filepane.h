@@ -31,6 +31,11 @@ public:
     explicit FilePane(QWidget *parent = nullptr);
 
     void setRoot(const QString &path);
+    // Mount `destination:remotePath` and root the pane there. Refuses (and says
+    // why) when the mount cannot be verified — a plain folder must never stand
+    // in for the remote workspace.
+    bool openRemote(const QString &destination, const QStringList &sshOptions, const QString &remotePath);
+    void showMessage(const QString &text);
     QString root() const;
     void refresh();
     void focusFilter();
