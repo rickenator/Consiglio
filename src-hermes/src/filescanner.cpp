@@ -95,11 +95,16 @@ void DirectoryScanner::scan() {
         // Belt and braces: QDir's NoDotAndDotDot is not reliable when other
         // filter bits are combined, and a listing must never offer "." or "..".
         if (info.fileName() == QLatin1String(".") || info.fileName() == QLatin1String("..")) continue;
+        // On Windows QDir/QFileInfo only honour the hidden attribute, so a
+        // dotfile like ".git" would slip through. Treat a leading dot as
+        // hidden on every platform.
+        const bool hidden = info.isHidden() || info.fileName().startsWith(QLatin1Char('.'));
+        if (hidden && !m_hidden) continue;
         FileEntry e;
         e.name = info.fileName();
         e.path = info.absoluteFilePath();
         e.isDir = info.isDir();
-        e.isHidden = info.isHidden();
+        e.isHidden = hidden;
         e.size = e.isDir ? 0 : info.size();
         e.mtimeMs = info.lastModified().toMSecsSinceEpoch();
         e.kind = kindOf(e.name, e.isDir);
