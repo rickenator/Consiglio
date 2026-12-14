@@ -80,6 +80,11 @@ public:
     QDialog *createCommandDialog(const QString &name, const QString &prefill = QString());
     // Seed an already-built command dialog the same way opening it from the menu would.
     void seedCommandDialog(class CommandHostDialog *dialog);
+    // Connect a command dialog's Save/Refresh to Hermes and seed it: what
+    // opening it from a menu does, minus exec() (tests drive it directly).
+    void wireCommandDialog(class CommandHostDialog *dialog);
+    // Consiglio's own prompt queue (the Queue dialog), oldest first.
+    QStringList promptQueue() const { return m_promptQueue; }
     void refreshCommands();
 
 protected:
@@ -161,6 +166,10 @@ private:
     void seedCommandHost(class CommandHostDialog *dialog);
     void applyCommandHost(class CommandHostDialog *dialog, const CommandApplyRequest &request);
     void finishCommandHostQuiet(const QString &command, const QString &output, bool ok);
+    // Consiglio's own prompt queue (the Queue dialog): one prompt goes out,
+    // visibly, each time a turn finishes normally.
+    void pumpPromptQueue();
+    QStringList m_promptQueue;
 
     AcpClient m_client;
     CommandCatalog m_catalog;

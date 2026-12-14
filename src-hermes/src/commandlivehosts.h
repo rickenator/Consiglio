@@ -51,6 +51,8 @@ public:
     bool optionStat() const;
     void setOptionStat(bool on);
     void ingestReport(const QString &command, const QString &text);
+    // Replace the status card (used when the panel is seeded by Consiglio itself).
+    void setStatusText(const QString &text);
     virtual QStringList applyLines() const = 0;
 
 protected:
@@ -116,8 +118,12 @@ public:
     QList<QPair<QString, QString>> actions() const override;
     Kind kindOf(const QString &action) const override;
     QStringList applyLines() const override;
+    CommandApplyRequest request() const override;
     QString placeholder(const QString &action) const override;
     void afterIngest(const QString &command, const QString &text) override;
+    // Live syntax (see CommandUi::hintVerb): the goal and subgoal hints.
+    QString goalHint() const;
+    QString subgoalHint() const;
 };
 
 class HeartbeatHost : public LivePanelHost {
@@ -127,8 +133,10 @@ public:
     Kind kindOf(const QString &action) const override;
     bool showList() const override { return false; }
     bool showInterval() const override { return liveAction() == QLatin1String("set"); }
+    bool dirty() const override;
     QStringList applyLines() const override;
     QString placeholder(const QString &action) const override;
+    QList<CommandConfigChange> pendingChanges() const override;
 };
 
 class LoopHost : public LivePanelHost {
@@ -149,6 +157,7 @@ public:
     Kind kindOf(const QString &action) const override;
     bool showQueueEditor() const override { return true; }
     QStringList applyLines() const override;
+    CommandApplyRequest request() const override;
     QString placeholder(const QString &action) const override;
 };
 
