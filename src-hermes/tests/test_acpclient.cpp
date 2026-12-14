@@ -232,8 +232,16 @@ bool AcpClientTest::logHasMethod(const QString &method) const {
     return false;
 }
 
+// The scripted agent is launched through a `#!/bin/sh` wrapper named
+// `hermes`, which Windows can't execute. Skip there explicitly rather than
+// depending on whether the runner happens to have python3 on PATH.
+#if defined(Q_OS_WIN)
+#define REQUIRE_PYTHON() \
+    do { QSKIP("the scripted ACP agent uses a POSIX shell wrapper"); } while (0)
+#else
 #define REQUIRE_PYTHON() \
     do { if (m_python.isEmpty()) QSKIP("python3 not found; scripted ACP agent unavailable"); } while (0)
+#endif
 
 void AcpClientTest::connectFresh(AcpClient &client, bool openSession) {
     QSignalSpy connected(&client, &AcpClient::connected);
