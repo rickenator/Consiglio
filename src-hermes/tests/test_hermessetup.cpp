@@ -331,7 +331,9 @@ private slots:
         dlg.setInstallerLauncher([&](const HermesSetup::InstallCommand &, QString *) { ++launches; return true; });
         QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
         QVERIFY(shownText.contains("hermes-agent.nousresearch.com"));
-        QVERIFY(shownText.contains(".hermes"));   // says what it would create
+        // Says what it would create (the platform's data folder).
+        const QString dataDir = QDir::toNativeSeparators(HermesSetup::officialInstall(env()).hermesHome);
+        QVERIFY2(!dataDir.isEmpty() && shownText.contains(dataDir), qPrintable(shownText));
         QCOMPARE(launches, 0);
         QVERIFY(!dlg.installerStarted());
         QVERIFY(!dlg.installRunning());
@@ -693,9 +695,74 @@ private slots:
         QFile hint(cmd.statusFile + ".hint");
         QVERIFY(hint.open(QIODevice::ReadOnly));
         const QString h = QString::fromUtf8(hint.readAll());
+#ifdef Q_OS_MACOS
+        // macOS ships git via the Command Line Tools prompt; only curl is checked.
+        QVERIFY2(h.contains("needs curl"), qPrintable(h));
+        QVERIFY(h.contains("install curl"));
+#else
         QVERIFY2(h.contains("curl and git"), qPrintable(h));
         QVERIFY(h.contains("install curl git"));
+#endif
         QVERIFY(!QFileInfo::exists(QDir(m_home).filePath(".hermes")));   // nothing was written
+    }
+
+    // Playtest: the real installer failed mid-way (network) after writing its
+    // launcher; that launcher doesn't run ("no dependency environment is
+    // committed"). Try again must be able to finish the install, unless the
+    // user has data there or the hermes runs.
+    void brokenLeftoverLauncherCanBeFinishedByInstallingAgain() {
+        if (isWindows()) QSKIP("POSIX install layout");
+        const QString launcher = QDir(m_home).filePath(".hermes/hermes-agent/.hermes/bin/hermes");
+        writeFile(launcher, "#!/bin/sh\necho 'hermes: no dependency environment is committed for this install; "
+                            "run `hermes pm repair`' >&2\nexit 1\n", true);
+        writeFile(QDir(m_home).filePath(".hermes/logs/install.log"), "pm install failed");
+        auto d = HermesSetup::detect(env());
+        QVERIFY(d.executableFound());
+        QVERIFY(d.versionFailed);
+        QVERIFY(!d.brokenExecutable.isEmpty());
+        QVERIFY(!d.anythingFound());
+        int launches = 0;
+        {
+            HermesSetupDialog dlg(env(), d);
+            dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+            dlg.setInstallerLauncher([&](const HermesSetup::InstallCommand &, QString *) { ++launches; return true; });
+            QVERIFY(dlg.isOptionAvailable(HermesSetupDialog::Option::InstallOfficial));
+            QVERIFY(!dlg.isOptionAvailable(HermesSetupDialog::Option::UseExisting));
+            QCOMPARE(dlg.selectedOption(), HermesSetupDialog::Option::InstallOfficial);
+            QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+            QCOMPARE(launches, 1);
+        }
+        // The script guard lets it through as well (stops at the missing-curl
+        // preflight: 127, not 3).
+        const QString bin = bareBin({"sh", "uname", "sed", "bash", "mktemp", "rm"});
+        auto runGuard = [&]() {
+            QProcess p;
+            QProcessEnvironment pe;
+            pe.insert("PATH", bin);
+            pe.insert("HOME", m_home);
+            p.setProcessEnvironment(pe);
+            p.start(bin + "/sh", {"-c", HermesSetup::officialInstall(env()).inAppScript});
+            p.waitForFinished(15000);
+            return p.exitCode();
+        };
+        QCOMPARE(runGuard(), 127);
+        // The same broken launcher next to the user's data: protected.
+        writeFile(QDir(m_home).filePath(".hermes/config.yaml"), "model: {}\n");
+        d = HermesSetup::detect(env());
+        QVERIFY(d.brokenExecutable.isEmpty());
+        QVERIFY(d.anythingFound());
+        QCOMPARE(runGuard(), 3);
+        QFile::remove(QDir(m_home).filePath(".hermes/config.yaml"));
+        // A launcher that runs is an existing Hermes, even without data.
+        writeFakeHermes(QFileInfo(launcher).absolutePath());
+        d = HermesSetup::detect(env());
+        QVERIFY(d.brokenExecutable.isEmpty());
+        QVERIFY(d.workingHermesFound());
+        {
+            HermesSetupDialog dlg(env(), d);
+            QVERIFY(!dlg.isOptionAvailable(HermesSetupDialog::Option::InstallOfficial));
+        }
+        QCOMPARE(runGuard(), 3);
     }
 
     void leftoverFromFailedInstallStillOffersFreshInstall() {   // bug 03
