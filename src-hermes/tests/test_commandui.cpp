@@ -115,6 +115,72 @@ private slots:
         QVERIFY(d.isVisible() || !d.isApplying() || d.isApplying());
     }
 
+    void refusalsAreRecognised() {
+        // Real Hermes 0.23.3 replies (acp-probe1-3): refusals arrive as end_turn text.
+        const QString gw = QStringLiteral("/save is not available on the shared gateway yet. Parity table: "
+                                          "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity");
+        QCOMPARE(CommandUi::refusalOf(gw), QString("/save is not available on the shared gateway yet."));
+        QVERIFY(!CommandUi::refusalOf(gw, true).isEmpty());
+        QVERIFY(!CommandUi::refusalOf("(._.) No user message found to undo.").isEmpty());
+        QVERIFY(!CommandUi::refusalOf("/branch: use your editor's fork session action (ACP session/fork)").isEmpty());
+        QVERIFY(!CommandUi::refusalOf(QString::fromUtf8("⚡ /fast is only available for OpenAI models that support Priority Processing.")).isEmpty());
+        QVERIFY(!CommandUi::refusalOf("Usage: /heartbeat every <interval> <prompt>  (e.g. /heartbeat every 10m Check CI)").isEmpty());
+        QVERIFY(!CommandUi::refusalOf("Unknown personality: `qa-custom-name`").isEmpty());
+        // ...but a seed may legitimately be a usage line, and reports are reports.
+        QVERIFY(CommandUi::refusalOf("Usage: /discard <lost admission id>", true).isEmpty());
+        QVERIFY(CommandUi::refusalOf("No usage data available for this session.").isEmpty());
+        QVERIFY(CommandUi::refusalOf("No active goal. Set one with /goal <text>.").isEmpty());
+        QVERIFY(CommandUi::refusalOf("Auto-prune is on (your setting), retention 90 days. Usage: /autoprune on | off | later").isEmpty());
+        QVERIFY(CommandUi::refusalOf(QString::fromUtf8("✓ Added subgoal 1: tests pass")).isEmpty());
+        QVERIFY(CommandUi::refusalOf(QString()).isEmpty());
+    }
+
+    void usageBillingModelAndBranchHosts() {
+        {   // 007: the Usage report replaces "Loading…".
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("usage");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QVERIFY(d.host());
+            d.host()->seedReport("No usage data available for this session.");
+            QCOMPARE(d.bodyText(), QString("No usage data available for this session."));
+        }
+        {   // 016: a refusal's parity link is not a portal.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("subscription");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QPushButton *open = nullptr;
+            for (auto *b : d.findChildren<QPushButton *>()) if (b->text().contains("portal")) open = b;
+            QVERIFY(open);
+            d.host()->seedReport("/subscription is not available on the shared gateway yet. Parity table: "
+                                 "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity");
+            QVERIFY(!open->isEnabled());
+            d.host()->seedReport("Plan: Pro\nManage billing: https://portal.nousresearch.com/billing");
+            QVERIFY(open->isEnabled());
+        }
+        {   // 012: the switch is per session; saving the default is its own step.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("model");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            d.setPickerItems({{"gpt-4o-mini", "gpt-4o-mini", QString(), QString()}}, QString());
+            d.setSelectedValue("gpt-4o-mini");
+            d.setPersistAsDefault(true);
+            QCOMPARE(d.commandLine(), QString("/model gpt-4o-mini --session"));
+            QCOMPARE(d.applyRequest().persistLine, QString("/model gpt-4o-mini --global"));
+        }
+        {   // 009: Branch forks through ACP; a name only goes with switching.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("branch");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QVERIFY(!d.branchStayHere());
+            d.setTextArgument("explore");
+            auto req = d.applyRequest();
+            QCOMPARE(req.method, CommandApply::ForkSession);
+            QCOMPARE(req.value, QString("explore"));
+            QVERIFY(!req.stayHere);
+            d.findChild<QCheckBox *>(QStringLiteral("commandBranchStayHere"))->setChecked(true);
+            req = d.applyRequest();
+            QVERIFY(req.stayHere);
+            QVERIFY(req.value.isEmpty());
+            QVERIFY(!d.findChild<QLineEdit *>(QStringLiteral("commandTextArgument"))->isEnabled());
+        }
+    }
+
     void cancelDoesNotApply() {
         CommandCatalog::Command cmd;
         cmd.name = QStringLiteral("reasoning");

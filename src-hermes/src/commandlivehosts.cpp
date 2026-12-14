@@ -1079,6 +1079,13 @@ void UsageHost::build(CommandHostDialog &shell) {
     });
 }
 
+void UsageHost::seedReport(const QString &report) {
+    if (!shell()) return;
+    shell()->setBodyText(report.trimmed().isEmpty()
+        ? CommandHostDialog::tr("Hermes has no usage report for this session yet.")
+        : report.trimmed());
+}
+
 QString UsageHost::line() const {
     if (m_reset && m_reset->property("armed").toBool())
         return QStringLiteral("/usage reset --force");
@@ -1167,8 +1174,15 @@ void BillingHost::setPortal(const QString &report) {
     m_portalUrl.clear();
     const QRegularExpression url(QStringLiteral("https?://[^\\s\\)>\"']+"),
                                  QRegularExpression::CaseInsensitiveOption);
-    const auto m = url.match(report);
-    if (m.hasMatch()) m_portalUrl = m.captured(0);
+    // Only a real billing/portal page counts: a refusal's parity-table link
+    // (or any docs page) must not turn into an "Open portal" button.
+    if (CommandUi::refusalOf(report, true).isEmpty()) {
+        auto it = url.globalMatch(report);
+        while (it.hasNext()) {
+            const QString u = it.next().captured(0);
+            if (!CommandUi::isDocsUrl(u)) { m_portalUrl = u; break; }
+        }
+    }
     if (m_open) m_open->setEnabled(!m_portalUrl.isEmpty());
 }
 

@@ -170,6 +170,11 @@ private:
     // visibly, each time a turn finishes normally.
     void pumpPromptQueue();
     QStringList m_promptQueue;
+    // /branch through ACP session/fork.
+    QPointer<CommandHostDialog> m_forkDialog;
+    QString m_forkTitle;
+    bool m_forkStay = false;
+    QString m_pendingTitle;      // /title for the session being opened (a new branch)
 
     AcpClient m_client;
     CommandCatalog m_catalog;
