@@ -606,6 +606,31 @@ void MainWindow::connectClient() {
     connect(&m_client, &AcpClient::agentVersionChanged, this, &MainWindow::onAgentVersionChanged);
     connect(&m_client, &AcpClient::sessionRestored, this, &MainWindow::onSessionRestored);
     connect(&m_client, &AcpClient::quietCommandFinished, this, &MainWindow::onQuietCommandFinished);
+    connect(&m_client, &AcpClient::sessionForked, this, [this](const QString &child, const QString &) {
+        CommandHostDialog *dlg = m_forkDialog.data();
+        const QString title = m_forkTitle;
+        const bool stay = m_forkStay;
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        m_forkStay = false;
+        if (dlg) dlg->endApply(true);
+        if (stay) {
+            showToast(tr("Branch saved. Open it from the session list when you want it."));
+            refreshSessionList();
+            return;
+        }
+        m_pendingTitle = title;
+        resumeSession(child, m_client.sessionCwd());
+        showToast(tr("Switched to the new branch."));
+    });
+    connect(&m_client, &AcpClient::forkFailed, this, [this](const QString &message) {
+        const QString text = tr("Hermes couldn't branch this session: %1").arg(message);
+        if (CommandHostDialog *dlg = m_forkDialog.data()) dlg->endApply(false, text);
+        else showToast(text, 6000);
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        m_forkStay = false;
+    });
     connect(&m_client, &AcpClient::configOptionsChanged, this, &MainWindow::rebuildConfigCombos);
     connect(&m_client, &AcpClient::modesChanged, this, &MainWindow::rebuildConfigCombos);
     connect(&m_client, &AcpClient::configChangeSucceeded, this, [this](const QString &id) {
@@ -1116,6 +1141,21 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         pumpPromptQueue();
         return;
     }
+    if (request.method == CommandApply::ForkSession && m_client.canForkSessions()) {
+        if (m_busy || m_client.isBusy()) {
+            dialog->endApply(false, tr("Wait for the current turn to finish, then branch."));
+            return;
+        }
+        m_forkDialog = dialog;
+        m_forkTitle = request.value.trimmed();
+        m_forkStay = request.stayHere;
+        if (m_client.forkSession(m_client.sessionCwd())) return;
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        dialog->endApply(false, tr("Couldn't branch this session right now."));
+        return;
+    }
+    // ForkSession on an agent without session/fork: the quiet /branch below.
     if (request.method == CommandApply::SendPrompt) {
         const QString line = request.quietLine.isEmpty()
             ? (request.quietLines.isEmpty() ? QString() : request.quietLines.first())
@@ -1224,12 +1264,24 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         return true;
     };
 
+    // A reply can be a refusal dressed as a normal answer (Hermes 0.23 sends
+    // "/x is not available on the shared gateway yet" as end_turn text).
+    QString refusal;
+    if (ok) {
+        refusal = CommandUi::refusalOf(output, m_commandUiWait == CommandUiWait::Seed);
+        if (!refusal.isEmpty()) ok = false;
+    }
+    const QString failure = !refusal.isEmpty() ? refusal : output.trimmed();
+
     if (m_commandUiWait == CommandUiWait::Seed) {
         if (!ok) {
             m_pendingQuietLines.clear();
             dialog->setBusy(false);
             m_commandUiWait = CommandUiWait::None;
-            dialog->setError(output.isEmpty() ? tr("Hermes didn't answer that command.") : output);
+            dialog->setError(failure.isEmpty() ? tr("Hermes didn't answer that command.") : failure);
+            // An Info-style report still shows the reply (the banner says why).
+            if (!refusal.isEmpty() && dialog->plan().archetype == CommandArchetype::Info)
+                dialog->setBodyText(refusal);
             return;
         }
         dialog->clearError();
@@ -1242,7 +1294,12 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     if (m_commandUiWait == CommandUiWait::Persist) {
         m_commandUiWait = CommandUiWait::None;
         m_pendingPersistLine.clear();
-        if (!ok) showToast(tr("The session was updated, but saving it as the default didn't work."));
+        if (!ok) {
+            showToast(failure.isEmpty()
+                ? tr("The session was updated, but saving it as the default didn't work.")
+                : tr("The session was updated, but saving it as the default didn't work: %1").arg(failure),
+                8000);
+        }
         if (m_pendingKeepOpen) {
             m_pendingKeepOpen = false;
             dialog->releaseApply();
@@ -1257,14 +1314,14 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         m_commandUiWait = CommandUiWait::None;
         dialog->releaseApply();
         if (ok) dialog->setBodyText(output.isEmpty() ? tr("Nothing to preview.") : output);
-        else dialog->setError(output.isEmpty() ? tr("Preview failed.") : output);
+        else dialog->setError(failure.isEmpty() ? tr("Preview failed.") : failure);
         return;
     }
     if (!ok) {
         m_pendingQuietLines.clear();
         m_pendingKeepOpen = false;
         m_commandUiWait = CommandUiWait::None;
-        dialog->endApply(false, output.isEmpty() ? tr("Hermes couldn't run that command.") : output);
+        dialog->endApply(false, failure.isEmpty() ? tr("Hermes couldn't run that command.") : failure);
         return;
     }
     ingest(command, output);
@@ -1447,6 +1504,14 @@ void MainWindow::onReady() {
     updateContextTrend();
     rebuildConfigCombos();
     startDiscovery(false);
+    if (!m_pendingTitle.isEmpty()) {
+        // A new branch: name it the way the Branch dialog asked.
+        const QString title = m_pendingTitle;
+        m_pendingTitle.clear();
+        m_client.runQuietCommand(QStringLiteral("/title ") + title);
+        m_sessionTitle = title;
+        setActive(true);
+    }
     if (!m_pendingPrompt.isEmpty()) {
         const QString text = m_pendingPrompt;
         const bool display = m_pendingDisplay;

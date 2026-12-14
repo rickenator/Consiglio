@@ -365,6 +365,50 @@ private slots:
     // A command-dialog seed and /commands discovery share the quiet channel.
     // Each response must go to its requester: the Goal panel must not show a
     // commands page, and discovery must still finish.
+    void branchForksThroughAcp() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        if (!w->client()->canForkSessions()) QSKIP("fake agent built without sessionCapabilities.fork");
+        const QString parent = w->client()->sessionId();
+        QScopedPointer<QDialog> d(w->createCommandDialog("branch"));
+        auto *host = qobject_cast<CommandHostDialog *>(d.data());
+        QVERIFY(host);
+        w->wireCommandDialog(host);
+        host->setTextArgument(QStringLiteral("explore"));
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(logged("session/fork").size(), 1, 10000);
+        QCOMPARE(logged("session/fork")[0].value("params").toObject().value("sessionId").toString(), parent);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->sessionId() == QLatin1String("S-fork-1"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            for (const auto &o : logged("session/prompt"))
+                for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                    if (b.toObject().value("text").toString() == QLatin1String("/title explore")) return true;
+            return false;
+        }(), 10000);
+        // No /branch slash was sent: Hermes 0.23 refuses it over ACP.
+        for (const auto &o : logged("session/prompt"))
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                QVERIFY(!b.toObject().value("text").toString().startsWith("/branch"));
+    }
+
+    void refusalKeepsDialogOpenWithReason() {
+        // 006: "(._.) No user message found to undo." is an end_turn reply, not
+        // an RPC error; the dialog must show it and not close as if it worked.
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QScopedPointer<QDialog> d(w->createCommandDialog("undo"));
+        auto *host = qobject_cast<CommandHostDialog *>(d.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        if (host->isReviewingChanges()) QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->errorText().isEmpty(), 10000);
+        QVERIFY2(host->errorText().contains("No user message found"), qPrintable(host->errorText()));
+        QVERIFY(host->isVisible());
+        QVERIFY(host->result() != QDialog::Accepted);
+    }
+
     void commandSeedDoesNotIngestDiscoveryPages() {
         QScopedPointer<MainWindow> w(makeWindow());
         QVERIFY(QTest::qWaitFor([&]() {

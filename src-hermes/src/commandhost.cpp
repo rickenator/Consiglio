@@ -127,8 +127,10 @@ public:
         const QString value = m_shell ? m_shell->selectedValue() : QString();
         if (!value.isEmpty()) l += QLatin1Char(' ') + value;
         if (name() == QLatin1String("model")) {
-            const bool persist = m_shell && m_shell->persistAsDefault();
-            l += persist ? QStringLiteral(" --global") : QStringLiteral(" --session");
+            // The switch is always for this session; "save as default" is the
+            // separate persistLine, so a Hermes that can't persist over ACP
+            // still switches and reports why the default wasn't saved.
+            l += QStringLiteral(" --session");
         }
         return l;
     }
@@ -257,9 +259,18 @@ public:
         if (!m_shell) return slash();
         QString l = slash();
         if (m_shell->branchStayHere()) l += QStringLiteral(" --here");
-        const QString name = m_shell->textArgument();
+        const QString name = m_shell->branchStayHere() ? QString() : m_shell->textArgument();
         if (!name.isEmpty()) l += QLatin1Char(' ') + name;
         return l;
+    }
+    CommandApplyRequest request() const override {
+        // Hermes 0.23 refuses /branch over ACP and points at session/fork;
+        // MainWindow uses the fork and keeps quietLine for agents without it.
+        CommandApplyRequest req = CommandHost::request();
+        req.method = CommandApply::ForkSession;
+        req.stayHere = m_shell && m_shell->branchStayHere();
+        req.value = (m_shell && !req.stayHere) ? m_shell->textArgument().trimmed() : QString();
+        return req;
     }
 };
 

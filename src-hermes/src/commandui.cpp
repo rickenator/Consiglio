@@ -292,6 +292,41 @@ const CommandPlan kPlans[] = {
 
 // ─── CommandUi ────────────────────────────────────────────────────────────
 
+QString CommandUi::refusalOf(const QString &reply, bool forSeed) {
+    QString first;
+    for (const QString &l : reply.split(QLatin1Char('\n'))) {
+        if (!l.trimmed().isEmpty()) { first = l.trimmed(); break; }
+    }
+    if (first.isEmpty()) return QString();
+    // Leading decoration: a kaomoji like "(._.)", emoji, markdown emphasis.
+    static const QRegularExpression lead(
+        QStringLiteral("^(?:\\([^()\\s]{1,6}\\)\\s*|[^\\p{L}\\p{N}/]+)+"));
+    QString core = first;
+    core.remove(lead);
+    static const QRegularExpression always(QStringLiteral(
+        "is not available on the shared gateway|use your editor's|is only available (?:for|on|in|with)"
+        "|^No user message found|is not supported (?:here|over|on|by|in)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression afterApply(QStringLiteral(
+        "^Usage:\\s*/|^Unknown (?:command|personality|subcommand|option|skill|model|interval|mode)"
+        "|^Error(?: executing)?\\b|^Invalid\\b|^Couldn't\\b|^Could not\\b|^Failed\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!always.match(core).hasMatch() && (forSeed || !afterApply.match(core).hasMatch()))
+        return QString();
+    QString msg = reply.trimmed();
+    // The parity-table link is for Hermes developers; the sentence says enough.
+    static const QRegularExpression parity(QStringLiteral("\\s*Parity table:\\s*https?://\\S+"));
+    msg.remove(parity);
+    return msg.trimmed();
+}
+
+bool CommandUi::isDocsUrl(const QString &url) {
+    const QString u = url.toLower();
+    return u.contains(QLatin1String("/docs/")) || u.contains(QLatin1String("gateway-command-parity"))
+        || u.contains(QLatin1String("docs.")) || u.contains(QLatin1String("/developer-guide/"))
+        || u.contains(QLatin1String("github.com/"));
+}
+
 CommandPlan CommandUi::planFor(const QString &name) {
     const QString key = normName(name);
     CommandPlan fallback;
@@ -857,13 +892,24 @@ void CommandHostDialog::buildBranchForm() {
     m_text->setPlaceholderText(tr("Name for the new branch"));
     ui::describe(m_text, tr("Name"), tr("Optional name for the branched session"));
     layout->addWidget(m_text);
-    m_stayHere = new QCheckBox(tr("Stay in this window (--here)"), body);
+    m_stayHere = new QCheckBox(tr("Stay on this session (open the branch later from the session list)"), body);
     m_stayHere->setObjectName(QStringLiteral("commandBranchStayHere"));
-    m_stayHere->setChecked(true);
-    ui::describe(m_stayHere, tr("Stay here"), tr("Keep working in this window instead of moving the new branch elsewhere"));
+    m_stayHere->setChecked(false);
+    ui::describe(m_stayHere, tr("Stay here"),
+                 tr("Keep working in this session; the branch is saved and listed with your other sessions"));
     layout->addWidget(m_stayHere);
+    auto *note = new QLabel(tr("Hermes copies this conversation into a new session. Without "
+                               "“stay”, Consiglio switches to it and gives it the name above."), body);
+    note->setObjectName(QStringLiteral("commandBranchNote"));
+    note->setWordWrap(true);
+    layout->addWidget(note);
     layout->addStretch(1);
     connect(m_text, &QLineEdit::textChanged, this, [this](const QString &) { updateSaveEnabled(); });
+    connect(m_stayHere, &QCheckBox::toggled, this, [this](bool stay) {
+        // A name is applied with /title after switching, so it needs the switch.
+        m_text->setEnabled(!stay);
+        updateSaveEnabled();
+    });
 }
 
 void CommandHostDialog::buildSaveForm() {

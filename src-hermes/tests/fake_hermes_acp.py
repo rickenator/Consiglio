@@ -48,6 +48,7 @@ suggestions = [(1, "Add a README section on ACP"), (2, "Extract the live panel i
 blueprints = [("weekly-review", "Recurring weekly review session"), ("bug-triage", "Triage open issues")]
 agents = [("worker-1", "running", "summarize the log")]
 usage = {"tokens": 1204, "reset_available": True}
+forks = []
 settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off"}
 
 # What ACP advertises (the adapter's own short list, like Hermes v0.23).
@@ -228,6 +229,15 @@ def slash(sid, text):
     if name not in known:
         return None
     name = alias.get(name, name)
+    # Hermes 0.23.3 refusals: normal end_turn text, not JSON-RPC errors.
+    refused = [n for n in os.environ.get("FAKE_ACP_GATEWAY_REFUSE", "").split(",") if n]
+    if name in refused:
+        return ("/%s is not available on the shared gateway yet. Parity table: "
+                "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity" % name)
+    if name == "branch":
+        return "/branch: use your editor's fork session action (ACP session/fork)"
+    if name in ("undo", "retry") and not os.environ.get("FAKE_ACP_HAS_HISTORY"):
+        return "(._.) No user message found to %s." % name
     if name == "commands":
         try:
             return commands_page(int(arg or "1"))
@@ -691,6 +701,9 @@ def main():
             respond(rid, {})
             update(params.get("sessionId"), {"sessionUpdate": "current_mode_update",
                                              "currentModeId": params.get("modeId")})
+        elif method == "session/fork":
+            forks.append(params.get("sessionId"))
+            respond(rid, {"sessionId": "S-fork-%d" % len(forks)})
         elif method == "session/resume":
             respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
         elif method == "session/load":

@@ -354,6 +354,7 @@ public:
     QString line() const override;
     CommandApplyRequest request() const override;
     bool canApply() const override { return true; }
+    void seedReport(const QString &report) override;
 
 private:
     QPushButton *m_reset = nullptr;

@@ -115,6 +115,10 @@ bool AcpClient::launchInternal() {
     m_stdoutBuf.clear();
     m_lastStderr.clear();
     m_pending.clear();
+    if (!m_forkParentId.isEmpty()) {
+        m_forkParentId.clear();
+        emit forkFailed(tr("Hermes stopped before the branch was made."));
+    }
 
     // Where the agent lives is the transport's business. A local launch
     // re-resolves the executable every time (an update may have moved it); a
@@ -181,6 +185,10 @@ void AcpClient::stopProcess() {
     transport->deleteLater();
     m_connected = false;
     m_pending.clear();
+    if (!m_forkParentId.isEmpty()) {
+        m_forkParentId.clear();
+        emit forkFailed(tr("Hermes stopped before the branch was made."));
+    }
     m_stdoutBuf.clear();
 }
 
@@ -252,6 +260,10 @@ void AcpClient::onTransportExited(int code, bool crashed) {
     }
     m_connected = false;
     m_pending.clear();
+    if (!m_forkParentId.isEmpty()) {
+        m_forkParentId.clear();
+        emit forkFailed(tr("Hermes stopped before the branch was made."));
+    }
     m_stdoutBuf.clear();
     cancelPendingPermissions(false);
 
@@ -635,6 +647,25 @@ bool AcpClient::canListSessions() const {
     return m_agentCaps.value("sessionCapabilities").toObject().contains("list");
 }
 
+bool AcpClient::canForkSessions() const {
+    return m_agentCaps.value("sessionCapabilities").toObject().contains("fork");
+}
+
+bool AcpClient::forkSession(const QString &cwd) {
+    if (!m_connected || !m_sessionReady || m_sessionId.isEmpty() || !canForkSessions()
+        || !m_forkParentId.isEmpty())
+        return false;
+    QJsonObject params;
+    params["sessionId"] = m_sessionId;
+    params["cwd"] = cwd.isEmpty() ? m_sessionCwd : cwd;
+    params["mcpServers"] = QJsonArray();
+    m_forkParentId = m_sessionId;
+    if (sendRequest(m_nextReqId++, QStringLiteral("session/fork"), params, ReqKind::ForkSession))
+        return true;
+    m_forkParentId.clear();
+    return false;
+}
+
 bool AcpClient::canResumeSessions() const {
     if (!m_agentCaps.contains("sessionCapabilities")) return true;
     return m_agentCaps.value("sessionCapabilities").toObject().contains("resume")
@@ -886,7 +917,25 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             }
             return;
         case ReqKind::QuietPrompt:
-            if (key == QString::number(m_quietReqId)) finishQuiet(false);
+            if (key == QString::number(m_quietReqId)) {
+                // Keep Hermes's reason: what streamed before the error, else
+                // the error itself (e.g. unsupported_model_options).
+                if (m_quietOutput.trimmed().isEmpty()) {
+                    const QString details = e.value("data").toObject().value("details").toString();
+                    if (details == QLatin1String("unsupported_model_options"))
+                        m_quietOutput = tr("Hermes can't apply those model options over this connection "
+                                           "(unsupported_model_options).");
+                    else if (!details.isEmpty())
+                        m_quietOutput = tr("Hermes couldn't run that: %1 (%2).").arg(text, details);
+                    else if (!text.isEmpty())
+                        m_quietOutput = tr("Hermes couldn't run that: %1.").arg(text);
+                }
+                finishQuiet(false);
+            }
+            return;
+        case ReqKind::ForkSession:
+            m_forkParentId.clear();
+            emit forkFailed(text.isEmpty() ? message : text);
             return;
         case ReqKind::SetConfigOption:
         case ReqKind::SetMode: {
@@ -980,6 +1029,15 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
     case ReqKind::SetMode:
         m_configChanges.remove(key);
         break;
+    case ReqKind::ForkSession: {
+        QString child = result.value("sessionId").toString();
+        if (child.isEmpty()) child = result.value("session_id").toString();
+        const QString parent = m_forkParentId;
+        m_forkParentId.clear();
+        if (child.isEmpty()) emit forkFailed(tr("Hermes didn't return the new session's id."));
+        else emit sessionForked(child, parent);
+        break;
+    }
     }
 }
 

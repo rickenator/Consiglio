@@ -42,6 +42,7 @@ enum class CommandApply {
     ConfigOption,   // session/set_config_option
     QuietCommand,   // hidden /command; output stays in the dialog
     NewSession,     // ACP session/new
+    ForkSession,    // ACP session/fork (falls back to the quiet /command on an agent without it)
     OpenSettings,   // existing Settings page
     OpenPalette,    // command palette, optional prefill
     CheckUpdates,   // existing updater
@@ -99,6 +100,7 @@ struct CommandApplyRequest {
     bool keepOpen = false;        // live panels: apply, then refresh instead of closing
     bool reseedAfter = true;      // when keepOpen, ask Hermes for a fresh list
     QString sessionCwd;           // workspace for ResumeSession
+    bool stayHere = false;        // ForkSession: keep working in the parent session
     QString settingsPage;
     QString paletteQuery;
     QList<CommandConfigChange> changes;   // what the user confirmed (empty = not a setting)
@@ -108,6 +110,16 @@ struct CommandApplyRequest {
 class CommandUi {
 public:
     static CommandPlan planFor(const QString &name);
+    // Hermes answers some commands with a normal reply that is really a
+    // refusal ("/x is not available on the shared gateway yet", "Usage: /x …",
+    // "No user message found to undo", "/fast is only available for …").
+    // Returns the message to show, or an empty string for a real report.
+    // forSeed = true is stricter: a bare report that starts with "Usage:" or
+    // "Unknown" can still be a valid seed.
+    static QString refusalOf(const QString &reply, bool forSeed = false);
+    // A Hermes documentation link (the parity table and other docs pages), not
+    // a portal or billing page.
+    static bool isDocsUrl(const QString &url);
     static bool hasNativeUi(const QString &name);
     static bool isAppLink(const QString &name);
     // TUI-only / petdex chrome: advertised or not, it stays out of menus and the palette.
