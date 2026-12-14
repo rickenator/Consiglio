@@ -1067,14 +1067,19 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
                 emit slashCommandRequested();
                 return true; // don't insert the "/" character.
             }
-            // A "/" at any non-first position → file-system picker (Hermes CLI).
-            // The "/" itself is NOT inserted; the chosen path replaces it.
-            // If a "." immediately precedes the cursor, the user typed "./" —
-            // "current directory": the picker roots at cwd and inserts "./rel".
-            const int pos = m_input->textCursor().position();
+            // Bug 014: a "/" typed inside text ("see http:/", "and/or") is a
+            // character; swallowing it left the composer unchanged. The path
+            // picker opens only for a "/" that starts a word, and it inserts
+            // the "/" itself, so cancelling the picker keeps what was typed.
+            QTextCursor cursor = m_input->textCursor();
+            const int pos = cursor.position();
             const QString text = m_input->toPlainText();
-            const bool relative = pos > 0 && text.at(pos - 1) == '.';
-            emit filePathRequested(pos, relative);
+            const QChar before = pos > 0 ? text.at(pos - 1) : QChar();
+            if (pos > 0 && !before.isSpace() && before != QLatin1Char('('))
+                return false;
+            cursor.insertText(QStringLiteral("/"));
+            const bool relative = pos > 0 && before == QLatin1Char('.');
+            emit filePathRequested(pos + 1, relative);
             return true;
         }
     }

@@ -843,6 +843,52 @@ QStringList SkillsHost::applyLines() const {
     return {};
 }
 
+CommandApplyRequest SkillsHost::request() const {
+    // Hermes 0.23/1.0 refuse /skills search|inspect|install over ACP ("not
+    // available on the shared gateway yet"). The skills hub is served by the
+    // hermes CLI instead.
+    CommandApplyRequest req = LivePanelHost::request();
+    const QString a = liveAction();
+    const QString text = textArgument().trimmed();
+    const QString selected = selectedValue().trimmed();
+    const QString S = QStringLiteral("skills");
+    if (a == QLatin1String("search")) {
+        req.cliKind = QStringLiteral("skills-search");
+        req.cliArgs = text.isEmpty()
+            ? QStringList{S, QStringLiteral("browse")}
+            : QStringList{S, QStringLiteral("search"), text, QStringLiteral("--json"),
+                          QStringLiteral("--limit"), QStringLiteral("25")};
+    } else if (a == QLatin1String("inspect") && !selected.isEmpty()) {
+        req.cliKind = QStringLiteral("skills-inspect");
+        req.cliArgs = QStringList{S, QStringLiteral("inspect"), selected};
+    } else if (a == QLatin1String("install")) {
+        const QString id = !text.isEmpty() ? text : selected;
+        if (id.isEmpty()) return req;
+        req.cliKind = QStringLiteral("skills-install");
+        req.cliArgs = QStringList{S, QStringLiteral("install"), id, QStringLiteral("--yes")};
+    } else {
+        return req;
+    }
+    req.method = CommandApply::HermesCli;
+    req.keepOpen = true;
+    req.reseedAfter = false;
+    return req;
+}
+
+void SkillsHost::showCliOutput(const QString &text, const QString &status) {
+    if (m_body) {
+        m_body->setPlainText(text);
+        m_body->setVisible(true);
+    }
+    if (!status.isEmpty()) setStatusText(status);
+}
+
+void SkillsHost::showSearchResults(const QList<CommandPickerItem> &results, const QString &status) {
+    setLiveItems(results, true);
+    if (m_body) m_body->clear();
+    setStatusText(status);
+}
+
 QList<QPair<QString, QString>> RollbackHost::actions() const {
     return {
         {QStringLiteral("restore"), CommandHostDialog::tr("Restore selected")},

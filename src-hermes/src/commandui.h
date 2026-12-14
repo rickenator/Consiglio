@@ -43,6 +43,7 @@ enum class CommandApply {
     QuietCommand,   // hidden /command; output stays in the dialog
     NewSession,     // ACP session/new
     ForkSession,    // ACP session/fork (falls back to the quiet /command on an agent without it)
+    HermesCli,      // the hermes CLI on this computer (commands ACP doesn't serve)
     OpenSettings,   // existing Settings page
     OpenPalette,    // command palette, optional prefill
     CheckUpdates,   // existing updater
@@ -101,6 +102,8 @@ struct CommandApplyRequest {
     bool reseedAfter = true;      // when keepOpen, ask Hermes for a fresh list
     QString sessionCwd;           // workspace for ResumeSession
     bool stayHere = false;        // ForkSession: keep working in the parent session
+    QStringList cliArgs;          // HermesCli: arguments after "hermes"
+    QString cliKind;              // HermesCli: skills-list|skills-search|skills-inspect|skills-install|profile-export|profile-import
     QString settingsPage;
     QString paletteQuery;
     QList<CommandConfigChange> changes;   // what the user confirmed (empty = not a setting)
@@ -120,6 +123,11 @@ public:
     // A Hermes documentation link (the parity table and other docs pages), not
     // a portal or billing page.
     static bool isDocsUrl(const QString &url);
+    // Commands Hermes answers only for messaging gateways (Telegram, Discord,
+    // …); over ACP they reply "not available on the shared gateway yet" or
+    // would act on the gateway itself (/restart).
+    static bool isGatewayOnly(const QString &name);
+    static bool isVoiceCommand(const QString &name);
     static bool hasNativeUi(const QString &name);
     static bool isAppLink(const QString &name);
     // TUI-only / petdex chrome: advertised or not, it stays out of menus and the palette.

@@ -324,7 +324,6 @@ public:
         m_shell = &shell;
         shell.buildExportForm();
     }
-    bool dirty() const override { return true; }
     QString line() const override {
         if (!m_shell) return slash();
         QString l = slash();
@@ -332,6 +331,23 @@ public:
         if (!m_shell->archivePath().isEmpty())
             l += QStringLiteral(" -o ") + m_shell->archivePath();
         return l;
+    }
+    bool dirty() const override {
+        // "hermes profile export" needs the profile name.
+        return m_shell && !m_shell->profileName().trimmed().isEmpty();
+    }
+    CommandApplyRequest request() const override {
+        // Hermes 0.23/1.0 refuse /export over ACP; the CLI does it.
+        CommandApplyRequest req = CommandHost::request();
+        req.method = CommandApply::HermesCli;
+        req.cliKind = QStringLiteral("profile-export");
+        if (m_shell) {
+            req.cliArgs = QStringList{QStringLiteral("profile"), QStringLiteral("export"),
+                                      m_shell->profileName().trimmed()};
+            if (!m_shell->archivePath().trimmed().isEmpty())
+                req.cliArgs << QStringLiteral("-o") << m_shell->archivePath().trimmed();
+        }
+        return req;
     }
 };
 
@@ -351,6 +367,19 @@ public:
         if (!m_shell->profileName().isEmpty())
             l += QStringLiteral(" --name ") + m_shell->profileName();
         return l;
+    }
+    CommandApplyRequest request() const override {
+        // Hermes 0.23/1.0 refuse /import over ACP; the CLI does it.
+        CommandApplyRequest req = CommandHost::request();
+        req.method = CommandApply::HermesCli;
+        req.cliKind = QStringLiteral("profile-import");
+        if (m_shell) {
+            req.cliArgs = QStringList{QStringLiteral("profile"), QStringLiteral("import"),
+                                      m_shell->archivePath().trimmed()};
+            if (!m_shell->profileName().trimmed().isEmpty())
+                req.cliArgs << QStringLiteral("--name") << m_shell->profileName().trimmed();
+        }
+        return req;
     }
 };
 
