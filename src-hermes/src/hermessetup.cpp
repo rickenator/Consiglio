@@ -156,6 +156,8 @@ HermesSetup::Detection HermesSetup::detect(const Environment &env, int versionTi
         p.setProcessEnvironment(pe);
         p.start(d.executable, {QStringLiteral("--version")});
         if (p.waitForFinished(versionTimeoutMs) && p.exitStatus() == QProcess::NormalExit) {
+            d.versionChecked = true;
+            d.versionFailed = p.exitCode() != 0;
             static const QRegularExpression ansi(QStringLiteral("\\x1B\\[[0-?]*[ -/]*[@-~]"));
             QString out = QString::fromUtf8(p.readAll());
             out.remove(ansi);
@@ -166,6 +168,8 @@ HermesSetup::Detection HermesSetup::detect(const Environment &env, int versionTi
             p.waitForFinished(1000);
         }
     }
+    if (d.executableFound() && !d.dataExists && d.versionChecked && d.versionFailed)
+        d.brokenExecutable = QDir::toNativeSeparators(d.executable);
     return d;
 }
 
@@ -292,14 +296,25 @@ QString existingHermesGuard() {
     // install don't, so a retry can finish it.
     return QStringLiteral(
         "found=''\n"
+        "data=''\n"
+        "exe=''\n"
         "for d in \"${HERMES_HOME:-$HOME/.hermes}\" \"$HOME/.hermes\"; do\n"
-        "  for m in config.yaml .env state.db skills sessions auth.json hermes-agent/.hermes/bin/hermes "
-        "hermes-agent/venv/bin/hermes bin/hermes; do\n"
-        "    [ -e \"$d/$m\" ] && found=\"$d/$m\"\n"
+        "  for m in config.yaml .env state.db skills sessions auth.json; do\n"
+        "    [ -e \"$d/$m\" ] && data=\"$d/$m\"\n"
+        "  done\n"
+        "  for m in hermes-agent/.hermes/bin/hermes hermes-agent/venv/bin/hermes bin/hermes; do\n"
+        "    [ -e \"$d/$m\" ] && exe=\"$d/$m\"\n"
         "  done\n"
         "done\n"
-        "[ -e \"$HOME/.local/bin/hermes\" ] && found=\"$HOME/.local/bin/hermes\"\n"
-        "command -v hermes >/dev/null 2>&1 && found=$(command -v hermes)\n"
+        "[ -e \"$HOME/.local/bin/hermes\" ] && exe=\"$HOME/.local/bin/hermes\"\n"
+        "command -v hermes >/dev/null 2>&1 && exe=$(command -v hermes)\n"
+        "found=\"$data\"\n"
+        "if [ -z \"$found\" ] && [ -n \"$exe\" ]; then\n"
+        // A launcher that doesn't run, with none of the user's data, is what an
+        // install that failed part-way leaves behind; running the installer
+        // again finishes it. Anything that runs is an existing Hermes.
+        "  if \"$exe\" --version >/dev/null 2>&1; then found=\"$exe\"; fi\n"
+        "fi\n"
         "if [ -n \"$found\" ]; then\n"
         "  hint \"A Hermes is already installed here ($found). Consiglio never installs over an existing Hermes; "
         "use it as it is instead.\"\n"

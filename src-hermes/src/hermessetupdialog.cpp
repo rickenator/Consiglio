@@ -173,8 +173,10 @@ QString HermesSetupDialog::existingHermesAt(Option option) const {
                 return QDir::toNativeSeparators(QDir(home).filePath(QString::fromLatin1(marker)));
         return {};
     }
-    const auto d = HermesSetup::detect(m_env, 0);
-    if (d.executableFound()) return QDir::toNativeSeparators(d.executable);
+    // The version probe tells a working Hermes from the broken launcher a
+    // failed install leaves behind (which installing again may finish).
+    const auto d = HermesSetup::detect(m_env, 3000);
+    if (d.workingHermesFound()) return QDir::toNativeSeparators(d.executable);
     if (d.dataExists) return d.dataDir;
     return {};
 }
@@ -183,9 +185,12 @@ bool HermesSetupDialog::confirmInstall(const HermesSetup::InstallCommand &cmd, b
     if (!m_confirm) return false;
     const QString where = separate
         ? tr("Everything goes under %1 (HOME and HERMES_HOME are pointed there).").arg(QDir::toNativeSeparators(separateRoot()))
-        : tr("It creates %1 (Hermes's data), a hermes launcher in %2, and may add that folder to your shell profile's PATH.")
-              .arg(QDir::toNativeSeparators(cmd.hermesHome.isEmpty() ? QDir(m_env.home).filePath(".hermes") : cmd.hermesHome),
-                   QDir::toNativeSeparators(QDir(m_env.home).filePath(".local/bin")));
+        : m_env.windows
+            ? tr("It creates %1 (Hermes's data and the hermes command) and may add it to your PATH.")
+                  .arg(QDir::toNativeSeparators(cmd.hermesHome))
+            : tr("It creates %1 (Hermes's data), a hermes launcher in %2, and may add that folder to your shell profile's PATH.")
+                  .arg(QDir::toNativeSeparators(cmd.hermesHome.isEmpty() ? QDir(m_env.home).filePath(".hermes") : cmd.hermesHome),
+                       QDir::toNativeSeparators(QDir(m_env.home).filePath(".local/bin")));
     return m_confirm(tr("Install Hermes Agent?"),
                      tr("Consiglio checked: no Hermes is installed here, so nothing existing is replaced.\n\n"
                         "This downloads and runs the official installer from hermes-agent.nousresearch.com. %1\n\n"
@@ -210,16 +215,19 @@ void HermesSetupDialog::build() {
     if (sandboxed() && !d.executableFound())
         subtitle = tr("Sandbox mode: no hermes was found. An install goes inside %1 and touches nothing "
                       "outside it.").arg(QDir::toNativeSeparators(m_env.sandboxRoot));
-    else if (d.executableFound())
+    else if (d.workingHermesFound())
         subtitle = tr("Consiglio found a Hermes Agent on this computer. Choose how to use it — nothing is "
                       "installed or changed until you continue.");
     else if (d.dataExists)
         subtitle = tr("Consiglio found Hermes data but no hermes executable. Nothing is installed or changed "
                       "until you continue.");
+    else if (!d.brokenExecutable.isEmpty())
+        subtitle = tr("A previous Hermes install didn't finish: the hermes it left behind doesn't run. "
+                      "Installing again finishes it; nothing of yours is there to replace.");
     else
         subtitle = tr("Consiglio talks to Hermes Agent, which isn't installed yet.");
     l->addWidget(header(d.anythingFound() ? "shield-check" : "download",
-                        d.executableFound() ? tr("Existing Hermes found") : tr("Set up Hermes Agent"),
+                        d.workingHermesFound() ? tr("Existing Hermes found") : tr("Set up Hermes Agent"),
                         subtitle, this));
 
     // What was found.
@@ -255,12 +263,12 @@ void HermesSetupDialog::build() {
         : tr("Not available on Windows: the Hermes installer always adds itself to your user PATH, which "
              "would change which hermes your terminals run.");
 
-    if (d.executableFound()) {
+    if (d.workingHermesFound()) {
         addOption(Option::UseExisting, tr("Use this Hermes as it is (recommended)"),
                   tr("Consiglio won't modify, update, reinstall or migrate its configuration, environment or "
                      "data. It keeps finding hermes the usual way, so `hermes update` keeps working."));
     }
-    if (!sandboxed() && !d.executableFound() && !d.dataExists) {
+    if (!sandboxed() && !d.workingHermesFound() && !d.dataExists) {
         addOption(Option::InstallOfficial, tr("Install Hermes with the official installer"),
                   m_terminalAvailable()
                       ? tr("Opens a terminal running the installer from hermes-agent.nousresearch.com, so you can "
@@ -377,7 +385,7 @@ void HermesSetupDialog::build() {
     connect(m_exePath, &QLineEdit::textChanged, this, [this]() { updateState(); });
 
     // Defaults: an existing Hermes is used as-is.
-    if (d.executableFound()) selectOption(Option::UseExisting);
+    if (d.workingHermesFound()) selectOption(Option::UseExisting);
     else if (sandboxed()) selectOption(Option::InstallSeparate);
     else if (!d.dataExists) selectOption(Option::InstallOfficial);
     else selectOption(Option::ChooseExecutable);
@@ -421,6 +429,10 @@ void HermesSetupDialog::rebuildDetails() {
         if (d.skillCount > 0) flow->addWidget(chip("sparkles", d.skillCount == 1 ? tr("1 skill") : tr("%1 skills").arg(d.skillCount), chips));
         if (d.hasCheckout) flow->addWidget(chip("package", tr("install (hermes-agent)"), chips));
         addRow(QString(), chips);
+    } else if (!d.brokenExecutable.isEmpty()) {
+        addRow(tr("Note"), text(tr("%1 was left by an install that didn't finish, and it doesn't run%2. "
+                                   "Installing again finishes it.").arg(d.brokenExecutable,
+                                   d.version.isEmpty() ? QString() : tr(" (%1)").arg(d.version)), "faint", c));
     } else if (!d.leftoverDir.isEmpty() && !d.executableFound()) {
         addRow(tr("Note"), text(tr("%1 holds what an unfinished install left behind (no settings, keys, sessions "
                                    "or skills). Installing again reuses it.").arg(d.leftoverDir), "faint", c));
@@ -598,7 +610,8 @@ bool HermesSetupDialog::hermesAppeared() {
         return false;
     }
     m_detection = HermesSetup::detect(m_env, 3000);
-    if (!m_detection.executableFound()) return false;
+    // A launcher that doesn't run isn't a finished install.
+    if (!m_detection.workingHermesFound()) return false;
     HermesSetup::saveChoice(HermesSetup::Choice::Installed);
     succeed(HermesSetup::Choice::Installed);
     return true;
@@ -709,7 +722,7 @@ void HermesSetupDialog::checkTerminalInstall(bool clicked) {
     // (it then asks setup questions), so continuing now needs a second click.
     const auto d = HermesSetup::detect(m_env, 0);
     const bool present = m_pendingInstall == Option::InstallSeparate ? !existingHermesAt(Option::InstallSeparate).isEmpty()
-                                                                     : d.executableFound();
+                                                                     : d.workingHermesFound();
     if (!present) {
         setStatus(tr("The installer is still running in the terminal. Consiglio continues by itself when it finishes."));
         return;

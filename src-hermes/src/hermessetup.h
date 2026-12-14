@@ -37,6 +37,11 @@ public:
         QString source;        // "HERMES_BIN", "PATH" or "standard location"
         QString version;       // first line of `--version`, may be empty
         QString hermesBinProblem;  // $HERMES_BIN set but not usable
+        // The executable was run with --version and it failed (non-zero exit):
+        // e.g. a half-installed Hermes ("no dependency environment is
+        // committed"). Only meaningful when versionChecked is true.
+        bool versionChecked = false;
+        bool versionFailed = false;
         // Data folder (config, keys, sessions, skills)
         QString dataDir;       // the folder found, or the default if none
         bool dataExists = false;
@@ -51,9 +56,16 @@ public:
         // install leaves behind. Not an existing Hermes; a fresh install may
         // reuse it.
         QString leftoverDir;
+        // A hermes executable that doesn't run, with none of the user's data
+        // next to it: what an install that failed part-way leaves behind.
+        // Not a working Hermes; installing again may finish it.
+        QString brokenExecutable;
+
+        // A Hermes that is really there (runs, or has the user's data).
+        bool workingHermesFound() const { return executableFound() && brokenExecutable.isEmpty(); }
 
         bool executableFound() const { return !executable.isEmpty(); }
-        bool anythingFound() const { return executableFound() || dataExists; }
+        bool anythingFound() const { return workingHermesFound() || dataExists; }
     };
 
     // versionTimeoutMs = 0 skips the version probe.
