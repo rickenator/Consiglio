@@ -85,6 +85,11 @@ public:
     // No hermes executable resolves for the local host (shown as "Hermes
     // isn't installed" with an Install action, not as a crash).
     bool hermesMissing() const { return m_hermesMissing; }
+    // "Connect a local model" (window-modal); also offers Hermes's cloud setup.
+    class LocalProviderDialog *openProviderSetup();
+    // Hermes answered but has no AI provider (hermes status, an empty model
+    // list, or its own "not connected to any provider" reply).
+    bool noProvider() const { return m_noProvider; }
     // Build (but don't exec) dialogs — used by the screenshot tour.
     QDialog *createCommandDialog(const QString &name, const QString &prefill = QString());
     // Seed an already-built command dialog the same way opening it from the menu would.
@@ -216,6 +221,13 @@ private:
     bool m_hermesMissing = false;
     bool m_offerProviderSetup = false;   // just installed: suggest a provider once connected
     QPointer<class HermesSetupDialog> m_setupDialog;
+    QPointer<class LocalProviderDialog> m_providerDialog;
+    bool m_noProvider = false;
+    bool m_awaitingTerminalSetup = false;   // a provider wizard is open in a terminal
+    void checkProvider();
+    void providerApplied(const QString &model, const QString &baseUrl);
+    void configRestored();
+    void openCloudProviderSetup();
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;
     QString m_sessionTitle;  // last title reported by the active session

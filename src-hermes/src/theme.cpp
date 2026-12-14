@@ -502,6 +502,7 @@ QLabel[role="section"] {
 QLabel[role="muted"] { color: %textMuted; }
 QLabel[role="faint"] { color: %textFaint; }
 QLabel[role="error"] { color: %danger; }
+QLabel[role="warning"] { color: %warning; }
 QLabel[role="mono"] { font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
 QLabel[role="badge"] {
     background: %accentSoft; color: %text; border-radius: %p9px; padding: %p2px %p8px;

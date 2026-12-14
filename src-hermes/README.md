@@ -58,7 +58,7 @@ store.
   (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash` on Linux, macOS and WSL2;
   `iex (irm https://hermes-agent.nousresearch.com/install.ps1)` on Windows). Then configure a
   provider with `hermes setup` or `hermes model`, and check it with `hermes doctor`.
-- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
+- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Network, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
   On macOS: `brew install cmake qt@5`, then pass `-DCMAKE_PREFIX_PATH="$(brew --prefix qt@5)"`
   to CMake. On Windows: Qt 5.15 for MSVC and Visual Studio 2019+. CI builds and tests it on
   Linux, Windows, macOS Intel and Apple Silicon.

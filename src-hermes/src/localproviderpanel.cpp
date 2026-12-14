@@ -1,0 +1,501 @@
+#include "localproviderpanel.h"
+
+#include "hermessetup.h"
+#include "hostmanager.h"
+#include "theme.h"
+#include "uiutil.h"
+
+#include <QButtonGroup>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QDialogButtonBox>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QLocale>
+#include <QPointer>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QUrl>
+#include <QVBoxLayout>
+
+namespace {
+
+Theme &th() { return Theme::instance(); }
+
+QLabel *mkLabel(const QString &text, const QString &role, QWidget *parent) {
+    auto *l = new QLabel(text, parent);
+    if (!role.isEmpty()) l->setProperty("role", role);
+    l->setWordWrap(true);
+    return l;
+}
+
+QPushButton *mkButton(const QString &text, const QString &icon, const QString &tip, QWidget *parent,
+                      const QString &role = QString()) {
+    auto *b = new QPushButton(text, parent);
+    if (!icon.isEmpty()) {
+        b->setIcon(th().icon(icon, role == QLatin1String("primary") ? th().tokens().accentText : QColor()));
+        b->setIconSize(QSize(th().px(15), th().px(15)));
+    }
+    if (!role.isEmpty()) b->setProperty("role", role);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setAutoDefault(false);
+    ui::describe(b, text, tip);
+    return b;
+}
+
+void repolish(QWidget *w) {
+    w->style()->unpolish(w);
+    w->style()->polish(w);
+}
+
+} // namespace
+
+// ─── Backups / rollback ───────────────────────────────────────────────────
+
+ConfigBackupsDialog::ConfigBackupsDialog(QWidget *parent) : QDialog(parent) {
+    setObjectName(QStringLiteral("configBackups"));
+    setWindowTitle(tr("Hermes config backups"));
+    auto *l = new QVBoxLayout(this);
+    l->addWidget(mkLabel(tr("Consiglio saves a copy of Hermes's config.yaml before every change it makes. "
+                            "Restore one to undo a change; the current file is saved first."), "muted", this));
+    auto *where = mkLabel(HermesConfig::configPath(), "faint", this);
+    where->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    l->addWidget(where);
+    m_list = new QListWidget(this);
+    m_list->setObjectName(QStringLiteral("backupList"));
+    m_list->setMinimumHeight(th().px(160));
+    ui::describe(m_list, tr("Backups"));
+    l->addWidget(m_list, 1);
+    m_status = mkLabel(QString(), "faint", this);
+    m_status->setObjectName(QStringLiteral("backupStatus"));
+    m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    l->addWidget(m_status);
+    auto *row = new QHBoxLayout();
+    auto *folder = mkButton(tr("Open Folder"), "folder-open", tr("Show the backups in your file manager"), this);
+    m_restore = mkButton(tr("Restore…"), "archive-restore", tr("Put this backup back as config.yaml"), this, "primary");
+    m_restore->setObjectName(QStringLiteral("backupRestore"));
+    auto *close = new QPushButton(tr("Close"), this);
+    close->setDefault(true);
+    row->addWidget(folder);
+    row->addStretch(1);
+    row->addWidget(m_restore);
+    row->addWidget(close);
+    l->addLayout(row);
+    connect(close, &QPushButton::clicked, this, &QDialog::accept);
+    connect(folder, &QPushButton::clicked, this, []() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(HermesConfig::configPath()).absolutePath()));
+    });
+    connect(m_restore, &QPushButton::clicked, this, &ConfigBackupsDialog::restoreSelected);
+    connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) { m_restore->setEnabled(row >= 0); });
+    resize(th().px(560), th().px(380));
+    reload();
+}
+
+void ConfigBackupsDialog::reload() {
+    m_backups = HermesConfig::backups();
+    m_list->clear();
+    const QDateTime now = QDateTime::currentDateTime();
+    for (const auto &b : m_backups) {
+        auto *item = new QListWidgetItem(tr("%1  ·  %2  ·  %3 bytes")
+                                             .arg(QLocale().toString(b.when, QLocale::ShortFormat),
+                                                  ui::relativeTime(b.when, now))
+                                             .arg(b.size),
+                                         m_list);
+        item->setToolTip(b.path);
+    }
+    if (m_backups.isEmpty()) {
+        m_status->setText(tr("No backups yet. One is made the first time Consiglio changes a Hermes setting."));
+    }
+    m_list->setCurrentRow(m_backups.isEmpty() ? -1 : 0);
+    m_restore->setEnabled(!m_backups.isEmpty());
+}
+
+int ConfigBackupsDialog::count() const { return m_backups.size(); }
+void ConfigBackupsDialog::select(int row) { m_list->setCurrentRow(row); }
+QString ConfigBackupsDialog::statusText() const { return m_status->text(); }
+
+bool ConfigBackupsDialog::restoreSelected() {
+    const int row = m_list->currentRow();
+    if (row < 0 || row >= m_backups.size()) return false;
+    const auto backup = m_backups.at(row);
+    if (!HermesConfig::confirmRestore(this, backup, HermesConfig::configPath())) {
+        m_status->setText(tr("Nothing was restored."));
+        return false;
+    }
+    QString safety, error;
+    if (!HermesConfig::restore(backup.path, &safety, &error)) {
+        m_status->setProperty("role", "error");
+        repolish(m_status);
+        m_status->setText(error);
+        return false;
+    }
+    m_status->setProperty("role", "faint");
+    repolish(m_status);
+    reload();
+    m_status->setText(safety.isEmpty()
+        ? tr("✓ Restored %1. New sessions use it.").arg(QFileInfo(backup.path).fileName())
+        : tr("✓ Restored %1. The file it replaced is saved as %2. New sessions use it.")
+              .arg(QFileInfo(backup.path).fileName(), QFileInfo(safety).fileName()));
+    emit restored(backup.path);
+    return true;
+}
+
+// ─── Connect a local model ────────────────────────────────────────────────
+
+LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
+    setObjectName(QStringLiteral("localProviderPanel"));
+    auto *l = new QVBoxLayout(this);
+    l->setContentsMargins(0, 0, 0, 0);
+    l->setSpacing(th().px(10));
+
+    m_unavailable = mkLabel(QString(), "warning", this);
+    m_unavailable->setObjectName(QStringLiteral("providerUnavailable"));
+    m_unavailable->setVisible(false);
+    l->addWidget(m_unavailable);
+    m_setup = mkButton(tr("Set up Hermes…"), "download", tr("Find or install Hermes first"), this, "primary");
+    m_setup->setObjectName(QStringLiteral("providerSetupHermes"));
+    m_setup->setVisible(false);
+    l->addWidget(m_setup, 0, Qt::AlignLeft);
+    connect(m_setup, &QPushButton::clicked, this, &LocalProviderPanel::setupRequested);
+
+    m_current = mkLabel(tr("Reading Hermes's current model…"), "muted", this);
+    m_current->setObjectName(QStringLiteral("providerCurrent"));
+    m_current->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    l->addWidget(m_current);
+
+    l->addWidget(mkLabel(tr("SERVER"), "section", this));
+    m_presets = new QButtonGroup(this);
+    auto *presetBox = new QWidget(this);
+    auto *pl = new QVBoxLayout(presetBox);
+    pl->setContentsMargins(0, 0, 0, 0);
+    pl->setSpacing(th().px(4));
+    for (const auto &p : LocalProvider::presets()) {
+        auto *rb = new QRadioButton(p.baseUrl.isEmpty() ? p.name : QStringLiteral("%1   %2").arg(p.name, p.baseUrl),
+                                    presetBox);
+        rb->setObjectName(QStringLiteral("preset_") + p.id);
+        rb->setProperty("presetId", p.id);
+        rb->setProperty("baseUrl", p.baseUrl);
+        rb->setProperty("hint", p.hint);
+        m_presets->addButton(rb);
+        pl->addWidget(rb);
+    }
+    l->addWidget(presetBox);
+
+    auto *urlRow = new QHBoxLayout();
+    urlRow->setSpacing(th().px(8));
+    m_url = new QLineEdit(this);
+    m_url->setObjectName(QStringLiteral("providerUrl"));
+    m_url->setPlaceholderText(tr("http://127.0.0.1:11434/v1"));
+    ui::describe(m_url, tr("Server address (OpenAI-compatible base URL)"));
+    m_check = mkButton(tr("Check"), "search-check", tr("Ask the server for its models"), this);
+    m_check->setObjectName(QStringLiteral("providerCheck"));
+    m_detect = mkButton(tr("Detect"), "search", tr("Look for Ollama, LM Studio and llama.cpp on this machine"), this);
+    m_detect->setObjectName(QStringLiteral("providerDetect"));
+    urlRow->addWidget(m_url, 1);
+    urlRow->addWidget(m_check);
+    urlRow->addWidget(m_detect);
+    l->addLayout(urlRow);
+    m_hint = mkLabel(QString(), "faint", this);
+    l->addWidget(m_hint);
+
+    l->addWidget(mkLabel(tr("MODEL"), "section", this));
+    auto *modelRow = new QHBoxLayout();
+    modelRow->setSpacing(th().px(8));
+    m_model = new QComboBox(this);
+    m_model->setObjectName(QStringLiteral("providerModel"));
+    m_model->setMinimumWidth(th().px(220));
+    ui::describe(m_model, tr("Model"));
+    m_apply = mkButton(tr("Use This Model…"), "plug",
+                       tr("Point Hermes at this server and model (shows the changes first)"), this, "primary");
+    m_apply->setObjectName(QStringLiteral("providerApply"));
+    modelRow->addWidget(m_model, 1);
+    modelRow->addWidget(m_apply);
+    l->addLayout(modelRow);
+
+    m_status = mkLabel(tr("Pick a server and click Check."), "faint", this);
+    m_status->setObjectName(QStringLiteral("providerStatus"));
+    m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    l->addWidget(m_status);
+
+    auto *foot = new QHBoxLayout();
+    foot->addWidget(mkLabel(tr("Writes model.provider, model.base_url and model.default with “hermes config set”, "
+                               "after you confirm. No API key is stored. config.yaml is backed up first."),
+                            "faint", this), 1);
+    m_backups = mkButton(tr("Backups…"), "history", tr("List config backups and roll one back"), this);
+    m_backups->setObjectName(QStringLiteral("providerBackups"));
+    foot->addWidget(m_backups, 0, Qt::AlignTop);
+    l->addLayout(foot);
+
+    connect(m_presets, QOverload<QAbstractButton *>::of(&QButtonGroup::buttonClicked), this, [this](QAbstractButton *b) {
+        const QString base = b->property("baseUrl").toString();
+        m_hint->setText(b->property("hint").toString());
+        if (!base.isEmpty()) m_url->setText(base);
+        else {
+            m_url->clear();
+            m_url->setFocus();
+        }
+        m_model->clear();
+        m_checkedUrl.clear();
+        updateButtons();
+    });
+    connect(m_url, &QLineEdit::textEdited, this, [this]() {
+        if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
+        m_model->clear();
+        m_checkedUrl.clear();
+        updateButtons();
+    });
+    connect(m_url, &QLineEdit::returnPressed, this, &LocalProviderPanel::check);
+    connect(m_check, &QPushButton::clicked, this, &LocalProviderPanel::check);
+    connect(m_detect, &QPushButton::clicked, this, &LocalProviderPanel::detect);
+    connect(m_apply, &QPushButton::clicked, this, &LocalProviderPanel::apply);
+    connect(m_backups, &QPushButton::clicked, this, &LocalProviderPanel::openBackups);
+    selectPreset(QStringLiteral("ollama"));
+
+    // Where Hermes runs decides whether this applies at all.
+    const HostProfile host = HostManager::active();
+    if (!host.isLocal()) {
+        m_available = false;
+        m_unavailable->setText(tr("Hermes runs on %1. Set its model there (hermes model), or switch the connection "
+                                  "back to This Machine.").arg(host.displayName()));
+    } else if (!HermesSetup::executableResolves(HermesSetup::Environment::current())) {
+        m_available = false;
+        m_unavailable->setText(tr("Hermes isn't installed on this machine yet. Set it up first, then connect a model."));
+        m_setup->setVisible(true);
+    }
+    m_unavailable->setVisible(!m_available);
+    m_current->setVisible(m_available);
+    updateButtons();
+}
+
+void LocalProviderPanel::showEvent(QShowEvent *e) {
+    QWidget::showEvent(e);
+    if (!m_currentLoaded && m_available) refreshCurrent();
+}
+
+QString LocalProviderPanel::url() const { return m_url->text().trimmed(); }
+void LocalProviderPanel::setUrl(const QString &url) {
+    m_url->setText(url);
+    if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
+    m_model->clear();
+    m_checkedUrl.clear();
+    updateButtons();
+}
+void LocalProviderPanel::selectPreset(const QString &id) {
+    for (auto *b : m_presets->buttons()) {
+        if (b->property("presetId").toString() == id) {
+            b->setChecked(true);
+            emit m_presets->buttonClicked(b);
+            return;
+        }
+    }
+}
+QString LocalProviderPanel::selectedModel() const { return m_model->currentText(); }
+QStringList LocalProviderPanel::models() const {
+    QStringList out;
+    for (int i = 0; i < m_model->count(); ++i) out << m_model->itemText(i);
+    return out;
+}
+QString LocalProviderPanel::statusText() const { return m_status->text(); }
+QString LocalProviderPanel::currentText() const { return m_current->text(); }
+
+void LocalProviderPanel::setStatus(const QString &text, const QString &role) {
+    m_status->setText(text);
+    m_status->setProperty("role", role);
+    repolish(m_status);
+}
+
+void LocalProviderPanel::setBusy(bool busy) {
+    m_busy = busy;
+    updateButtons();
+}
+
+void LocalProviderPanel::updateButtons() {
+    const bool on = m_available && !m_busy;
+    for (QWidget *w : {static_cast<QWidget *>(m_url), static_cast<QWidget *>(m_check),
+                       static_cast<QWidget *>(m_detect), static_cast<QWidget *>(m_model)})
+        w->setEnabled(on);
+    for (auto *b : m_presets->buttons()) b->setEnabled(on);
+    m_apply->setEnabled(on && !m_checkedUrl.isEmpty() && m_model->count() > 0);
+    m_backups->setEnabled(m_available);
+}
+
+void LocalProviderPanel::check() {
+    if (!m_available || m_busy) return;
+    QString error;
+    const QString base = LocalProvider::normalizeBaseUrl(url(), &error);
+    if (base.isEmpty()) {
+        setStatus(error, QStringLiteral("error"));
+        return;
+    }
+    m_url->setText(base);
+    setBusy(true);
+    setStatus(tr("Asking %1 for its models…").arg(base), QStringLiteral("faint"));
+    QPointer<LocalProviderPanel> self(this);
+    LocalProvider::probe(base, this, [self](const LocalProvider::ProbeResult &r) {
+        if (!self) return;
+        self->m_model->clear();
+        self->setBusy(false);
+        if (!r.ok()) {
+            self->m_checkedUrl.clear();
+            self->setStatus(r.message, QStringLiteral("error"));
+            self->updateButtons();
+            return;
+        }
+        self->m_checkedUrl = r.baseUrl;
+        self->m_model->addItems(r.models);
+        self->setStatus(tr("✓ %1 answered with %n model(s). Pick one and click Use This Model.", nullptr,
+                           r.models.size()).arg(r.baseUrl),
+                        QStringLiteral("faint"));
+        self->updateButtons();
+    });
+}
+
+void LocalProviderPanel::detect() {
+    if (!m_available || m_busy) return;
+    setBusy(true);
+    setStatus(tr("Looking for Ollama, LM Studio and llama.cpp on this machine…"), QStringLiteral("faint"));
+    QPointer<LocalProviderPanel> self(this);
+    LocalProvider::detect(this, [self](const QList<LocalProvider::ProbeResult> &results) {
+        if (!self) return;
+        self->setBusy(false);
+        const auto presets = LocalProvider::presets();
+        QStringList found;
+        int first = -1;
+        for (int i = 0; i < results.size(); ++i) {
+            if (results[i].ok() || results[i].error == LocalProvider::ProbeError::NoModels) {
+                found << presets.value(i).name;
+                if (first < 0 && results[i].ok()) first = i;
+            }
+        }
+        if (first < 0) {
+            self->setStatus(found.isEmpty()
+                ? tr("No local server found on the usual ports (11434, 1234, 8080). Start one, or enter its address.")
+                : tr("Found %1, but no model is loaded. Load or pull one, then Detect again.").arg(found.join(", ")),
+                QStringLiteral("error"));
+            return;
+        }
+        self->selectPreset(presets.value(first).id);
+        self->m_checkedUrl = results[first].baseUrl;
+        self->m_model->addItems(results[first].models);
+        self->setStatus(tr("✓ Found %1 with %n model(s).", nullptr, results[first].models.size())
+                            .arg(found.join(QStringLiteral(", "))),
+                        QStringLiteral("faint"));
+        self->updateButtons();
+    });
+}
+
+void LocalProviderPanel::apply() {
+    if (!m_available || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    const QString base = m_checkedUrl, model = m_model->currentText();
+    setBusy(true);
+    setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));
+    QPointer<LocalProviderPanel> self(this);
+    HermesConfig::apply(LocalProvider::hermesSettings(base, model), this,
+        [self, base, model](const HermesConfig::Result &r) {
+            if (!self) return;
+            self->setBusy(false);
+            switch (r.outcome) {
+            case HermesConfig::Outcome::Cancelled:
+                self->setStatus(tr("Nothing was changed."), QStringLiteral("faint"));
+                return;
+            case HermesConfig::Outcome::Unchanged:
+                self->setStatus(tr("Hermes already uses %1 at %2.").arg(model, base), QStringLiteral("faint"));
+                emit self->applied(model, base);
+                return;
+            case HermesConfig::Outcome::Failed:
+                self->setStatus(r.backupPath.isEmpty() ? r.error
+                                    : tr("%1\nYour previous config is saved as %2 (Backups… to restore it).")
+                                          .arg(r.error, QFileInfo(r.backupPath).fileName()),
+                                QStringLiteral("error"));
+                self->refreshCurrent();
+                return;
+            case HermesConfig::Outcome::Applied:
+                self->setStatus(r.backupPath.isEmpty()
+                                    ? tr("✓ Hermes now uses %1 at %2.").arg(model, base)
+                                    : tr("✓ Hermes now uses %1 at %2. Previous config saved as %3.")
+                                          .arg(model, base, QFileInfo(r.backupPath).fileName()),
+                                QStringLiteral("faint"));
+                self->refreshCurrent();
+                emit self->applied(model, base);
+                return;
+            }
+        });
+}
+
+void LocalProviderPanel::refreshCurrent() {
+    if (!m_available) return;
+    m_currentLoaded = true;
+    QPointer<LocalProviderPanel> self(this);
+    HermesConfig::read({QStringLiteral("model.provider"), QStringLiteral("model.base_url"), QStringLiteral("model.default")},
+        this, [self](const QList<HermesConfig::Change> &v, const QString &error) {
+            if (!self) return;
+            if (!error.isEmpty() || v.size() != 3) {
+                self->m_current->setText(tr("Couldn't read Hermes's current model: %1").arg(error));
+                return;
+            }
+            const auto provider = v[0], base = v[1], model = v[2];
+            if (!provider.wasSet && !model.wasSet) {
+                self->m_current->setText(tr("Hermes has no model provider yet."));
+            } else if (provider.oldValue == QLatin1String("custom") && base.wasSet) {
+                self->m_current->setText(tr("Hermes now uses: %1 at %2").arg(model.wasSet ? model.oldValue : tr("(no model)"),
+                                                                          base.oldValue));
+            } else {
+                self->m_current->setText(tr("Hermes now uses: %1 (%2)").arg(model.wasSet ? model.oldValue : tr("(no model)"),
+                                                                         provider.wasSet ? provider.oldValue : tr("auto")));
+            }
+        });
+}
+
+void LocalProviderPanel::openBackups() {
+    ConfigBackupsDialog dlg(this);
+    connect(&dlg, &ConfigBackupsDialog::restored, this, [this]() {
+        refreshCurrent();
+        emit restored();
+    });
+    dlg.exec();
+}
+
+// ─── Dialog wrapper ───────────────────────────────────────────────────────
+
+LocalProviderDialog::LocalProviderDialog(QWidget *parent) : QDialog(parent) {
+    setObjectName(QStringLiteral("localProviderDialog"));
+    setWindowTitle(tr("Connect a local model"));
+    auto *l = new QVBoxLayout(this);
+    l->setContentsMargins(th().px(20), th().px(18), th().px(20), th().px(14));
+    l->setSpacing(th().px(10));
+    auto *title = mkLabel(tr("Connect a local model"), "title", this);
+    l->addWidget(title);
+    l->addWidget(mkLabel(tr("Hermes needs a model to think with. Point it at one running on your own machine "
+                            "(Ollama, LM Studio, llama.cpp…): no account and no API key."), "muted", this));
+    m_panel = new LocalProviderPanel(this);
+    l->addWidget(m_panel, 1);
+    auto *row = new QHBoxLayout();
+    auto *cloud = mkButton(tr("Use a Cloud Provider Instead…"), "log-in",
+                           tr("Open Hermes's own provider setup (API keys, sign-in) in a terminal"), this);
+    cloud->setObjectName(QStringLiteral("providerCloud"));
+    auto *close = new QPushButton(tr("Close"), this);
+    close->setObjectName(QStringLiteral("providerClose"));
+    row->addWidget(cloud);
+    row->addStretch(1);
+    row->addWidget(close);
+    l->addLayout(row);
+    connect(close, &QPushButton::clicked, this, &QDialog::reject);
+    connect(cloud, &QPushButton::clicked, this, [this]() {
+        emit cloudSetupRequested();
+        reject();
+    });
+    connect(m_panel, &LocalProviderPanel::applied, this, [this](const QString &m, const QString &u) {
+        emit applied(m, u);
+        accept();
+    });
+    connect(m_panel, &LocalProviderPanel::restored, this, &LocalProviderDialog::restored);
+    connect(m_panel, &LocalProviderPanel::setupRequested, this, [this]() {
+        emit setupRequested();
+        reject();
+    });
+    resize(th().px(620), sizeHint().height());
+    ui::fitOnShow(this);
+}

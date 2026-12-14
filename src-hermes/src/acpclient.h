@@ -188,6 +188,10 @@ public:
     // Resolve the Hermes executable: an explicit request, else $HERMES_BIN,
     // else PATH lookup, else the bare name for the OS to resolve.
     static QString resolveExecutable(const QString &requested = QString());
+    // A JSON-RPC error as a person should read it. Hermes reports most
+    // failures as -32603 "Internal error" with the real reason in
+    // data.details; that reason (or a plain sentence) is what we show.
+    static QString describeError(int code, const QString &message, const QJsonValue &data);
 
     // Run a slash command without showing it in the conversation (used to
     // discover Hermes's full command list with "/commands N"). Queued behind

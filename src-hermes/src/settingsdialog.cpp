@@ -3,6 +3,9 @@
 #include "acpclient.h"
 #include "fontsettings.h"
 #include "hermescli.h"
+#include "hermesconfig.h"
+#include "localproviderpanel.h"
+#include "hostmanager.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
 #include "localmodel.h"
@@ -133,15 +136,17 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     body->addWidget(m_pages, 1);
 
     struct P { const char *id; const char *icon; QString title; QWidget *(SettingsDialog::*build)(); };
-    const QList<P> pages = {
+    QList<P> pages = {
         {"appearance", "palette", tr("Appearance"), &SettingsDialog::buildAppearance},
         {"session", "sliders-horizontal", tr("Session"), &SettingsDialog::buildSession},
         {"agent", "bot", tr("Hermes Agent"), &SettingsDialog::buildAgent},
+        {"provider", "plug", tr("Model Provider"), &SettingsDialog::buildProvider},
         {"connection", "network", tr("Connection"), &SettingsDialog::buildConnection},
-        {"localmodel", "cpu", tr("Local Model"), &SettingsDialog::buildLocalModel},
         {"config", "file-code", tr("Configuration"), &SettingsDialog::buildConfig},
         {"shortcuts", "keyboard", tr("Shortcuts"), &SettingsDialog::buildShortcuts},
     };
+    if (LocalModel::supported())
+        pages.insert(5, {"localmodel", "cpu", tr("Local Model"), &SettingsDialog::buildLocalModel});
     for (const auto &p : pages) {
         auto *item = new QListWidgetItem(th().icon(p.icon), p.title, m_nav);
         item->setData(Qt::UserRole, QString::fromLatin1(p.id));
@@ -535,10 +540,10 @@ QWidget *SettingsDialog::buildAgent() {
                 if (m.type == "terminal" && !m.args.isEmpty()) { args = m.args; break; }
             }
         }
-        openTerminal(args);
+        openHermesWizard(args);
     });
-    connect(model, &QPushButton::clicked, this, [this]() { openTerminal({"model"}); });
-    connect(wizard, &QPushButton::clicked, this, [this]() { openTerminal({"setup"}); });
+    connect(model, &QPushButton::clicked, this, [this]() { openHermesWizard({"model"}); });
+    connect(wizard, &QPushButton::clicked, this, [this]() { openHermesWizard({"setup"}); });
     l->addWidget(prov);
 
     l->addWidget(label(tr("EXECUTABLE"), "section", w));
@@ -707,6 +712,45 @@ void SettingsDialog::openTerminal(const QStringList &args) {
         box.setTextInteractionFlags(Qt::TextSelectableByMouse);
         box.exec();
     }
+}
+
+void SettingsDialog::openHermesWizard(const QStringList &args) {
+    if (!HostManager::active().isLocal()) {
+        openTerminal(args);   // the remote host's own config; not ours to back up
+        return;
+    }
+    QString backup, error;
+    if (!HermesConfig::prepareExternalEdit(this, QStringLiteral("hermes ") + args.join(QLatin1Char(' ')), &backup, &error)) {
+        if (!error.isEmpty()) QMessageBox::warning(this, tr("Hermes setup"), error);
+        return;
+    }
+    openTerminal(args);
+}
+
+// ─── Model provider: point Hermes at a local server ──────────────────────
+
+QWidget *SettingsDialog::buildProvider() {
+    QWidget *w;
+    QVBoxLayout *l;
+    QWidget *pageWidget = page(tr("Connect a Local Model"),
+                               tr("Point Hermes at a model running on this computer or your network: Ollama, "
+                                  "LM Studio, a llama.cpp server, or any OpenAI-compatible URL. No account, no key."),
+                               &w, &l);
+    QVBoxLayout *cl;
+    auto *c = card(w, &cl);
+    auto *panel = new LocalProviderPanel(c);
+    cl->addWidget(panel);
+    l->addWidget(c);
+    l->addWidget(label(tr("For a cloud provider (OpenRouter, Anthropic, OpenAI, Nous Portal…), use Configure "
+                          "Provider… on the Hermes Agent page: keys stay in Hermes."), "faint", w));
+    l->addStretch(1);
+    connect(panel, &LocalProviderPanel::applied, this, &SettingsDialog::providerChanged);
+    connect(panel, &LocalProviderPanel::restored, this, [this]() {
+        m_configLoaded = false;
+        emit configRestored();
+    });
+    connect(panel, &LocalProviderPanel::setupRequested, this, [this]() { showPage(QStringLiteral("agent")); });
+    return pageWidget;
 }
 
 // ─── Connection: which host runs Hermes ──────────────────────────────────
@@ -951,7 +995,25 @@ QWidget *SettingsDialog::buildLocalModel() {
     connect(m_lmInstall, &QPushButton::clicked, this, [this]() { runLocalModelAction("install"); });
     connect(m_lmStart, &QPushButton::clicked, this, [this]() { runLocalModelAction("start"); });
     connect(m_lmStop, &QPushButton::clicked, this, [this]() { runLocalModelAction("stop"); });
-    connect(m_lmUse, &QPushButton::clicked, this, [this]() { runLocalModelAction("configure"); });
+    connect(m_lmUse, &QPushButton::clicked, this, [this]() {
+        m_lmProgress->setText(tr("Reading Hermes's current settings…"));
+        QPointer<SettingsDialog> self(this);
+        HermesConfig::apply(LocalModel::hermesSettings(), this, [self](const HermesConfig::Result &r) {
+            if (!self) return;
+            QString text;
+            switch (r.outcome) {
+            case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed."); break;
+            case HermesConfig::Outcome::Unchanged: text = tr("Hermes already uses %1.").arg(LocalModel::modelName()); break;
+            case HermesConfig::Outcome::Failed: text = tr("Failed: %1").arg(r.error); break;
+            case HermesConfig::Outcome::Applied:
+                text = tr("Hermes now uses %1. Starting a new session with it.").arg(LocalModel::modelName());
+                break;
+            }
+            self->m_lmProgress->setText(text);
+            if (r.outcome == HermesConfig::Outcome::Applied)
+                emit self->providerChanged(LocalModel::modelName(), LocalModel::baseUrl());
+        });
+    });
     connect(m_lmRemove, &QPushButton::clicked, this, [this, w]() {
         const auto answer = QMessageBox::question(this, tr("Remove the local model"),
                                                   tr("Delete the downloaded server and model? Hermes keeps its "
@@ -1034,11 +1096,6 @@ void SettingsDialog::runLocalModelAction(const QString &action) {
         } else if (action == QLatin1String("stop")) {
             ok = LocalModel::stop(&error);
             detail = ok ? QObject::tr("Stopped.") : error;
-        } else if (action == QLatin1String("configure")) {
-            ok = LocalModel::configureHermes(hermesExecutable, &error, post);
-            detail = ok ? QObject::tr("Hermes now uses %1. New sessions pick it up; restart the agent if a "
-                                      "session is open.").arg(LocalModel::modelName())
-                        : error;
         }
         finish(detail, ok);
     }).detach();
@@ -1059,9 +1116,20 @@ QWidget *SettingsDialog::buildConfig() {
     bar->addWidget(m_configState, 1);
     auto *refresh = button(tr("Refresh"), "refresh-cw", tr("Reload hermes config show"), w);
     auto *open = button(tr("Open config.yaml"), "external-link", tr("Open Hermes's config file in your editor"), w);
+    auto *backups = button(tr("Backups…"), "history", tr("Config backups Consiglio made; restore one to undo a change"), w);
+    backups->setObjectName(QStringLiteral("configBackupsButton"));
     bar->addWidget(refresh);
     bar->addWidget(open);
+    bar->addWidget(backups);
     l->addLayout(bar);
+    connect(backups, &QPushButton::clicked, this, [this]() {
+        ConfigBackupsDialog dlg(this);
+        connect(&dlg, &ConfigBackupsDialog::restored, this, [this]() {
+            loadConfiguration();
+            emit configRestored();
+        });
+        dlg.exec();
+    });
     connect(refresh, &QPushButton::clicked, this, &SettingsDialog::loadConfiguration);
     connect(open, &QPushButton::clicked, this, [this]() {
         HermesCli::run({"config", "path"}, this, [this](int code, const QString &out) {
@@ -1074,7 +1142,8 @@ QWidget *SettingsDialog::buildConfig() {
     QVBoxLayout *sl;
     auto *setCard = card(w, &sl);
     sl->addWidget(label(tr("Change a setting"), "heading", setCard));
-    sl->addWidget(label(tr("Uses “hermes config set”. Keys are dotted paths, e.g. model.default, "
+    sl->addWidget(label(tr("Uses “hermes config set”, after showing the current and new value for you to "
+                           "confirm; config.yaml is backed up first. Keys are dotted paths, e.g. model.default, "
                            "display.personality, terminal.timeout."), "muted", setCard));
     auto *row = new QHBoxLayout();
     row->setSpacing(th().px(8));
@@ -1104,13 +1173,30 @@ QWidget *SettingsDialog::buildConfig() {
             m_setResult->setVisible(true);
             return;
         }
-        m_setResult->setText(tr("Saving…"));
+        m_setResult->setText(tr("Reading the current value…"));
         m_setResult->setVisible(true);
-        HermesCli::run({"config", "set", key, m_setValue->text()}, this, [this, key](int code, const QString &out) {
-            m_setResult->setText(code == 0 ? tr("✓ Saved %1. New sessions use it; some settings need an agent restart.").arg(key)
-                                           : tr("Couldn't set %1: %2").arg(key, out.trimmed().right(300)));
-            if (code == 0) loadConfiguration();
-        }, 30000);
+        QPointer<SettingsDialog> self(this);
+        HermesConfig::apply({{key, m_setValue->text()}}, this, [self, key](const HermesConfig::Result &r) {
+            if (!self) return;
+            switch (r.outcome) {
+            case HermesConfig::Outcome::Cancelled:
+                self->m_setResult->setText(tr("Nothing was changed."));
+                break;
+            case HermesConfig::Outcome::Unchanged:
+                self->m_setResult->setText(tr("%1 already has that value.").arg(key));
+                break;
+            case HermesConfig::Outcome::Failed:
+                self->m_setResult->setText(tr("Couldn't set %1: %2").arg(key, r.error));
+                break;
+            case HermesConfig::Outcome::Applied:
+                self->m_setResult->setText(r.backupPath.isEmpty()
+                    ? tr("✓ Saved %1. New sessions use it; some settings need an agent restart.").arg(key)
+                    : tr("✓ Saved %1 (previous config: %2). New sessions use it; some settings need an agent "
+                         "restart.").arg(key, QFileInfo(r.backupPath).fileName()));
+                self->loadConfiguration();
+                break;
+            }
+        });
     };
     connect(apply, &QPushButton::clicked, this, doSet);
     connect(m_setValue, &QLineEdit::returnPressed, this, doSet);

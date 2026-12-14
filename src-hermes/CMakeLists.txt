@@ -12,7 +12,7 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Test)
+find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Network Test)
 
 # ─── ACP backend + command catalog (no widgets; shared by app and tests) ───
 add_library(HermesAcp STATIC
@@ -62,6 +62,12 @@ add_library(HermesUi STATIC
     src/commandlivehosts.h
     src/hermescli.cpp
     src/hermescli.h
+    src/hermesconfig.cpp
+    src/hermesconfig.h
+    src/localprovider.cpp
+    src/localprovider.h
+    src/localproviderpanel.cpp
+    src/localproviderpanel.h
     src/settingsdialog.cpp
     src/settingsdialog.h
     src/sessionrail.cpp
@@ -88,7 +94,7 @@ add_library(HermesUi STATIC
     src/installprocess.h
 )
 target_include_directories(HermesUi PUBLIC src)
-target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg HermesAcp)
+target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg Qt5::Network HermesAcp)
 
 # ─── Main application ──────────────────────────────────────────────────────
 set(APP_PLATFORM_SOURCES)

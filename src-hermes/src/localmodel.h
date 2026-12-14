@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QPair>
 #include <QStringList>
 #include <functional>
 
@@ -59,8 +60,13 @@ public:
     // `hermes config set …` argv list that points Hermes at this endpoint.
     // Pure (no side effects) so the tests can pin it.
     static QList<QStringList> hermesConfigCommands();
-    static bool configureHermes(const QString &hermesExecutable, QString *error,
-                                const std::function<void(const QString &)> &progress = {});
+    // The same settings as (key, value) pairs, for HermesConfig::apply, which
+    // shows them, asks, and backs config.yaml up before writing.
+    static QList<QPair<QString, QString>> hermesSettings();
+
+    // The bundled server is a Linux x86_64 llama.cpp build run as a systemd
+    // user service; elsewhere the page would only fail.
+    static bool supported();
 
     // Helpers, exposed for tests.
     static bool sha256Matches(const QString &path, const QString &expectedHex);

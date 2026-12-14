@@ -29,6 +29,71 @@ NEW_COMMAND = os.environ.get("FAKE_ACP_NEW_COMMAND", "")
 REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
 session_counter = 0
 config = {"edit_approval_policy": "ask", "model": "fake/model", "reasoning_effort": "medium"}
+
+# FAKE_ACP_CONFIG_FILE=1: behave like a real install's config, kept in
+# $HERMES_HOME/config.yaml as flat "dotted.key: value" lines. `hermes config
+# get/set/path` and `hermes status` read and write it, and session/new offers
+# a model only when model.default is set — unconfigured Hermes offers none and
+# fails prompts with its "not connected to any AI provider" reply plus
+# -32603 admitted_turn_failed, like Hermes 0.23 does.
+CONFIG_FILE = (os.path.join(os.environ.get("HERMES_HOME", "."), "config.yaml")
+               if os.environ.get("FAKE_ACP_CONFIG_FILE") else None)
+
+
+def read_file_config():
+    out = {}
+    if CONFIG_FILE and os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            for line in f:
+                if ":" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split(":", 1)
+                    out[k.strip()] = v.strip()
+    return out
+
+
+def write_file_config(values):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        for k, v in values.items():
+            f.write("%s: %s\n" % (k, v))
+
+
+def configured_model():
+    return read_file_config().get("model.default") if CONFIG_FILE else "fake/model"
+
+
+def cli(args):
+    """The parts of the hermes CLI Consiglio runs outside ACP."""
+    if args[:1] == ["--version"]:
+        print("Hermes Agent v%s (fake)" % VERSION)
+        return 0
+    if args[:2] == ["config", "path"]:
+        print(CONFIG_FILE or "(no config file)")
+        return 0
+    if args[:2] == ["config", "get"] and len(args) == 3:
+        values = read_file_config()
+        if args[2] not in values:
+            print("Config key not set: %s" % args[2])
+            return 1
+        print(values[args[2]])
+        return 0
+    if args[:2] == ["config", "set"] and len(args) == 4:
+        if os.environ.get("FAKE_ACP_CONFIG_FAIL") == args[2]:
+            print("error: refusing to set %s" % args[2], file=sys.stderr)
+            return 1
+        values = read_file_config()
+        values[args[2]] = args[3]
+        write_file_config(values)
+        print("Set %s = %s" % (args[2], args[3]))
+        return 0
+    if args[:1] == ["status"]:
+        values = read_file_config()
+        print("  Model:        %s" % values.get("model.default", "(not set)"))
+        print("  Provider:     %s" % values.get("model.provider", "Auto"))
+        print("  Providers:    %s" % ("Custom endpoint" if values.get("model.provider") else "none connected"))
+        return 0
+    print("fake hermes: unsupported command %s" % " ".join(args), file=sys.stderr)
+    return 2
 goal = {"text": "", "state": "none"}
 subgoals = []
 heartbeat = {"interval": "10m", "prompt": "", "state": "none"}
@@ -569,6 +634,11 @@ def config_options():
 
 def handle_prompt(rid, sid, text):
     global current_prompt
+    if CONFIG_FILE and not configured_model():
+        chunk(sid, "⚠️ Hermes is not connected to any AI provider yet. Run `hermes model` to choose one.")
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",
+                                                     "data": {"details": "admitted_turn_failed"}}})
+        return
     current_prompt = (rid, sid, text)
     if text.startswith("/"):
         reply = slash(sid, text)
@@ -648,6 +718,8 @@ def handle_prompt(rid, sid, text):
 def main():
     global session_counter, current_prompt
     if len(sys.argv) < 2 or sys.argv[1] != "acp":
+        if CONFIG_FILE or sys.argv[1:2] == ["--version"]:
+            return cli(sys.argv[1:])
         print("fake hermes: only `acp` is supported", file=sys.stderr)
         return 2
     for line in sys.stdin:
@@ -673,13 +745,22 @@ def main():
         elif method == "session/new":
             session_counter += 1
             sid = "S-%d" % session_counter
+            model = configured_model()
+            options = config_options()
+            if CONFIG_FILE:
+                options = [o for o in options if o["id"] != "model"]
+                if model:
+                    config["model"] = model
+                    options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
+                                       "type": "select", "currentValue": model,
+                                       "options": [{"value": model, "name": model}]})
             respond(rid, {"sessionId": sid,
-                          "models": {"availableModels": [{"modelId": "fake/model", "name": "Fake"}],
-                                     "currentModelId": "fake/model"},
+                          "models": ({"availableModels": [{"modelId": model, "name": model}],
+                                      "currentModelId": model} if model else None),
                           "modes": {"availableModes": [{"id": "default", "name": "Default"},
                                                        {"id": "accept_edits", "name": "Accept edits"}],
                                     "currentModeId": "default"},
-                          "configOptions": config_options()})
+                          "configOptions": options})
             if CAPS == "full" and os.environ.get("FAKE_ACP_FULL_COMMANDS"):
                 cmds = ADVERTISED
             else:

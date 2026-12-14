@@ -2,11 +2,19 @@
 #include <QCoreApplication>
 #include <QCommandLineParser>
 #include <cstdio>
+#ifdef Q_OS_WIN
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#else
+#include <unistd.h>
+#endif
 #include <QIcon>
 
 #include "appsandbox.h"
 #include "hermessetupdialog.h"
 #include "hermescli.h"
+#include "hermesconfig.h"
 #include "localmodel.h"
 #include "mainwindow.h"
 #include "theme.h"
@@ -77,11 +85,39 @@ int main(int argc, char *argv[]) {
             std::fprintf(stderr, "error: %s\n", qPrintable(error));
             return 1;
         }
-        if (!LocalModel::configureHermes(HermesCli::executable(), &error, say)) {
-            std::fprintf(stderr, "error: %s\n", qPrintable(error));
+        say(QStringLiteral("local model ready: %1").arg(LocalModel::baseUrl()));
+        // Pointing Hermes at it changes Hermes's config: show the exact
+        // changes and ask (on a terminal only); back config.yaml up first.
+        const auto result = HermesConfig::applySync(LocalModel::hermesSettings(),
+            [&](const QList<HermesConfig::Change> &changes) {
+                std::printf("\nThis would change Hermes's config (%s):\n%s\n",
+                            qPrintable(HermesConfig::configPath()), qPrintable(HermesConfig::describe(changes)));
+                if (!isatty(fileno(stdin))) {
+                    std::printf("Not a terminal, so nothing was changed. Use Settings › Connect a Local Model, "
+                                "or rerun this from a terminal.\n");
+                    return false;
+                }
+                std::printf("A backup is saved first. Apply? [y/N] ");
+                std::fflush(stdout);
+                char line[16] = {0};
+                if (!std::fgets(line, sizeof line, stdin)) return false;
+                return line[0] == 'y' || line[0] == 'Y';
+            });
+        switch (result.outcome) {
+        case HermesConfig::Outcome::Applied:
+            say(result.backupPath.isEmpty() ? QStringLiteral("Hermes now uses the local model.")
+                                            : QStringLiteral("Hermes now uses the local model (backup: %1).").arg(result.backupPath));
+            return 0;
+        case HermesConfig::Outcome::Unchanged:
+            say(QStringLiteral("Hermes already uses the local model."));
+            return 0;
+        case HermesConfig::Outcome::Cancelled:
+            say(QStringLiteral("Hermes's config was not changed."));
+            return 0;
+        case HermesConfig::Outcome::Failed:
+            std::fprintf(stderr, "error: %s\n", qPrintable(result.error));
             return 1;
         }
-        say(QStringLiteral("local model ready: %1").arg(LocalModel::baseUrl()));
         return 0;
     }
     if (parser.isSet(QStringLiteral("remove-local-model"))) {

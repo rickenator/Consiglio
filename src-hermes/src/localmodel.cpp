@@ -306,16 +306,17 @@ void LocalModel::remove() {
 
 // ─── Point Hermes at it ───────────────────────────────────────────────────
 
-bool LocalModel::configureHermes(const QString &hermesExecutable, QString *error,
-                                 const std::function<void(const QString &)> &progress) {
-    if (hermesExecutable.trimmed().isEmpty()) {
-        if (error) *error = QObject::tr("No hermes executable to configure.");
-        return false;
-    }
-    for (const QStringList &args : hermesConfigCommands()) {
-        if (progress) progress(QStringLiteral("hermes %1").arg(args.join(QLatin1Char(' '))));
-        QString out;
-        if (!runCmd(hermesExecutable, args, &out, error, 60000)) return false;
-    }
-    return true;
+QList<QPair<QString, QString>> LocalModel::hermesSettings() {
+    QList<QPair<QString, QString>> out;
+    for (const QStringList &c : hermesConfigCommands())
+        if (c.size() == 4) out.append({c.at(2), c.at(3)});
+    return out;
+}
+
+bool LocalModel::supported() {
+#if defined(Q_OS_LINUX) && (defined(__x86_64__) || defined(_M_X64))
+    return !QStandardPaths::findExecutable(QStringLiteral("systemctl")).isEmpty();
+#else
+    return false;
+#endif
 }
