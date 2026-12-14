@@ -781,6 +781,9 @@ private slots:
 #else
         const QString root = QDir(m_root->path()).filePath("separate");
         HermesSetup::saveChoice(HermesSetup::Choice::Separate, QString(), root);
+        // The separate copy's hermes has to exist: a missing hermes is refused
+        // instead of opening a terminal on "hermes: not found".
+        writeFakeHermes(QFileInfo(HermesSetup::separateExecutableCandidates(root, false).first()).absolutePath());
         const QString out = QDir(m_root->path()).filePath("terminal-env.txt");
         const QString stub = QDir(m_root->path()).filePath("stub-terminal");
         // A terminal that records the HERMES_HOME it was started with.

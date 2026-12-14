@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <QPair>
 #include <QString>
@@ -31,6 +32,10 @@ enum class ProbeError { None, BadUrl, Refused, Timeout, NotFound, Unauthorized, 
 struct ProbeResult {
     QString baseUrl;
     QStringList models;
+    // Context window each model is served with, when the server says
+    // (vLLM: max_model_len; llama.cpp: meta.n_ctx). 0 = unknown.
+    QMap<QString, qint64> contextLengths;
+    qint64 contextLength(const QString &model) const { return contextLengths.value(model, 0); }
     ProbeError error = ProbeError::None;
     int httpStatus = 0;
     QString message;    // human, specific; "" on success
@@ -45,5 +50,8 @@ void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> do
 
 // The settings that point Hermes at it (key, value), in write order.
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model);
+
+// Hermes refuses models served with a smaller window than this.
+constexpr qint64 kHermesMinContext = 64000;
 
 } // namespace LocalProvider

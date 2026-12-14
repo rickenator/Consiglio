@@ -219,6 +219,13 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     m_status->setObjectName(QStringLiteral("providerStatus"));
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
     l->addWidget(m_status);
+    m_contextWarning = mkLabel(QString(), "warning", this);
+    m_contextWarning->setObjectName(QStringLiteral("providerContextWarning"));
+    m_contextWarning->setWordWrap(true);
+    m_contextWarning->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_contextWarning->hide();
+    l->addWidget(m_contextWarning);
+    connect(m_model, &QComboBox::currentTextChanged, this, [this]() { updateContextWarning(); });
 
     auto *foot = new QHBoxLayout();
     foot->addWidget(mkLabel(tr("Writes model.provider, model.base_url and model.default with “hermes config set”, "
@@ -237,13 +244,13 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
             m_url->clear();
             m_url->setFocus();
         }
-        m_model->clear();
+        m_model->clear(); m_contexts.clear(); updateContextWarning();
         m_checkedUrl.clear();
         updateButtons();
     });
     connect(m_url, &QLineEdit::textEdited, this, [this]() {
         if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
-        m_model->clear();
+        m_model->clear(); m_contexts.clear(); updateContextWarning();
         m_checkedUrl.clear();
         updateButtons();
     });
@@ -279,7 +286,7 @@ QString LocalProviderPanel::url() const { return m_url->text().trimmed(); }
 void LocalProviderPanel::setUrl(const QString &url) {
     m_url->setText(url);
     if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
-    m_model->clear();
+    m_model->clear(); m_contexts.clear(); updateContextWarning();
     m_checkedUrl.clear();
     updateButtons();
 }
@@ -337,6 +344,7 @@ void LocalProviderPanel::check() {
     LocalProvider::probe(base, this, [self](const LocalProvider::ProbeResult &r) {
         if (!self) return;
         self->m_model->clear();
+        self->m_contexts.clear();
         self->setBusy(false);
         if (!r.ok()) {
             self->m_checkedUrl.clear();
@@ -345,7 +353,9 @@ void LocalProviderPanel::check() {
             return;
         }
         self->m_checkedUrl = r.baseUrl;
+        self->m_contexts = r.contextLengths;
         self->m_model->addItems(r.models);
+        self->updateContextWarning();
         self->setStatus(tr("✓ %1 answered with %n model(s). Pick one and click Use This Model.", nullptr,
                            r.models.size()).arg(r.baseUrl),
                         QStringLiteral("faint"));
@@ -379,7 +389,9 @@ void LocalProviderPanel::detect() {
         }
         self->selectPreset(presets.value(first).id);
         self->m_checkedUrl = results[first].baseUrl;
+        self->m_contexts = results[first].contextLengths;
         self->m_model->addItems(results[first].models);
+        self->updateContextWarning();
         self->setStatus(tr("✓ Found %1 with %n model(s).", nullptr, results[first].models.size())
                             .arg(found.join(QStringLiteral(", "))),
                         QStringLiteral("faint"));
@@ -498,4 +510,21 @@ LocalProviderDialog::LocalProviderDialog(QWidget *parent) : QDialog(parent) {
     });
     resize(th().px(620), sizeHint().height());
     ui::fitOnShow(this);
+}
+
+void LocalProviderPanel::updateContextWarning() {
+    if (!m_contextWarning) return;
+    const qint64 ctx = m_contexts.value(m_model->currentText(), 0);
+    if (ctx <= 0 || ctx >= LocalProvider::kHermesMinContext) {
+        m_contextWarning->hide();
+        m_contextWarning->clear();
+        return;
+    }
+    const QLocale en(QLocale::English);
+    m_contextWarning->setText(tr("⚠ %1 is served with a %2-token context window. Hermes needs at least %3 and will "
+                                 "refuse to answer with this model. Restart the server with a bigger window "
+                                 "(vLLM: --max-model-len 65536; llama.cpp: -c 65536 with -np 1; Ollama: "
+                                 "OLLAMA_CONTEXT_LENGTH=65536), then check again.")
+                                  .arg(m_model->currentText(), en.toString(ctx), en.toString(LocalProvider::kHermesMinContext)));
+    m_contextWarning->show();
 }

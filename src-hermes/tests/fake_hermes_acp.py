@@ -86,6 +86,17 @@ def cli(args):
         write_file_config(values)
         print("Set %s = %s" % (args[2], args[3]))
         return 0
+    if args[:2] == ["acp", "--setup"] or args[:1] == ["model"]:
+        # Hermes's provider wizard (interactive); FAKE_ACP_SETUP_EXIT simulates a failure.
+        with open(os.path.join(os.environ["HERMES_HOME"], "wizard-ran.txt"), "a") as f:
+            f.write(" ".join(args) + "\n")
+        return int(os.environ.get("FAKE_ACP_SETUP_EXIT", "0"))
+    if args[:1] == ["--setup"]:
+        print("hermes: error: unrecognized arguments: --setup", file=sys.stderr)
+        return 2
+    if args[:1] == ["status"] and os.environ.get("FAKE_ACP_STATUS_TEXT"):
+        print(os.environ["FAKE_ACP_STATUS_TEXT"])
+        return 0
     if args[:1] == ["status"]:
         values = read_file_config()
         print("  Model:        %s" % values.get("model.default", "(not set)"))
@@ -233,7 +244,8 @@ def initialize_result():
             "sessionCapabilities": {"fork": {}, "list": {}, "resume": {}}}
     res = {"protocolVersion": 1,
            "agentInfo": {"name": "hermes-agent", "version": VERSION},
-           "agentCapabilities": caps, "authMethods": []}
+           "agentCapabilities": caps, "authMethods": ([{"id": "hermes-setup", "name": "Hermes setup", "type": "terminal", "args": ["--setup"]}]
+                                  if os.environ.get("FAKE_ACP_CONFIG_FILE") == "1" else [])}
     if CAPS == "drift":
         res["protocolVersion"] = 2
         res["somethingNew"] = {"nested": [1, 2, 3]}
@@ -717,6 +729,8 @@ def handle_prompt(rid, sid, text):
 
 def main():
     global session_counter, current_prompt
+    if sys.argv[1:3] == ["acp", "--setup"]:
+        return cli(sys.argv[1:])
     if len(sys.argv) < 2 or sys.argv[1] != "acp":
         if CONFIG_FILE or sys.argv[1:2] == ["--version"]:
             return cli(sys.argv[1:])

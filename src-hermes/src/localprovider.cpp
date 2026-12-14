@@ -121,8 +121,15 @@ ProbeResult interpret(const QString &base, QNetworkReply *reply, bool timedOut) 
         return r;
     }
     for (const QJsonValue &m : data.toArray()) {
-        const QString id = m.toObject().value(QStringLiteral("id")).toString();
+        const QJsonObject o = m.toObject();
+        const QString id = o.value(QStringLiteral("id")).toString();
         if (!id.isEmpty() && !r.models.contains(id)) r.models << id;
+        if (!id.isEmpty()) {
+            qint64 ctx = qint64(o.value(QStringLiteral("max_model_len")).toDouble(0));
+            if (ctx <= 0) ctx = qint64(o.value(QStringLiteral("context_length")).toDouble(0));
+            if (ctx <= 0) ctx = qint64(o.value(QStringLiteral("meta")).toObject().value(QStringLiteral("n_ctx")).toDouble(0));
+            if (ctx > 0) r.contextLengths.insert(id, ctx);
+        }
     }
     if (r.models.isEmpty()) {
         r.error = ProbeError::NoModels;

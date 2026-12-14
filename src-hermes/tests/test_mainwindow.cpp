@@ -20,6 +20,7 @@
 #include <QPlainTextEdit>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QStatusBar>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
@@ -395,6 +396,100 @@ private slots:
     // says so (banner, status, no fake model) instead of "Ready" + a raw
     // -32603, and connecting a local model refreshes the model list without
     // restarting the app.
+    // Provider QA BUG-01/04/06/08: "Cloud Provider Setup" runs the command
+    // Hermes advertises (`hermes acp --setup`, not `hermes --setup`), with the
+    // same hermes and HERMES_HOME as the agent, and reports a failed wizard.
+    void cloudProviderSetupRunsAdvertisedCommandAndReportsFailure() {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        QSKIP("Uses $TERMINAL (Linux terminal discovery)");
+#else
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QByteArray savedTerminal = qgetenv("TERMINAL");
+        const QString hh = m_dir.filePath("hh-cloud");
+        QDir().mkpath(hh);
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1 FAKE_ACP_SETUP_EXIT=2"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        const QString record = m_dir.filePath("cloud-terminal.txt");
+        const QString stub = m_dir.filePath("stub-terminal");
+        {
+            QFile f(stub);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            // $TERMINAL -e sh -c <script>: record the script and HERMES_HOME, then run it.
+            f.write(QStringLiteral("#!/bin/sh\nshift\nfor a; do last=$a; done\nprintf '%s\\nHERMES_HOME=%s\\n' \"$last\" \"$HERMES_HOME\" >> '%1'\n"
+                                   "exec sh -c \"$last\" </dev/null\n").arg(record).toUtf8());
+            f.close();
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        qputenv("TERMINAL", stub.toUtf8());
+        QStringList shown;
+        HermesConfig::setExternalEditConfirmHandler([&](QWidget *, const QString &command, const QString &) {
+            shown << command; return true;
+        });
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Connected") || w->client()->isReady(), 15000);
+            if (!w->client()->isReady()) w->startNewSession();
+            QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->client()->authMethods().isEmpty(), 5000);
+            QVERIFY(w->action(QStringLiteral("app:cloud-provider"))); w->action(QStringLiteral("app:cloud-provider"))->trigger();
+            QCOMPARE(shown.size(), 1);
+            QCOMPARE(shown.first(), QStringLiteral("hermes acp --setup"));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(QDir(hh).filePath("wizard-ran.txt")), 10000);
+            QFile ran(QDir(hh).filePath("wizard-ran.txt"));
+            QVERIFY(ran.open(QIODevice::ReadOnly));
+            QCOMPARE(ran.readAll().trimmed(), QByteArray("acp --setup"));
+            QFile rec(record);
+            QVERIFY(rec.open(QIODevice::ReadOnly));
+            const QString text = QString::fromUtf8(rec.readAll());
+            QVERIFY2(text.contains(m_wrapper), qPrintable(text));         // BUG-08: the agent's hermes
+            QVERIFY2(!text.contains("'--setup'; status"), qPrintable(text));
+            QVERIFY2(text.contains("HERMES_HOME=" + hh), qPrintable(text));  // BUG-04
+            // The wizard exited 2: say so instead of waiting as if it worked.
+            QTRY_VERIFY_WITH_TIMEOUT(w->statusBar()->currentMessage().contains("stopped with an error (exit code 2)"), 10000);
+        }
+        HermesConfig::setExternalEditConfirmHandler({});
+        qputenv("TERMINAL", savedTerminal);
+        if (savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", savedHome);
+        if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
+        writeWrapper();
+#endif
+    }
+
+    // Provider QA BUG-02: a model served with < 64K context fails the turn;
+    // the real reason from Hermes's errors.log is shown, with Restart Agent.
+    void smallContextWindowIsExplained() {
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString hh = m_dir.filePath("hh-smallctx");
+        QDir().mkpath(hh + "/logs");
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        {
+            QFile cfg(hh + "/config.yaml");
+            QVERIFY(cfg.open(QIODevice::WriteOnly));
+            cfg.write("model.provider: custom\nmodel.default: qwen-test\nmodel.base_url: http://127.0.0.1:9/v1\n");
+        }
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Connected") || w->client()->isReady(), 15000);
+            if (!w->client()->isReady()) w->startNewSession();
+            QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+            QFile log(hh + "/logs/errors.log");
+            QVERIFY(log.open(QIODevice::WriteOnly | QIODevice::Append));
+            log.write("ValueError: Model qwen-test has a context window of 32,768 tokens, which is below the "
+                      "minimum 64,000 required by Hermes Agent.\n");
+            log.close();
+            QVERIFY(w->client()->sendPrompt(QStringLiteral("hello")));
+            QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains("32,768-token context window"), 10000);
+            QVERIFY(chatText(w.data()).contains("restart the agent"));
+            QTRY_COMPARE_WITH_TIMEOUT(w->chat()->bannerTitle(), QStringLiteral("The model server isn't usable yet"), 5000);
+        }
+        if (savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", savedHome);
+        if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
+        writeWrapper();
+    }
+
     void unconfiguredHermesGuidesToAProvider() {
         const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
         const QString hh = m_dir.filePath("hh-unconfigured");

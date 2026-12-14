@@ -15,11 +15,14 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QTcpServer>
+#include <QHostAddress>
+#include <QNetworkInterface>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include "hermesconfig.h"
+#include "hermescli.h"
 #include "localprovider.h"
 #include "localproviderpanel.h"
 
@@ -32,6 +35,7 @@ class FakeOpenAi : public QObject {
 public:
     QString mode = QStringLiteral("ok");   // ok, 401, html, empty, hang
     QStringList models{QStringLiteral("qwen-test"), QStringLiteral("llama-mini")};
+    int maxModelLen = 65536;
     QStringList paths;
     explicit FakeOpenAi(QObject *parent = nullptr) : QObject(parent) {
         connect(&m_server, &QTcpServer::newConnection, this, [this]() {
@@ -40,7 +44,7 @@ public:
                 connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
             }
         });
-        m_server.listen(QHostAddress::LocalHost, 0);
+        m_server.listen(QHostAddress::AnyIPv4, 0);
     }
     quint16 port() const { return m_server.serverPort(); }
     QString base(const QString &path = QStringLiteral("/v1")) const {
@@ -63,6 +67,14 @@ private:
             body = "{\"error\":\"key\"}";
         } else if (mode == QLatin1String("html")) {
             body = "<html>hello</html>";
+        } else if (mode == QLatin1String("vllm")) {
+            // vLLM's exact /v1/models shape (owned_by, root, max_model_len).
+            QStringList items;
+            for (const QString &m : models)
+                items << QStringLiteral("{\"id\":\"%1\",\"object\":\"model\",\"created\":1797277696,\"owned_by\":\"vllm\","
+                                        "\"root\":\"/models/%1\",\"parent\":null,\"max_model_len\":%2,\"permission\":[{\"id\":\"modelperm-x\","
+                                        "\"object\":\"model_permission\",\"allow_sampling\":true}]}").arg(m).arg(maxModelLen);
+            body = QStringLiteral("{\"object\":\"list\",\"data\":[%1]}").arg(items.join(',')).toUtf8();
         } else {
             QStringList items;
             if (mode != QLatin1String("empty"))
@@ -162,6 +174,80 @@ private slots:
         QVERIFY(LocalProvider::normalizeBaseUrl("ftp://x", &err).isEmpty());
         QVERIFY(!err.isEmpty());
         QVERIFY(LocalProvider::normalizeBaseUrl("", &err).isEmpty());
+    }
+
+    // Rick's case: a vLLM on another machine (not localhost), /v1/models in
+    // vLLM's shape. The connect page lists its model and connects Hermes to it
+    // through the confirm/backup flow.
+    void vllmShapedServerOnTheLanConnects() {
+        FakeOpenAi server;
+        server.mode = QStringLiteral("vllm");
+        server.models = QStringList{QStringLiteral("Qwen/Qwen2.5-7B-Instruct")};
+        // The box's LAN address stands in for 192.168.1.243.
+        QString lan;
+        for (const QHostAddress &a : QNetworkInterface::allAddresses())
+            if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback() && a.isInSubnet(QHostAddress("172.16.0.0"), 12)) lan = a.toString();
+        if (lan.isEmpty()) QSKIP("no LAN IPv4 address on this machine");
+        const QString url = QStringLiteral("http://%1:%2/v1").arg(lan).arg(server.port());
+        write(cfg(), userConfig());   // an existing config, so a backup is expected
+        LocalProviderPanel panel;
+        panel.setUrl(url);
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerCheck")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("Qwen/Qwen2.5-7B-Instruct"), 8000);
+        QVERIFY2(!panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"))->isVisible(), "65K window must not warn");
+        QStringList seen;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c, const QString &) {
+            for (const auto &ch : c) seen << ch.key + "=" + ch.newValue;
+            return true;
+        });
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerApply")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains("Qwen/Qwen2.5-7B-Instruct") && !HermesConfig::backups().isEmpty(), 15000);
+        HermesConfig::setConfirmHandler({});
+        QVERIFY(seen.contains("model.base_url=" + url));
+        QVERIFY(seen.contains("model.provider=custom"));
+        QCOMPARE(HermesConfig::backups().size(), 1);
+    }
+
+    // Provider QA BUG-02: a server that says it serves < 64K warns before use.
+    void smallContextServerIsFlaggedDuringValidation() {
+        FakeOpenAi server;
+        server.mode = QStringLiteral("vllm");
+        server.maxModelLen = 32768;
+        LocalProviderPanel panel;
+        panel.show();
+        panel.setUrl(server.base());
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerCheck")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.models().isEmpty(), 8000);
+        auto *warn = panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"));
+        QTRY_VERIFY_WITH_TIMEOUT(warn->isVisible(), 3000);
+        QVERIFY2(warn->text().contains("32,768-token"), qPrintable(warn->text()));
+        QVERIFY(warn->text().contains("64,000"));
+        QVERIFY(HermesConfig::backups().isEmpty());   // checking writes nothing
+    }
+
+    // Provider QA BUG-01: advertised terminal-auth args belong to `hermes acp`.
+    void providerSetupUsesAdvertisedAgentArgs() {
+        QCOMPARE(HermesCli::providerSetupArgs({{QStringLiteral("--setup")}}),
+                 (QStringList{QStringLiteral("acp"), QStringLiteral("--setup")}));
+        QCOMPARE(HermesCli::providerSetupArgs({}), QStringList{QStringLiteral("model")});
+        QCOMPARE(HermesCli::providerSetupArgs({{QStringLiteral("model")}}), QStringList{QStringLiteral("model")});
+    }
+
+    // Provider QA BUG-06: no hermes → refused with an explanation, no terminal.
+    void terminalActionsRefuseWhenHermesIsMissing() {
+#if defined(Q_OS_WIN)
+        QSKIP("POSIX");
+#else
+        const QByteArray savedBin = qgetenv("HERMES_BIN");
+        HermesCli::setRunExecutable(QDir::tempPath() + "/consiglio-nowhere/hermes");
+        QString error;
+        QVERIFY(!HermesCli::openInTerminal({"model"}, &error));
+        QVERIFY2(error.contains("isn't installed"), qPrintable(error));
+        QVERIFY(HermesCli::openInTerminalTracked({"model"}, &error).isEmpty());
+        QVERIFY2(error.contains("isn't installed"), qPrintable(error));
+        HermesCli::setRunExecutable(QString());
+        if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
+#endif
     }
 
     void probeListsModelsAndExplainsFailures() {
@@ -267,6 +353,41 @@ private slots:
         QCOMPARE(r.outcome, HermesConfig::Outcome::Failed);
         QVERIFY(r.error.contains("model.default"));
         QCOMPARE(bytes(r.backupPath), userConfig());
+    }
+
+    // QA bug 10: backups are Consiglio's own, outside Hermes's rolling folder,
+    // and the first pre-Consiglio original is kept however many writes follow.
+    void originalBackupIsKeptOutsideHermesRotation() {
+        write(cfg(), userConfig());
+        const QString envPath = m_home + "/.env";
+        write(envPath, "OPENROUTER_API_KEY=sk-or-canary\n");
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        QString first;
+        for (int i = 0; i < 8; ++i) {
+            const auto r = applyWait(LocalProvider::hermesSettings("http://127.0.0.1:11434/v1", QStringLiteral("model-%1").arg(i)));
+            QVERIFY(r.outcome == HermesConfig::Outcome::Applied);
+            if (i == 0) first = r.backupPath;
+            QTest::qWait(20);
+        }
+        QVERIFY2(first.startsWith(HermesConfig::backupsDir() + "/"), qPrintable(first));
+        QVERIFY(!first.contains("/backups/config/"));
+        QVERIFY2(QFileInfo::exists(first), "the original backup must survive later writes");
+        QCOMPARE(bytes(first), userConfig());
+        const QFileInfo fi(first);
+        QCOMPARE(bytes(fi.dir().filePath(".env" + fi.fileName().mid(QStringLiteral("config.yaml").size()))),
+                 QByteArray("OPENROUTER_API_KEY=sk-or-canary\n"));
+        QVERIFY(HermesConfig::backups().size() >= 8);
+        // Hermes rotating its own copies away doesn't touch Consiglio's.
+        QDir(m_home + "/backups/config").removeRecursively();
+        // Change .env, then restore the original: both files come back byte-identical.
+        write(envPath, "OPENROUTER_API_KEY=changed\n");
+        QString safety, error;
+        QVERIFY2(HermesConfig::restore(first, &safety, &error), qPrintable(error));
+        QCOMPARE(bytes(cfg()), userConfig());
+        QCOMPARE(bytes(envPath), QByteArray("OPENROUTER_API_KEY=sk-or-canary\n"));
+        // Only Consiglio's backups can be restored.
+        write(m_home + "/other.yaml", "x: 1\n");
+        QVERIFY(!HermesConfig::restore(m_home + "/other.yaml", &safety, &error));
     }
 
     void rollbackRestoresByteIdenticalFiles() {

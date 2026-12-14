@@ -1,3 +1,4 @@
+#include <QMap>
 #pragma once
 
 #include <QDialog>
@@ -82,6 +83,9 @@ private:
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;
     QLabel *m_status = nullptr;
+    QLabel *m_contextWarning = nullptr;
+    QMap<QString, qint64> m_contexts;
+    void updateContextWarning();
     QLabel *m_current = nullptr;
     QLabel *m_unavailable = nullptr;
     QPushButton *m_setup = nullptr;

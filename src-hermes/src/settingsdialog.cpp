@@ -535,13 +535,13 @@ QWidget *SettingsDialog::buildAgent() {
     prow->addWidget(wizard);
     cl->addWidget(prowBox);
     connect(setup, &QPushButton::clicked, this, [this]() {
-        QStringList args{"setup"};
+        QList<QStringList> advertised;
         if (m_client) {
             for (const auto &m : m_client->authMethods()) {
-                if (m.type == "terminal" && !m.args.isEmpty()) { args = m.args; break; }
+                if (m.type == "terminal" && !m.args.isEmpty()) advertised << m.args;
             }
         }
-        openHermesWizard(args);
+        openHermesWizard(HermesCli::providerSetupArgs(advertised));
     });
     connect(model, &QPushButton::clicked, this, [this]() { openHermesWizard({"model"}); });
     connect(wizard, &QPushButton::clicked, this, [this]() { openHermesWizard({"setup"}); });

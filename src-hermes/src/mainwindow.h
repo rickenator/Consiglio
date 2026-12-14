@@ -224,6 +224,17 @@ private:
     QPointer<class LocalProviderDialog> m_providerDialog;
     bool m_noProvider = false;
     bool m_awaitingTerminalSetup = false;   // a provider wizard is open in a terminal
+    QString m_terminalSetupStatus;          // exit status file of that wizard (POSIX)
+    QTimer *m_terminalSetupPoll = nullptr;
+    QString m_providerProblem;              // a failed turn's real cause, shown in a banner
+    QString m_providerProblemAction;        // "app:restart" or "app:configure-provider"
+    QTimer *m_stallTimer = nullptr;         // no output yet from the model
+    qint64 m_turnLogOffset = -1;            // size of Hermes's errors.log when the turn began
+    int m_providerCheckSeq = 0;
+    void watchTerminalSetup(const QString &statusFile);
+    void checkTerminalSetup();
+    void diagnoseTurnFailure(const QString &shown);
+    void checkEndpointDuringTurn();
     void checkProvider();
     void setNoProvider(bool none);
     void providerApplied(const QString &model, const QString &baseUrl);

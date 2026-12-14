@@ -4,6 +4,9 @@
 #include "hermessetup.h"
 #include "uiutil.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -21,8 +24,30 @@ void HermesCli::setExecutableOverride(const QString &path) {
     else settings.setValue("hermes/executable", path.trimmed());
 }
 
+namespace {
+QString &runExecutableRef() {
+    static QString path;
+    return path;
+}
+int g_statusCounter = 0;
+} // namespace
+
+void HermesCli::setRunExecutable(const QString &path) { runExecutableRef() = path.trimmed(); }
+QString HermesCli::runExecutable() { return runExecutableRef(); }
+
 QString HermesCli::executable() {
+    if (!runExecutableRef().isEmpty()) return runExecutableRef();
     return AcpClient::resolveExecutable(HermesSetup::launchExecutable());
+}
+
+QStringList HermesCli::providerSetupArgs(const QList<QStringList> &terminalAuthArgs) {
+    for (const QStringList &args : terminalAuthArgs) {
+        if (args.isEmpty()) continue;
+        if (args.first().startsWith(QLatin1Char('-')))
+            return QStringList{QStringLiteral("acp")} + args;
+        return args;   // already a subcommand
+    }
+    return {QStringLiteral("model")};
 }
 
 QString HermesCli::stripAnsi(const QString &text) {
@@ -161,7 +186,64 @@ bool HermesCli::terminalAvailable() {
 #endif
 }
 
+namespace {
+bool hermesExists(QString *exe) {
+    const QString e = HermesCli::executable();
+    if (exe) *exe = e;
+    if (QFileInfo(e).isAbsolute() || e.contains(QLatin1Char('/')) || e.contains(QLatin1Char('\\')))
+        return QFileInfo(e).isFile() && QFileInfo(e).isExecutable();
+    return !QStandardPaths::findExecutable(e).isEmpty();
+}
+} // namespace
+
+QString HermesCli::openInTerminalTracked(const QStringList &args, QString *error) {
+#if defined(Q_OS_WIN)
+    return openInTerminal(args, error) ? QString() : QString();
+#else
+    QString exe;
+    if (!hermesExists(&exe)) {
+        if (error) *error = QObject::tr("Hermes isn't installed (couldn't find “%1”), so there's nothing to run. "
+                                        "Install Hermes first.").arg(exe);
+        return QString();
+    }
+    const QString status = QDir::temp().filePath(QStringLiteral("consiglio-hermes-%1-%2.status")
+                                                     .arg(QCoreApplication::applicationPid()).arg(++g_statusCounter));
+    QFile::remove(status);
+    QStringList parts{shellQuote(executable())};
+    for (const QString &a : args) parts << shellQuote(a);
+    const QString f = shellQuote(status);
+    const QString script = QStringLiteral("trap 'echo 129 > %1; exit 129' HUP INT TERM; %2; s=$?; echo $s > %1; (exit $s)")
+                               .arg(f, parts.join(' '));
+    const QStringList cmd = terminalCommandForScript(script);
+    QString err;
+    if (cmd.isEmpty()) {
+        err = QObject::tr("No terminal emulator was found. Run this in a terminal instead:\n\n%1 %2")
+                  .arg(executable(), args.join(' '));
+    } else {
+        QProcess proc;
+        proc.setProgram(cmd.first());
+        proc.setArguments(cmd.mid(1));
+        proc.setProcessEnvironment(HermesSetup::processEnvironment());
+        if (!proc.startDetached()) err = QObject::tr("Could not open a terminal (%1).").arg(cmd.first());
+    }
+    if (!err.isEmpty()) {
+        if (error) *error = err;
+        return QString();
+    }
+    return status;
+#endif
+}
+
 bool HermesCli::openInTerminal(const QStringList &args, QString *error) {
+    QString exe;
+    const QString found = QFileInfo(exe).isAbsolute() || exe.contains(QLatin1Char('/'))
+                              ? (QFileInfo(exe).isExecutable() ? exe : QString())
+                              : QStandardPaths::findExecutable(exe);
+    if (!hermesExists(&exe)) {
+        if (error) *error = QObject::tr("Hermes isn't installed (couldn't find “%1”), so there's nothing to run. "
+                                        "Install Hermes first.").arg(exe);
+        return false;
+    }
     const QStringList cmd = terminalCommand(args);
     if (cmd.isEmpty()) {
         if (error) {

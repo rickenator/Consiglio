@@ -9,6 +9,8 @@
 
 #include "hermessetup.h"
 
+class AcpClient;
+
 // Runs the `hermes` CLI for the parts of setup/config that ACP doesn't cover
 // (config show/set, doctor, update, provider setup). The executable is
 // resolved on every call — the user's override if set, else $HERMES_BIN /
@@ -19,6 +21,16 @@ public:
     static QString executableOverride();
     static void setExecutableOverride(const QString &path);
     static QString executable();
+    // The hermes this run of Consiglio uses for the agent (--hermes PATH).
+    // Every CLI and terminal action uses the same one. Not saved.
+    static void setRunExecutable(const QString &path);
+    static QString runExecutable();
+
+    // The `hermes …` arguments that open Hermes's provider setup, from what
+    // the agent advertised. ACP terminal-auth `args` are extra arguments for
+    // the agent command (`hermes acp --setup`), not a CLI subcommand: flags
+    // go after "acp". Without an advertisement, `hermes model`.
+    static QStringList providerSetupArgs(const QList<QStringList> &terminalAuthArgs);
 
     // Run `hermes <args>` asynchronously. `done(exitCode, output)` gets
     // stdout+stderr with ANSI codes stripped; exitCode is -1 when the process
@@ -31,6 +43,11 @@ public:
     // Open `hermes <args>` in a terminal window (interactive wizards).
     // Returns false (with `error`) when no terminal could be started.
     static bool openInTerminal(const QStringList &args, QString *error = nullptr);
+    // Same, but on POSIX the command's exit status is written to statusFile
+    // when it ends (129 when the terminal window is closed first), so the
+    // caller can report a failure instead of assuming success. Returns the
+    // status file, or "" when it can't be tracked (Windows) or failed to open.
+    static QString openInTerminalTracked(const QStringList &args, QString *error = nullptr);
     // The terminal command line that openInTerminal would use (for tests/UI).
     static QStringList terminalCommand(const QStringList &args);
     // A terminal running `sh -c <command>` (POSIX), left open at the end.

@@ -37,7 +37,7 @@ add_library(HermesAcp STATIC
 )
 target_include_directories(HermesAcp PUBLIC src)
 target_compile_definitions(HermesAcp PUBLIC CONSIGLIO_HERMES_VERSION="${PROJECT_VERSION}")
-target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql)
+target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql Qt5::Network)
 
 # ─── UI library (everything but main(); linked by the app, GUI tests and the
 #     screenshot tour) ─────────────────────────────────────────────────────

@@ -142,37 +142,59 @@ QString backupName(const QDateTime &when) {
     return QStringLiteral("config.yaml") + QLatin1String(kBackupTag) + when.toString(QStringLiteral("yyyyMMdd-HHmmss"));
 }
 
-QString backupNow(QString *error) {
-    const QString src = configPath();
-    if (!QFileInfo::exists(src)) return QString();
-    const QDir dir = QFileInfo(src).dir();
-    const QString base = backupName(QDateTime::currentDateTime());
-    QString name = base;
-    for (int n = 2; dir.exists(name); ++n) name = base + QLatin1Char('-') + QString::number(n);
-    const QString dst = dir.filePath(name);
+QString backupsDir() { return QDir(hermesHome()).filePath(QStringLiteral("consiglio-backups")); }
+
+bool copyFile(const QString &src, const QString &dst, QString *error) {
     QFile in(src);
     if (!in.open(QIODevice::ReadOnly)) {
         if (error) *error = QObject::tr("Couldn't read %1: %2").arg(src, in.errorString());
-        return QString();
+        return false;
     }
     const QByteArray bytes = in.readAll();
     QFile out(dst);
     if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly) || out.write(bytes) != bytes.size() || !out.flush()) {
         if (error) *error = QObject::tr("Couldn't write the backup %1: %2").arg(dst, out.errorString());
         out.remove();
-        return QString();
+        return false;
     }
     out.close();
     out.setPermissions(in.permissions());
+    return true;
+}
+
+QString backupNow(QString *error) {
+    const QString src = configPath();
+    if (!QFileInfo::exists(src)) return QString();
+    // Consiglio's own folder, apart from config.yaml and from Hermes's own
+    // rolling copies (<home>/backups/config, which keep only a few). Nothing
+    // here is ever deleted by Consiglio, so the first copy — the config as it
+    // was before Consiglio changed anything — stays for good.
+    if (!QDir().mkpath(backupsDir())) {
+        if (error) *error = QObject::tr("Couldn't create the backups folder %1").arg(backupsDir());
+        return QString();
+    }
+    const QDir dir(backupsDir());
+    const QString base = backupName(QDateTime::currentDateTime());
+    QString name = base;
+    for (int n = 2; dir.exists(name); ++n) name = base + QLatin1Char('-') + QString::number(n);
+    const QString dst = dir.filePath(name);
+    if (!copyFile(src, dst, error)) return QString();
+    // .env travels with it (Hermes's own wizards may rewrite it).
+    const QString env = QDir(hermesHome()).filePath(QStringLiteral(".env"));
+    if (QFileInfo::exists(env) && !copyFile(env, QDir(backupsDir()).filePath(QStringLiteral(".env") + name.mid(QStringLiteral("config.yaml").size())), error)) {
+        QFile::remove(dst);
+        return QString();
+    }
     return dst;
 }
 
 QList<Backup> backups() {
     QList<Backup> list;
-    const QFileInfo cfg(configPath());
-    const QDir dir = cfg.dir();
     static const QRegularExpression re(QStringLiteral("^config\\.yaml\\.consiglio-bak-(\\d{8}-\\d{6})(?:-\\d+)?$"));
-    for (const QFileInfo &fi : dir.entryInfoList({QStringLiteral("config.yaml.consiglio-bak-*")}, QDir::Files)) {
+    // Consiglio's backups folder, plus copies earlier builds left beside config.yaml.
+    QList<QFileInfo> files = QDir(backupsDir()).entryInfoList({QStringLiteral("config.yaml.consiglio-bak-*")}, QDir::Files);
+    files += QFileInfo(configPath()).dir().entryInfoList({QStringLiteral("config.yaml.consiglio-bak-*")}, QDir::Files);
+    for (const QFileInfo &fi : files) {
         const auto m = re.match(fi.fileName());
         if (!m.hasMatch()) continue;
         Backup b;
@@ -188,6 +210,13 @@ QList<Backup> backups() {
 }
 
 bool restore(const QString &backupPath, QString *safetyBackup, QString *error) {
+    bool known = false;
+    for (const Backup &b : backups())
+        if (QFileInfo(b.path).absoluteFilePath() == QFileInfo(backupPath).absoluteFilePath()) known = true;
+    if (!known) {
+        if (error) *error = QObject::tr("%1 isn't one of Consiglio's config backups.").arg(backupPath);
+        return false;
+    }
     QFile in(backupPath);
     if (!in.open(QIODevice::ReadOnly)) {
         if (error) *error = QObject::tr("Couldn't read %1: %2").arg(backupPath, in.errorString());
@@ -205,6 +234,22 @@ bool restore(const QString &backupPath, QString *safetyBackup, QString *error) {
     if (!out.open(QIODevice::WriteOnly) || out.write(bytes) != bytes.size() || !out.commit()) {
         if (error) *error = QObject::tr("Couldn't write %1: %2").arg(configPath(), out.errorString());
         return false;
+    }
+    const QFileInfo bi(backupPath);
+    const QString envBackup = bi.dir().filePath(QStringLiteral(".env") + bi.fileName().mid(QStringLiteral("config.yaml").size()));
+    if (QFileInfo::exists(envBackup)) {
+        QFile ein(envBackup);
+        const QString env = QDir(hermesHome()).filePath(QStringLiteral(".env"));
+        QSaveFile eout(env);
+        if (!ein.open(QIODevice::ReadOnly) || !eout.open(QIODevice::WriteOnly)) {
+            if (error) *error = QObject::tr("config.yaml was restored, but %1 couldn't be.").arg(env);
+            return false;
+        }
+        eout.write(ein.readAll());
+        if (!eout.commit()) {
+            if (error) *error = QObject::tr("config.yaml was restored, but %1 couldn't be.").arg(env);
+            return false;
+        }
     }
     return true;
 }

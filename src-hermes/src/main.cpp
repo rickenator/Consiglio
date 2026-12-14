@@ -138,6 +138,9 @@ int main(int argc, char *argv[]) {
 
     MainWindow::Options options;
     options.executable = parser.value(hermesOpt);
+    // CLI and terminal actions (provider setup, model wizard, doctor, config)
+    // run the same hermes as the agent.
+    HermesCli::setRunExecutable(options.executable);
     options.offerProviderSetup = installedNow;
     MainWindow window(options);
     window.show();
