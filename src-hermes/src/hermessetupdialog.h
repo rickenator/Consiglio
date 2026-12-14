@@ -9,12 +9,21 @@ class QButtonGroup;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
+class QPlainTextEdit;
 class QPushButton;
 class QRadioButton;
+class QTimer;
+class InstallProcess;
 
 // First-run "Set up Hermes Agent" dialog. It shows what was detected and asks
 // before anything is installed or changed. With an existing Hermes the default
 // is to use it exactly as it is.
+//
+// Installing: the official installer runs in a terminal when there is one (so
+// every step can be seen and answered), otherwise inside the dialog with its
+// output streamed and a Cancel button. Either way the dialog watches for the
+// new hermes and continues on its own once it appears — nothing is pinned, so
+// `hermes update` keeps working.
 class HermesSetupDialog : public QDialog {
     Q_OBJECT
 public:
@@ -22,6 +31,7 @@ public:
 
     HermesSetupDialog(const HermesSetup::Environment &env, const HermesSetup::Detection &detection,
                       QWidget *parent = nullptr);
+    ~HermesSetupDialog() override;
 
     Option selectedOption() const;
     void selectOption(Option option);
@@ -35,15 +45,32 @@ public:
     const HermesSetup::Detection &detection() const { return m_detection; }
     HermesSetup::Choice savedChoice() const { return m_saved; }
     bool installerStarted() const { return m_installerStarted; }
+    // The installer ran from this dialog and Hermes appeared: provider setup
+    // is the natural next step (the in-app install skips Hermes's own wizard).
+    bool installedNow() const { return m_installedNow; }
+    bool installRunning() const;
+    QString statusText() const;
+    QString logText() const;
 
     // Re-run detection (after the installer finishes).
     void recheck();
-    // Test hook: replaces opening a real terminal.
-    void setInstallerLauncher(std::function<bool(const HermesSetup::InstallCommand &, QString *)> launcher);
+    // Stop an in-app install.
+    void cancelInstall();
 
-    // Show the dialog when no choice has been saved yet. Returns the saved
-    // choice (None if the dialog was closed without one).
-    static HermesSetup::Choice runIfNeeded(QWidget *parent = nullptr);
+    // Test hooks. A custom terminal launcher implies a terminal is available.
+    void setInstallerLauncher(std::function<bool(const HermesSetup::InstallCommand &, QString *)> launcher);
+    void setTerminalAvailable(bool available);
+    // Replaces the in-app script (the real one downloads the official installer).
+    void setInAppScriptOverride(const QString &script);
+    // How often the dialog looks for the new hermes while a terminal install runs.
+    void setPollInterval(int ms);
+
+    // Show the dialog when HermesSetup::shouldPrompt() says so. Returns the
+    // dialog's outcome; *installedNow tells whether Hermes was just installed.
+    static HermesSetup::Choice runIfNeeded(QWidget *parent = nullptr, bool *installedNow = nullptr);
+
+public slots:
+    void reject() override;
 
 private:
     void build();
@@ -52,23 +79,38 @@ private:
     void onContinue();
     void onSkip();
     bool startInstaller(const HermesSetup::InstallCommand &cmd);
+    void startInAppInstall(const HermesSetup::InstallCommand &cmd);
+    void onInAppFinished(int code, bool cancelled, const QString &error);
+    bool hermesAppeared();
+    void succeed(HermesSetup::Choice choice);
+    void setStatus(const QString &text, bool error = false);
+    void setInstalling(bool installing);
     QRadioButton *radio(Option o) const;
+    bool sandboxed() const { return !m_env.sandboxRoot.isEmpty(); }
 
     HermesSetup::Environment m_env;
     HermesSetup::Detection m_detection;
     HermesSetup::Choice m_saved = HermesSetup::Choice::None;
     bool m_installerStarted = false;
+    bool m_installedNow = false;
     Option m_pendingInstall = Option::InstallOfficial;
     std::function<bool(const HermesSetup::InstallCommand &, QString *)> m_launcher;
+    std::function<bool()> m_terminalAvailable;
+    QString m_inAppOverride;
+    InstallProcess *m_runner = nullptr;
+    QTimer *m_poll = nullptr;
 
     QLabel *m_summary = nullptr;
     QWidget *m_details = nullptr;
+    QWidget *m_choices = nullptr;
     QButtonGroup *m_group = nullptr;
     QLineEdit *m_exePath = nullptr;
     QLineEdit *m_rootPath = nullptr;
     QCheckBox *m_consent = nullptr;
     QLabel *m_preview = nullptr;
     QLabel *m_status = nullptr;
+    QPlainTextEdit *m_log = nullptr;
     QPushButton *m_continue = nullptr;
     QPushButton *m_skip = nullptr;
+    QPushButton *m_cancel = nullptr;
 };

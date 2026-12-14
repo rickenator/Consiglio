@@ -84,6 +84,8 @@ add_library(HermesUi STATIC
     src/mainwindow.h
     src/hermessetupdialog.cpp
     src/hermessetupdialog.h
+    src/installprocess.cpp
+    src/installprocess.h
 )
 target_include_directories(HermesUi PUBLIC src)
 target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg HermesAcp)

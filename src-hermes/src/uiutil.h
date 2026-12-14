@@ -32,6 +32,10 @@ QToolButton *iconButton(const QString &icon, const QString &tooltip, QWidget *pa
 // labels and stylesheet fonts otherwise leave it clipped) and keep it from
 // being shrunk below that.
 void fitOnShow(QWidget *dialog);
+// Re-fit a shown dialog after its content changed (a status line or log
+// appeared): grows (or shrinks) its height to what the layout needs at the
+// current width, capped at the screen, so nothing is clipped.
+void refit(QWidget *dialog);
 
 // A label whose text is elided to its width (full text in the tooltip).
 class ElidedLabel : public QLabel {

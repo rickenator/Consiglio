@@ -135,6 +135,14 @@ QStringList HermesCli::terminalCommandForScript(const QString &command) {
 #endif
 }
 
+bool HermesCli::terminalAvailable() {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    return true;
+#else
+    return !terminalCommandForScript(QStringLiteral("true")).isEmpty();
+#endif
+}
+
 bool HermesCli::openInTerminal(const QStringList &args, QString *error) {
     const QStringList cmd = terminalCommand(args);
     if (cmd.isEmpty()) {
@@ -144,7 +152,14 @@ bool HermesCli::openInTerminal(const QStringList &args, QString *error) {
         }
         return false;
     }
-    if (!QProcess::startDetached(cmd.first(), cmd.mid(1))) {
+    // The terminal (and the hermes in it) gets the same environment as every
+    // other Hermes process Consiglio starts: a separate copy keeps its own
+    // HERMES_HOME instead of configuring the user's main Hermes.
+    QProcess proc;
+    proc.setProgram(cmd.first());
+    proc.setArguments(cmd.mid(1));
+    proc.setProcessEnvironment(HermesSetup::processEnvironment());
+    if (!proc.startDetached()) {
         if (error) *error = QObject::tr("Could not open a terminal (%1).").arg(cmd.first());
         return false;
     }

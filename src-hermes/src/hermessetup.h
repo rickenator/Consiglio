@@ -26,6 +26,7 @@ public:
         QString hermesBin;     // $HERMES_BIN
         QString hermesHome;    // $HERMES_HOME
         QString localAppData;  // %LOCALAPPDATA% (Windows)
+        QString sandboxRoot;   // --sandbox root ($CONSIGLIO_SANDBOX once activated); "" = not sandboxed
         bool windows = false;
         static Environment current();
     };
@@ -58,7 +59,17 @@ public:
     enum class Choice { None, UseExisting, Custom, Separate, Installed, Skipped };
     static QString choiceName(Choice c);
     static Choice savedChoice();
+    // True when no choice has been saved yet.
     static bool needsSetup();
+    // Whether the first-run dialog should be shown now. A saved choice only
+    // silences it while a hermes still resolves: "Skip for now" is not
+    // permanent, and a Hermes that was removed is offered again. In sandbox
+    // mode only a missing hermes prompts.
+    static bool shouldPrompt(const Environment &env);
+    // Whether a hermes executable can be found the way Consiglio launches it:
+    // an explicit path (Settings / "use a different hermes"), the separate
+    // copy's launcher, else $HERMES_BIN, PATH and the standard folders.
+    static bool executableResolves(const Environment &env);
     // Stores the choice. Only Custom stores an executable path (one the user
     // picked); only Separate stores a folder (the one the user picked).
     static void saveChoice(Choice choice, const QString &customExecutable = QString(),
@@ -83,6 +94,10 @@ public:
     struct InstallCommand {
         QString display;          // what the user sees
         QString posixScript;      // run with `sh -c` in a terminal (POSIX)
+        // The same install run inside Consiglio (no terminal): downloads the
+        // official script to a temp file and runs it with --non-interactive,
+        // so no stage waits on a terminal that isn't there. POSIX only.
+        QString inAppScript;
         QStringList windowsArgv;  // program + args (Windows)
         QString hermesHome;       // where the install will write
     };

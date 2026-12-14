@@ -5,6 +5,8 @@
 #include "commandui.h"
 #include "commandlivehosts.h"
 #include "hermescli.h"
+#include "hermessetup.h"
+#include "hermessetupdialog.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
 #include "remotemount.h"
@@ -187,6 +189,7 @@ void MainWindow::init(const Options &options) {
                                          : tr("Consiglio · Hermes"));
     setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
     m_executable = options.executable;
+    m_offerProviderSetup = options.offerProviderSetup;
 
     const QScreen *screen = QGuiApplication::primaryScreen();
     const QSize available = screen ? screen->availableGeometry().size() : QSize(1440, 900);
@@ -1256,6 +1259,35 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
 }
 
 
+HermesSetupDialog *MainWindow::openHermesSetup() {
+    if (m_setupDialog) { m_setupDialog->raise(); m_setupDialog->activateWindow(); return m_setupDialog; }
+    if (!HostManager::active().isLocal()) {
+        showToast(tr("Hermes runs on %1 — install it there, or switch to This Mac/PC in Settings → Connection.")
+                      .arg(HostManager::active().displayName()), 7000);
+        openSettings(QStringLiteral("connection"));
+        return nullptr;
+    }
+    const auto env = HermesSetup::Environment::current();
+    auto *dlg = new HermesSetupDialog(env, HermesSetup::detect(env), this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowModality(Qt::WindowModal);
+    connect(dlg, &QDialog::finished, this, [this, dlg](int) {
+        const HermesSetup::Choice choice = dlg->savedChoice();
+        if (dlg->installedNow()) m_offerProviderSetup = true;
+        if (choice != HermesSetup::Choice::None && choice != HermesSetup::Choice::Skipped) {
+            // The setup chose how to find hermes; an executable named on the
+            // command line no longer applies.
+            m_executable.clear();
+            if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
+            else onPaletteAction(QStringLiteral("app:restart"));
+        }
+        updateUiState();
+    });
+    m_setupDialog = dlg;
+    dlg->open();
+    return dlg;
+}
+
 SettingsDialog *MainWindow::openSettings(const QString &page) {
     if (!m_settings) {
         auto *dlg = new SettingsDialog(&m_client, &m_fonts, this);
@@ -1652,7 +1684,9 @@ void MainWindow::onPaletteAction(const QString &id) {
         startDiscovery(true);
         showToast(tr("Refreshing the command list from Hermes…"), 2500);
     }
+    else if (id == QLatin1String("app:dismiss-provider-offer")) { m_offerProviderSetup = false; updateUiState(); }
     else if (id == QLatin1String("app:configure-provider")) {
+        m_offerProviderSetup = false;
         QStringList args{QStringLiteral("setup")};
         for (const auto &m : m_client.authMethods())
             if (m.type == QLatin1String("terminal") && !m.args.isEmpty()) { args = m.args; break; }
@@ -1695,7 +1729,8 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:theme-dark")) theme().setMode(Theme::Mode::Dark);
     else if (id == QLatin1String("app:help")) m_palette->open();
     else if (id == QLatin1String("app:docs")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kDocsUrl)));
-    else if (id == QLatin1String("app:install")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kInstallUrl)));
+    else if (id == QLatin1String("app:install")) openHermesSetup();
+    else if (id == QLatin1String("app:install-docs")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kInstallUrl)));
     else if (id == QLatin1String("app:shortcuts")) openSettings(QStringLiteral("shortcuts"));
     else if (id == QLatin1String("app:resume-last")) {
         for (QAction *a : m_recentMenu->actions()) {
@@ -1746,10 +1781,25 @@ void MainWindow::updateUiState() {
     m_stateDot->setState(dot);
     m_stateLabel->setText(label);
 
-    if (m_conn == Conn::Failed) {
+    // Not installed is a setup step, not a crash: say so and offer the
+    // installer. Only for the local host and automatic resolution.
+    m_hermesMissing = m_conn == Conn::Failed && m_executable.isEmpty() && HostManager::active().isLocal()
+                      && !HermesSetup::executableResolves(HermesSetup::Environment::current());
+    if (m_conn == Conn::Failed && m_hermesMissing) {
+        m_chat->showBanner(QStringLiteral("warning"), tr("Hermes isn't installed"),
+                           tr("Consiglio needs Hermes Agent on this computer. Install it from here: the official "
+                              "installer takes a few minutes, and nothing is installed until you confirm."),
+                           {{QStringLiteral("app:install"), tr("Install Hermes…"), true},
+                            {QStringLiteral("app:agent-settings"), tr("Settings…"), false}});
+    } else if (m_conn == Conn::Failed) {
         m_chat->showBanner(QStringLiteral("error"), tr("Hermes isn't running"),
                            m_connError.isEmpty() ? tr("Consiglio couldn't connect to the Hermes agent.") : ui::maskSecrets(m_connError),
                            {{QStringLiteral("app:retry"), tr("Retry"), true}, {QStringLiteral("app:agent-settings"), tr("Settings…"), false}});
+    } else if (m_conn == Conn::Connected && m_offerProviderSetup && !m_client.isRemote()) {
+        m_chat->showBanner(QStringLiteral("info"), tr("Hermes is installed"),
+                           tr("Next, give it a model to talk to: a cloud provider or a model running on this computer."),
+                           {{QStringLiteral("app:configure-provider"), tr("Configure Provider…"), true},
+                            {QStringLiteral("app:dismiss-provider-offer"), tr("Later"), false}});
     } else if (m_conn == Conn::Reconnecting) {
         m_chat->showBanner(QStringLiteral("warning"), tr("Reconnecting to Hermes"),
                            tr("Hermes restarted (an update, or it exited). Your session will be reopened automatically."));
@@ -1781,11 +1831,21 @@ void MainWindow::updateEmptyState() {
         m_chat->setEmptyState(tr("Reconnecting…"), tr("Hermes restarted. Your session will be reopened automatically."), {}, true);
         return;
     case Conn::Failed:
+        if (m_hermesMissing) {
+            m_chat->setEmptyState(tr("Hermes isn't installed"),
+                                  tr("Consiglio is a desktop client for Hermes Agent. Install Hermes to get started, "
+                                     "or point Consiglio at a hermes you already have."),
+                                  {QA{"app:install", tr("Install Hermes"), tr("Run the official installer from here"), "download", QString()},
+                                   QA{"app:agent-settings", tr("Hermes Settings"), tr("Use a different hermes executable"), "settings", sc("app:settings")},
+                                   QA{"app:retry", tr("Try Again"), tr("Look for Hermes again"), "refresh-cw", sc("app:restart")},
+                                   QA{"app:install-docs", tr("Install Guide"), tr("Hermes's install docs in your browser"), "book-open", QString()}});
+            return;
+        }
         m_chat->setEmptyState(tr("Hermes isn't running"),
                               tr("Check that Hermes is installed and on your PATH, or point Consiglio at it in Settings."),
                               {QA{"app:retry", tr("Try Again"), tr("Reconnect to Hermes"), "refresh-cw", sc("app:restart")},
                                QA{"app:agent-settings", tr("Hermes Settings"), tr("Executable, setup and diagnostics"), "settings", sc("app:settings")},
-                               QA{"app:install", tr("Install Hermes"), tr("Official installer and instructions"), "download", QString()},
+                               QA{"app:install", tr("Set Up Hermes"), tr("Install, or choose another hermes"), "download", QString()},
                                QA{"app:docs", tr("Documentation"), tr("Hermes docs in your browser"), "book-open", QString()}});
         return;
     case Conn::Connected:

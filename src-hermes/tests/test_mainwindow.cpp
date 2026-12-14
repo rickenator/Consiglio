@@ -1,6 +1,8 @@
 // Integration tests for the Hermes GUI: the main window driven against the
 // scripted ACP agent (fake_hermes_acp.py), offscreen.
 #include "mainwindow.h"
+#include "hermessetup.h"
+#include "hermessetupdialog.h"
 #include "commanddialog.h"
 #include "commandui.h"
 
@@ -341,6 +343,43 @@ private slots:
         MainWindow w(o);
         QVERIFY2(w.catalog()->count() >= 30, "cached catalog not loaded at startup");
         QVERIFY(findCommand(w.hermesMenu(), "goal"));   // menus built from the cache
+    }
+    // DIAGNOSIS issue 1: with no hermes anywhere, the window says Hermes
+    // isn't installed and its Install action opens the setup (not a docs URL).
+    void missingHermesOffersInstall() {
+        const QByteArray savedPath = qgetenv("PATH"), savedHome = qgetenv("HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString home = m_dir.filePath("empty-home");
+        QDir().mkpath(home);
+        qputenv("HOME", home.toUtf8());
+        qputenv("PATH", m_dir.filePath("no-bin").toUtf8());
+        qunsetenv("HERMES_BIN");
+        QSettings().remove("hermes/executable");
+        HermesSetup::saveChoice(HermesSetup::Choice::Skipped);   // "Skip for now" earlier
+        {
+            MainWindow::Options o;
+            o.centerOnScreen = false;
+            MainWindow w(o);
+            w.show();
+            QTRY_VERIFY_WITH_TIMEOUT(w.chat()->isBannerVisible(), 10000);
+            QVERIFY(w.hermesMissing());
+            QCOMPARE(w.chat()->bannerTitle(), QStringLiteral("Hermes isn't installed"));
+            QPushButton *install = nullptr;
+            auto *banner = w.chat()->findChild<QFrame *>(QStringLiteral("banner"));
+            QVERIFY(banner);
+            for (auto *b : banner->findChildren<QPushButton *>())
+                if (b->property("actionId").toString() == "app:install" && !b->isHidden()) install = b;
+            QVERIFY2(install, "no Install action on the banner");
+            QVERIFY(install->property("role").toString() == "primary");
+            QTest::mouseClick(install, Qt::LeftButton);
+            HermesSetupDialog *dlg = nullptr;
+            QTRY_VERIFY_WITH_TIMEOUT((dlg = w.findChild<HermesSetupDialog *>()) && dlg->isVisible(), 5000);
+            QVERIFY(dlg->isOptionAvailable(HermesSetupDialog::Option::InstallOfficial));
+            dlg->reject();
+        }
+        qputenv("PATH", savedPath);
+        qputenv("HOME", savedHome);
+        if (!savedBin.isEmpty()) qputenv("HERMES_BIN", savedBin);
+        HermesSetup::reset();
     }
 };
 

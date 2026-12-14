@@ -43,6 +43,9 @@ HermesSetup::Environment HermesSetup::Environment::current() {
     e.hermesBin = qEnvironmentVariable("HERMES_BIN").trimmed();
     e.hermesHome = qEnvironmentVariable("HERMES_HOME").trimmed();
     e.localAppData = qEnvironmentVariable("LOCALAPPDATA").trimmed();
+    // AppSandbox::activate() exports the resolved root here.
+    const QString sb = qEnvironmentVariable("CONSIGLIO_SANDBOX").trimmed();
+    if (!sb.isEmpty() && QDir::isAbsolutePath(sb)) e.sandboxRoot = sb;
 #ifdef Q_OS_WIN
     e.windows = true;
 #endif
@@ -178,6 +181,24 @@ HermesSetup::Choice HermesSetup::savedChoice() {
 
 bool HermesSetup::needsSetup() { return savedChoice() == Choice::None; }
 
+bool HermesSetup::executableResolves(const Environment &env) {
+    const QString explicitExe = launchExecutable();
+    if (!explicitExe.isEmpty()) {
+        if (isExecutableFile(explicitExe)) return true;
+        // A bare name in Settings ("hermes") is looked up on PATH.
+        if (!explicitExe.contains(QLatin1Char('/')) && !explicitExe.contains(QLatin1Char('\\')))
+            return !QStandardPaths::findExecutable(explicitExe).isEmpty();
+        return false;
+    }
+    return detect(env, 0).executableFound();
+}
+
+bool HermesSetup::shouldPrompt(const Environment &env) {
+    if (!env.sandboxRoot.isEmpty()) return !executableResolves(env);
+    if (needsSetup()) return true;
+    return !executableResolves(env);
+}
+
 void HermesSetup::saveChoice(Choice choice, const QString &customExecutable, const QString &separateRoot) {
     QSettings s;
     s.setValue(kChoiceKey, choiceName(choice));
@@ -247,6 +268,30 @@ QProcessEnvironment HermesSetup::processEnvironment(QProcessEnvironment base) {
     return base;
 }
 
+namespace {
+// Download the official installer, then run it. A temp file rather than a
+// pipe, so a failed download is reported as such instead of bash reading an
+// empty script. `prefix` runs first (exports for a separate copy).
+QString inAppInstallScript(const QString &prefix, const QString &installerArgs) {
+    QString s = QStringLiteral(
+        "set -u\n"
+        "command -v curl >/dev/null 2>&1 || { echo 'consiglio: the Hermes installer needs curl, which is not installed. "
+        "Install curl (for example: sudo apt install curl git) and try again.' >&2; exit 127; }\n"
+        "command -v bash >/dev/null 2>&1 || { echo 'consiglio: the Hermes installer needs bash, which is not installed.' >&2; exit 127; }\n");
+    if (!prefix.isEmpty()) s += prefix + QStringLiteral("\n");
+    s += QStringLiteral(
+        "tmp=$(mktemp \"${TMPDIR:-/tmp}/hermes-install.XXXXXX\") || exit 1\n"
+        "trap 'rm -f \"$tmp\"' EXIT\n"
+        "echo \"consiglio: downloading %1\"\n"
+        "curl -fsSL %2 -o \"$tmp\" || { echo 'consiglio: could not download the Hermes installer. "
+        "Check the internet connection and try again.' >&2; exit 90; }\n"
+        "bash \"$tmp\" %3\n")
+        .arg(QString::fromLatin1(HermesSetup::kInstallShUrl), HermesSetup::shellQuote(QLatin1String(HermesSetup::kInstallShUrl)),
+             installerArgs);
+    return s;
+}
+} // namespace
+
 QString HermesSetup::shellQuote(const QString &s) {
     QString q = s;
     q.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
@@ -263,6 +308,7 @@ HermesSetup::InstallCommand HermesSetup::officialInstall(const Environment &env)
         c.display = cmd;
     } else {
         c.posixScript = QStringLiteral("curl -fsSL %1 | bash").arg(shellQuote(QLatin1String(kInstallShUrl)));
+        c.inAppScript = inAppInstallScript(QString(), QStringLiteral("--non-interactive"));
         c.display = QStringLiteral("curl -fsSL %1 | bash").arg(QLatin1String(kInstallShUrl));
     }
     return c;
@@ -281,6 +327,9 @@ HermesSetup::InstallCommand HermesSetup::separateInstall(const Environment &env,
                                    "curl -fsSL %3 | bash -s -- --dir %4 --hermes-home %2")
                         .arg(shellQuote(root), shellQuote(home), shellQuote(QLatin1String(kInstallShUrl)),
                              shellQuote(dir));
+    c.inAppScript = inAppInstallScript(
+        QStringLiteral("mkdir -p %1 && export HOME=%1 HERMES_HOME=%2 || exit 1").arg(shellQuote(root), shellQuote(home)),
+        QStringLiteral("--dir %1 --hermes-home %2 --non-interactive").arg(shellQuote(dir), shellQuote(home)));
     c.display = QStringLiteral("HOME=%1 HERMES_HOME=%2 \\\n  curl -fsSL %3 | bash -s -- --dir %4 --hermes-home %2")
                     .arg(shellQuote(root), shellQuote(home), QLatin1String(kInstallShUrl), shellQuote(dir));
     return c;

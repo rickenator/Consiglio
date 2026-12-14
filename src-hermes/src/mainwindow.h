@@ -46,6 +46,9 @@ public:
         QString executable;      // "" = resolve (override setting, $HERMES_BIN, PATH)
         bool autoLaunch = true;  // connect to Hermes on construction
         bool centerOnScreen = true;
+        // Hermes was installed just before this window opened (first run):
+        // offer provider setup once connected.
+        bool offerProviderSetup = false;
     };
     explicit MainWindow(QWidget *parent = nullptr);
     MainWindow(const Options &options, QWidget *parent = nullptr);
@@ -76,6 +79,12 @@ public:
     // What a menu item does: run directly, or open the command's dialog.
     void triggerCommand(const QString &name, const QString &prefill = QString());
     SettingsDialog *openSettings(const QString &page = QString());
+    // The first-run setup dialog (Install Hermes, use another hermes, …),
+    // opened window-modal. Reconnects when it ends with a choice.
+    class HermesSetupDialog *openHermesSetup();
+    // No hermes executable resolves for the local host (shown as "Hermes
+    // isn't installed" with an Install action, not as a crash).
+    bool hermesMissing() const { return m_hermesMissing; }
     // Build (but don't exec) dialogs — used by the screenshot tour.
     QDialog *createCommandDialog(const QString &name, const QString &prefill = QString());
     // Seed an already-built command dialog the same way opening it from the menu would.
@@ -204,6 +213,9 @@ private:
     bool m_opening = false;  // session/new or resume in flight
     Conn m_conn = Conn::Connecting;
     QString m_connError;
+    bool m_hermesMissing = false;
+    bool m_offerProviderSetup = false;   // just installed: suggest a provider once connected
+    QPointer<class HermesSetupDialog> m_setupDialog;
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;
     QString m_sessionTitle;  // last title reported by the active session

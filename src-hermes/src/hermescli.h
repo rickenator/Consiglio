@@ -35,6 +35,9 @@ public:
     static QStringList terminalCommand(const QStringList &args);
     // A terminal running `sh -c <command>` (POSIX), left open at the end.
     static QStringList terminalCommandForScript(const QString &command);
+    // Whether openInTerminal / openInstallerInTerminal have a terminal to use
+    // (always on macOS and Windows; on Linux, a terminal emulator on PATH).
+    static bool terminalAvailable();
     // Run the official Hermes installer where the user can see and answer it.
     static bool openInstallerInTerminal(const HermesSetup::InstallCommand &command, QString *error = nullptr);
 

@@ -93,13 +93,16 @@ int main(int argc, char *argv[]) {
     // Style, palette, stylesheet and font all come from the theme tokens.
     Theme::instance().apply(&app);
 
-    // First run: find an existing Hermes and ask before anything is installed
-    // or changed. Skipped when --hermes names an executable explicitly, and in
-    // sandbox mode (the official installer must not touch the real home).
-    if (!sandbox && !parser.isSet(hermesOpt)) HermesSetupDialog::runIfNeeded();
+    // First run, and any launch where no hermes resolves: find an existing
+    // Hermes and ask before anything is installed or changed. Skipped when
+    // --hermes names an executable explicitly. In sandbox mode it only appears
+    // when no hermes resolves, and an install stays inside the sandbox.
+    bool installedNow = false;
+    if (!parser.isSet(hermesOpt)) HermesSetupDialog::runIfNeeded(nullptr, &installedNow);
 
     MainWindow::Options options;
     options.executable = parser.value(hermesOpt);
+    options.offerProviderSetup = installedNow;
     MainWindow window(options);
     window.show();
     return app.exec();
