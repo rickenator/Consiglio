@@ -48,6 +48,8 @@ suggestions = [(1, "Add a README section on ACP"), (2, "Extract the live panel i
 blueprints = [("weekly-review", "Recurring weekly review session"), ("bug-triage", "Triage open issues")]
 agents = [("worker-1", "running", "summarize the log")]
 usage = {"tokens": 1204, "reset_available": True}
+forks = []
+settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off"}
 
 # What ACP advertises (the adapter's own short list, like Hermes v0.23).
 ADVERTISED = [
@@ -80,7 +82,7 @@ REGISTRY = [
     ("branch", "[name]", "Branch the current session (explore a different path)", ["fork"]),
     ("compress", "[focus topic]", "Manually compress conversation context", []),
     ("stop", "", "Kill all running background processes", []),
-    ("queue", "<prompt>", "Queue a prompt for the next turn (doesn't interrupt)", ["q"]),
+    ("queue", "[<prompt>|list|edit N <prompt>|rm N|move A B|clear]", "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts", ["q"]),
     ("steer", "<prompt>", "Inject a message after the next tool call without interrupting", []),
     ("goal", "[text | -- <text> | draft <text> | show | gate add <cmd> | pause | resume | clear | status | wait <pid> | unwait]",
      "Set a standing goal Hermes works on across turns until achieved", []),
@@ -91,7 +93,9 @@ REGISTRY = [
     ("agents", "", "List active subagents and background tasks", ["tasks"]),
     ("rollback", "[N | --diff [N] | --all]", "Restore files from a checkpoint", []),
     ("snapshot", "[list | create | restore <id> | prune]", "Create or restore workspace snapshots", ["snap"]),
-    ("debug", "[--upload]", "Write a debug report for this session", []),
+    ("debug", "[upload|nous upload|local]", "Debug report (versions, config keys, error counts; no log text)", []),
+    ("busy", "[queue|steer|interrupt|status]", "Control how messages behave while Hermes is working", []),
+    ("autoprune", "[on|off|later|status]", "Turn automatic pruning of old sessions on or off", []),
     ("insights", "[days]", "Show usage insights for recent days", []),
     ("diff", "[--stat|--branch|--all] [path]", "Show a diff of session file changes", []),
     ("cron", "[pause|resume|run|remove] [id]", "List or control scheduled tasks", []),
@@ -225,6 +229,15 @@ def slash(sid, text):
     if name not in known:
         return None
     name = alias.get(name, name)
+    # Hermes 0.23.3 refusals: normal end_turn text, not JSON-RPC errors.
+    refused = [n for n in os.environ.get("FAKE_ACP_GATEWAY_REFUSE", "").split(",") if n]
+    if name in refused:
+        return ("/%s is not available on the shared gateway yet. Parity table: "
+                "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity" % name)
+    if name == "branch":
+        return "/branch: use your editor's fork session action (ACP session/fork)"
+    if name in ("undo", "retry") and not os.environ.get("FAKE_ACP_HAS_HISTORY"):
+        return "(._.) No user message found to %s." % name
     if name == "commands":
         try:
             return commands_page(int(arg or "1"))
@@ -255,9 +268,7 @@ def slash(sid, text):
             had = bool(goal["text"])
             goal.update(text="", state="none")
             return "✓ Goal cleared." if had else "No active goal."
-        if arg.startswith("set "):
-            text = arg[4:]
-        elif arg.startswith("draft "):
+        if arg.startswith("draft "):
             text = arg[6:]
         elif arg.startswith("-- "):
             text = arg[3:]
@@ -268,24 +279,21 @@ def slash(sid, text):
                 "Hermes keeps working until it is, you pause/clear it, or the budget is exhausted. "
                 "Use /goal status, /goal show, /goal pause, /goal resume, /goal clear." % text)
     if name == "subgoal":
+        # Hermes 0.23.3: "/subgoal <text>" adds, "remove N" removes, "clear" clears;
+        # anything else (including "add ..." or "rm 1") is added verbatim.
         parts = arg.split(None, 1)
         verb = parts[0] if parts else ""
         rest = parts[1] if len(parts) > 1 else ""
         if verb in ("", "list"):
-            if not subgoals:
-                return "No subgoals."
-            return "Subgoals:\n" + "\n".join("  %d. %s" % (i + 1, s) for i, s in enumerate(subgoals))
-        if verb in ("add",) or (verb and verb not in ("remove", "rm", "clear")):
-            text = rest if verb == "add" else arg
-            if not text:
-                return "Usage: /subgoal add <text>"
-            subgoals.append(text)
-            return "✓ Subgoal added: %s" % text
-        if verb in ("remove", "rm"):
+            if not goal["text"]:
+                return "No active goal. Set one with /goal <text>."
+            head = "⊙ Goal (%s, 0/20 turns, %d subgoals): %s" % (goal["state"], len(subgoals), goal["text"])
+            return head + "".join("\n- %d. %s" % (i + 1, s) for i, s in enumerate(subgoals))
+        if verb == "remove":
             try:
                 n = int(rest or "0")
             except ValueError:
-                return "Usage: /subgoal rm <N>"
+                return "Usage: /subgoal remove N"
             if n < 1 or n > len(subgoals):
                 return "No subgoal %s." % rest
             gone = subgoals.pop(n - 1)
@@ -294,23 +302,24 @@ def slash(sid, text):
             n = len(subgoals)
             subgoals[:] = []
             return "✓ Cleared %d subgoal(s)." % n
-        return "Usage: /subgoal [add <text> | rm N | clear]"
+        subgoals.append(arg)
+        return "✓ Added subgoal %d: %s" % (len(subgoals), arg)
     if name == "heartbeat":
         parts = arg.split(None, 1)
         verb = parts[0] if parts else ""
         rest = parts[1] if len(parts) > 1 else ""
         if verb in ("", "status"):
             if not heartbeat["prompt"]:
-                return "No heartbeat set. Use /heartbeat set <interval> <prompt>."
+                return "No heartbeat. Set one with /heartbeat every <interval> <prompt>."
             mark = "♥" if heartbeat["state"] != "paused" else "⏸"
             return "%s Heartbeat (every %s, next in ~60s): %s" % (
                 mark, heartbeat["interval"] or "10m", heartbeat["prompt"])
-        if verb in ("set", "every"):
+        if verb == "every":
             bits = rest.split(None, 1)
             interval = bits[0] if bits else "10m"
             prompt = bits[1] if len(bits) > 1 else ""
             if not prompt:
-                return "Usage: /heartbeat set <interval> <prompt>"
+                return "Usage: /heartbeat every <interval> <prompt>"
             heartbeat.update(interval=interval, prompt=prompt, state="active")
             return "♥ Heartbeat set (every %s): %s" % (interval, prompt)
         if verb == "pause":
@@ -326,7 +335,7 @@ def slash(sid, text):
         if verb == "clear":
             heartbeat.update(interval="", prompt="", state="none")
             return "✓ Heartbeat cleared."
-        return "Usage: /heartbeat set <interval> <prompt>"
+        return "Usage: /heartbeat every <interval> <prompt>"
     if name == "loop":
         parts = arg.split(None, 1)
         verb = parts[0] if parts else ""
@@ -345,37 +354,7 @@ def slash(sid, text):
         loop.update(interval=interval, prompt=prompt, state="active")
         return "Loop set every %s: %s" % (interval, prompt)
     if name == "queue":
-        parts = arg.split(None, 1)
-        verb = parts[0] if parts else ""
-        rest = parts[1] if len(parts) > 1 else ""
-        def list_q():
-            if not queue_items:
-                return "0 prompts queued"
-            out = "%d prompt%s queued\n" % (len(queue_items), "" if len(queue_items) == 1 else "s")
-            out += "\n".join("    %d. %s" % (i + 1, q) for i, q in enumerate(queue_items))
-            return out
-        if verb in ("", "list"):
-            return list_q()
-        if verb == "add":
-            if not rest:
-                return "Usage: /queue add <prompt>"
-            queue_items.append(rest)
-            return "Queued: %s\n" % rest + list_q()
-        if verb == "clear":
-            n = len(queue_items)
-            queue_items[:] = []
-            return "✓ Cleared %d queued prompt(s)." % n
-        if verb in ("rm", "remove"):
-            try:
-                n = int(rest)
-            except ValueError:
-                return "Usage: /queue rm <N>"
-            if n < 1 or n > len(queue_items):
-                return "No queued prompt %s." % rest
-            gone = queue_items.pop(n - 1)
-            return "✓ Removed: %s\n" % gone + list_q()
-        queue_items.append(arg)
-        return "Queued: %s\n" % arg + list_q()
+        return None  # the ACP adapter submits the whole argument as a prompt (Hermes 0.23.3)
     if name == "agents":
         if not agents:
             return "No active agents."
@@ -475,8 +454,12 @@ def slash(sid, text):
         snapshots.append((sid_, "2 files", "8K", label or "snapshot"))
         return "✓ Created %s.\n" % sid_ + slist()
     if name == "debug":
-        if "--upload" in arg:
-            return "✓ Debug report uploaded (test agent, nothing left the machine)."
+        words = arg.lower().split()
+        if "local" not in words:
+            if "upload" in words:
+                return "✓ Debug report uploaded (test agent, nothing left the machine)."
+            return ("⚠️ Privacy notice: /debug upload sends a summary to a public paste service.\n"
+                    "Nothing was uploaded. Run /debug upload to upload, or /debug local to view the report.")
         return ("Debug report\n------------\nHermes  test-agent %s\nSession  %s\nModel  %s\n"
                 "Platform  linux\nThis is a local report only." % (VERSION, sid, config["model"]))
     if name == "insights":
@@ -544,6 +527,26 @@ def slash(sid, text):
             return "No banked Codex reset is available."
         bank = "available" if usage["reset_available"] else "none"
         return "Session usage: %s tokens\nBanked Codex reset: %s" % (format(usage["tokens"], ","), bank)
+    if name == "personality":
+        if not arg:
+            rows = [("none", "(no personality overlay)"), ("helpful", "You are a helpful, friendly AI assistant."),
+                    ("concise", "You are a concise assistant.")]
+            return "🎭 **Available Personalities**\n\n" + "\n".join(
+                "• `%s%s` — %s" % (n, " ✓" if n == settings["personality"] else "", d) for n, d in rows)
+        settings["personality"] = arg
+        return "🎭 Personality set to **%s**" % arg
+    if name == "busy":
+        if arg in ("", "status"):
+            return ("**Busy input mode: `%s`\nMessages while busy: _interrupts current run_\n"
+                    "Change with `/busy queue`, `/busy steer`, or `/busy interrupt`." % settings["busy"])
+        settings["busy"] = arg
+        return "Busy input mode set to **`%s`** (saved)." % arg
+    if name == "autoprune":
+        if arg in ("", "status"):
+            return ("Auto-prune is %s (default), retention 90 days. state.db 0 MB. Usage: /autoprune on | off | later"
+                    % settings["autoprune"])
+        settings["autoprune"] = arg
+        return "Auto-prune %s." % arg
     if name == "status":
         return ("**Session** `%s`\n\n| | |\n|---|---|\n| Model | `%s` |\n| Reasoning | %s |\n"
                 "| Context | 1,204 / 65,536 tokens |" % (sid, config["model"], config["reasoning_effort"]))
@@ -698,6 +701,9 @@ def main():
             respond(rid, {})
             update(params.get("sessionId"), {"sessionUpdate": "current_mode_update",
                                              "currentModeId": params.get("modeId")})
+        elif method == "session/fork":
+            forks.append(params.get("sessionId"))
+            respond(rid, {"sessionId": "S-fork-%d" % len(forks)})
         elif method == "session/resume":
             respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
         elif method == "session/load":

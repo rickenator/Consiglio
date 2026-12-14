@@ -500,6 +500,9 @@ void HermesSetupDialog::updateState() {
         const bool install = o == Option::InstallOfficial || o == Option::InstallSeparate || o == Option::InstallIntoExistingData;
         m_continue->setText(!install ? tr("Continue") : m_terminalAvailable() ? tr("Open installer") : tr("Install"));
     }
+    // The preview (and the folder rows) change height with the choice; grow
+    // or shrink the dialog so nothing is clipped.
+    if (isVisible()) QTimer::singleShot(0, this, [this]() { ui::refit(this); });
 }
 
 void HermesSetupDialog::setStatus(const QString &text, bool error) {

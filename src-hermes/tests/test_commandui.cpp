@@ -115,6 +115,72 @@ private slots:
         QVERIFY(d.isVisible() || !d.isApplying() || d.isApplying());
     }
 
+    void refusalsAreRecognised() {
+        // Real Hermes 0.23.3 replies (acp-probe1-3): refusals arrive as end_turn text.
+        const QString gw = QStringLiteral("/save is not available on the shared gateway yet. Parity table: "
+                                          "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity");
+        QCOMPARE(CommandUi::refusalOf(gw), QString("/save is not available on the shared gateway yet."));
+        QVERIFY(!CommandUi::refusalOf(gw, true).isEmpty());
+        QVERIFY(!CommandUi::refusalOf("(._.) No user message found to undo.").isEmpty());
+        QVERIFY(!CommandUi::refusalOf("/branch: use your editor's fork session action (ACP session/fork)").isEmpty());
+        QVERIFY(!CommandUi::refusalOf(QString::fromUtf8("⚡ /fast is only available for OpenAI models that support Priority Processing.")).isEmpty());
+        QVERIFY(!CommandUi::refusalOf("Usage: /heartbeat every <interval> <prompt>  (e.g. /heartbeat every 10m Check CI)").isEmpty());
+        QVERIFY(!CommandUi::refusalOf("Unknown personality: `qa-custom-name`").isEmpty());
+        // ...but a seed may legitimately be a usage line, and reports are reports.
+        QVERIFY(CommandUi::refusalOf("Usage: /discard <lost admission id>", true).isEmpty());
+        QVERIFY(CommandUi::refusalOf("No usage data available for this session.").isEmpty());
+        QVERIFY(CommandUi::refusalOf("No active goal. Set one with /goal <text>.").isEmpty());
+        QVERIFY(CommandUi::refusalOf("Auto-prune is on (your setting), retention 90 days. Usage: /autoprune on | off | later").isEmpty());
+        QVERIFY(CommandUi::refusalOf(QString::fromUtf8("✓ Added subgoal 1: tests pass")).isEmpty());
+        QVERIFY(CommandUi::refusalOf(QString()).isEmpty());
+    }
+
+    void usageBillingModelAndBranchHosts() {
+        {   // 007: the Usage report replaces "Loading…".
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("usage");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QVERIFY(d.host());
+            d.host()->seedReport("No usage data available for this session.");
+            QCOMPARE(d.bodyText(), QString("No usage data available for this session."));
+        }
+        {   // 016: a refusal's parity link is not a portal.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("subscription");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QPushButton *open = nullptr;
+            for (auto *b : d.findChildren<QPushButton *>()) if (b->text().contains("portal")) open = b;
+            QVERIFY(open);
+            d.host()->seedReport("/subscription is not available on the shared gateway yet. Parity table: "
+                                 "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity");
+            QVERIFY(!open->isEnabled());
+            d.host()->seedReport("Plan: Pro\nManage billing: https://portal.nousresearch.com/billing");
+            QVERIFY(open->isEnabled());
+        }
+        {   // 012: the switch is per session; saving the default is its own step.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("model");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            d.setPickerItems({{"gpt-4o-mini", "gpt-4o-mini", QString(), QString()}}, QString());
+            d.setSelectedValue("gpt-4o-mini");
+            d.setPersistAsDefault(true);
+            QCOMPARE(d.commandLine(), QString("/model gpt-4o-mini --session"));
+            QCOMPARE(d.applyRequest().persistLine, QString("/model gpt-4o-mini --global"));
+        }
+        {   // 009: Branch forks through ACP; a name only goes with switching.
+            CommandCatalog::Command cmd; cmd.name = QStringLiteral("branch");
+            CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+            QVERIFY(!d.branchStayHere());
+            d.setTextArgument("explore");
+            auto req = d.applyRequest();
+            QCOMPARE(req.method, CommandApply::ForkSession);
+            QCOMPARE(req.value, QString("explore"));
+            QVERIFY(!req.stayHere);
+            d.findChild<QCheckBox *>(QStringLiteral("commandBranchStayHere"))->setChecked(true);
+            req = d.applyRequest();
+            QVERIFY(req.stayHere);
+            QVERIFY(req.value.isEmpty());
+            QVERIFY(!d.findChild<QLineEdit *>(QStringLiteral("commandTextArgument"))->isEnabled());
+        }
+    }
+
     void cancelDoesNotApply() {
         CommandCatalog::Command cmd;
         cmd.name = QStringLiteral("reasoning");
@@ -404,8 +470,12 @@ private slots:
         QCOMPARE(CommandUi::badgeFor(QStringLiteral("goal")), QString("Dialog"));
         const auto goalSeeds = CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("goal")));
         QCOMPARE(goalSeeds, QStringList() << QStringLiteral("/goal status") << QStringLiteral("/subgoal"));
-        QCOMPARE(CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("queue"))),
-                 QStringList() << QStringLiteral("/queue list"));
+        // Bug 001: the queue is Consiglio's own; nothing is asked of Hermes
+        // ("/queue list" would be admitted as a model turn by Hermes 0.23).
+        QVERIFY(CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("queue"))).isEmpty());
+        // Bug 017 neighbour: the debug view renders locally, never the upload notice.
+        QCOMPARE(CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("debug"))),
+                 QStringList() << QStringLiteral("/debug local"));
         QCOMPARE(CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("usage"))),
                  QStringList() << QStringLiteral("/usage"));
     }
@@ -449,51 +519,71 @@ private slots:
     }
 
     void queueEditsApplyOnSave() {
+        // Bug 001: edits stay local until Save, and Save hands MainWindow the
+        // whole list for its own queue; no "/queue add|clear" is ever produced.
         CommandHostDialog d(CommandUi::planFor(QStringLiteral("queue")), liveCmd("queue", "Queue"));
-        d.ingestReport(QStringLiteral("queue"),
-                       QStringLiteral("1 prompt queued\n    1. Review the latest diff\n"));
+        d.setLiveItems({{QStringLiteral("Review the latest diff"), QStringLiteral("Review the latest diff"), {}, {}}}, true);
         QCOMPARE(d.liveItems().size(), 1);
         QVERIFY(!d.isDirty());
         QVERIFY(!d.canApply());
         d.addLiveItem(QStringLiteral("then write tests"));
         QVERIFY(d.isDirty());
-        QCOMPARE(d.applyLines(), QStringList() << QStringLiteral("/queue add then write tests"));
-        d.removeSelectedLiveItem(); // may remove last or first depending on selection
-        // Rebuild a known list and move.
+        CommandApplyRequest req = d.applyRequest();
+        QCOMPARE(req.method, CommandApply::ClientQueue);
+        QCOMPARE(req.quietLines, QStringList() << QStringLiteral("Review the latest diff") << QStringLiteral("then write tests"));
+        for (const QString &l : req.quietLines) QVERIFY(!l.startsWith(QLatin1Char('/')));
         d.setLiveItems({
-            {QStringLiteral("1"), QStringLiteral("first"), {}, {}},
-            {QStringLiteral("2"), QStringLiteral("second"), {}, {}},
+            {QStringLiteral("first"), QStringLiteral("first"), {}, {}},
+            {QStringLiteral("second"), QStringLiteral("second"), {}, {}},
         }, true);
-        d.setSelectedValue(QStringLiteral("1"));
+        d.setSelectedValue(QStringLiteral("first"));
         d.moveSelectedLiveItem(1);
         QCOMPARE(d.liveItems()[0].name, QString("second"));
-        QCOMPARE(d.liveItems()[1].name, QString("first"));
-        QCOMPARE(d.applyLines().first(), QString("/queue clear"));
-        QVERIFY(d.applyLines().contains(QStringLiteral("/queue add first")));
+        QCOMPARE(d.applyRequest().quietLines, QStringList() << QStringLiteral("second") << QStringLiteral("first"));
         d.setLiveAction(QStringLiteral("clear"));
-        QCOMPARE(d.commandLine(), QString("/queue clear"));
-        QVERIFY(d.applyRequest().keepOpen);
+        QVERIFY(d.canApply());
+        QCOMPARE(d.applyRequest().method, CommandApply::ClientQueue);
+        QVERIFY(d.applyRequest().quietLines.isEmpty());
     }
 
     void goalHeartbeatAndRollbackLines() {
         CommandHostDialog goal(CommandUi::planFor(QStringLiteral("goal")), liveCmd("goal", "Goal"));
         goal.ingestReport(QStringLiteral("goal"), QStringLiteral("⊙ Goal (active, 0/20 turns): ship it"));
-        goal.ingestReport(QStringLiteral("subgoal"), QStringLiteral("Subgoals:\n  1. Write the changelog\n"));
+        // Hermes 0.23.3 lists subgoals as "- 1. text" under the goal line.
+        goal.ingestReport(QStringLiteral("subgoal"),
+                          QStringLiteral("⊙ Goal (active, 0/20 turns, 1 subgoals): ship it\n- 1. Write the changelog\n"));
         QCOMPARE(goal.liveItems().size(), 1);
+        QCOMPARE(goal.liveItems()[0].value, QString("1"));
+        QCOMPARE(goal.liveItems()[0].name, QString("Write the changelog"));
         goal.setLiveAction(QStringLiteral("pause"));
         QCOMPARE(goal.commandLine(), QString("/goal pause"));
+        // Bug 002: no "set" verb (Hermes would store "set ..."), and the goal
+        // turn goes to the conversation instead of a hidden command.
+        goal.setLiveAction(QStringLiteral("set"));
+        goal.setTextArgument(QStringLiteral("pause the deploy until QA signs off"));
+        QCOMPARE(goal.commandLine(), QString("/goal -- pause the deploy until QA signs off"));
+        QCOMPARE(goal.applyRequest().method, CommandApply::SendPrompt);
+        QVERIFY(!goal.applyRequest().keepOpen);
+        goal.setLiveAction(QStringLiteral("draft"));
+        goal.setTextArgument(QStringLiteral("ship v1"));
+        QCOMPARE(goal.commandLine(), QString("/goal draft ship v1"));
+        QCOMPARE(goal.applyRequest().method, CommandApply::SendPrompt);
+        // Bug 003: add is the bare text, remove is "remove N".
         goal.setLiveAction(QStringLiteral("subgoal-add"));
         goal.setTextArgument(QStringLiteral("Add screenshots"));
-        QCOMPARE(goal.commandLine(), QString("/subgoal add Add screenshots"));
+        QCOMPARE(goal.commandLine(), QString("/subgoal Add screenshots"));
         goal.setLiveAction(QStringLiteral("subgoal-remove"));
         goal.setSelectedValue(QStringLiteral("1"));
-        QCOMPARE(goal.commandLine(), QString("/subgoal rm 1"));
+        QCOMPARE(goal.commandLine(), QString("/subgoal remove 1"));
 
+        // Bug 004: "every", and both fields are required.
         CommandHostDialog hb(CommandUi::planFor(QStringLiteral("heartbeat")), liveCmd("heartbeat", "Heartbeat"));
         hb.setLiveAction(QStringLiteral("set"));
         hb.setIntervalText(QStringLiteral("10m"));
+        QVERIFY(!hb.canApply());
         hb.setTextArgument(QStringLiteral("check the inbox"));
-        QCOMPARE(hb.commandLine(), QString("/heartbeat set 10m check the inbox"));
+        QVERIFY(hb.canApply());
+        QCOMPARE(hb.commandLine(), QString("/heartbeat every 10m check the inbox"));
 
         CommandHostDialog rb(CommandUi::planFor(QStringLiteral("rollback")), liveCmd("rollback", "Checkpoints"));
         rb.ingestReport(QStringLiteral("rollback"),
@@ -515,6 +605,120 @@ private slots:
         QVERIFY(usage.findChild<QPushButton *>(QString(), Qt::FindDirectChildrenOnly) || usage.saveButton());
         // Arming is a button click; the Reset control exists on the button box.
         QVERIFY(usage.findChildren<QPushButton *>().size() >= 2);
+    }
+
+    void syntaxFollowsTheLiveCatalog() {
+        // Hermes 0.23.3 hints, as /commands prints them.
+        const QString goal = QStringLiteral("[text | -- <text> | draft <text> | show | gate add <cmd> | pause | resume | clear | status | wait <pid> | unwait]");
+        QVERIFY(CommandUi::hintOffers(goal, QStringLiteral("--")));
+        QVERIFY(CommandUi::hintOffers(goal, QStringLiteral("draft")));
+        QVERIFY(!CommandUi::hintOffers(goal, QStringLiteral("set")));
+        QVERIFY(!CommandUi::hintOffers(goal, QStringLiteral("pid")));   // a placeholder, not a verb
+        QCOMPARE(CommandUi::hintVerb(QStringLiteral("[every <interval> <prompt> | status | pause | resume | clear]"),
+                                     {QStringLiteral("every"), QStringLiteral("set")}), QString("every"));
+        QCOMPARE(CommandUi::hintVerb(QStringLiteral("[upload|nous upload|local]"),
+                                     {QStringLiteral("upload"), QStringLiteral("--upload")}), QString("upload"));
+        QCOMPARE(CommandUi::hintVerb(QStringLiteral("[--upload]"),
+                                     {QStringLiteral("upload"), QStringLiteral("--upload")}), QString("--upload"));
+        QCOMPARE(CommandUi::hintVerb(QString(), {QStringLiteral("remove"), QStringLiteral("rm")}), QString("remove"));
+
+        // A Hermes that still spells it the old way gets the old syntax.
+        CommandUi::setLiveHints({{QStringLiteral("heartbeat"), QStringLiteral("[set <interval> <prompt> | clear]")},
+                                 {QStringLiteral("subgoal"), QStringLiteral("[add <text> | rm N | clear]")},
+                                 {QStringLiteral("goal"), QStringLiteral("[set <text> | pause | clear]")},
+                                 {QStringLiteral("debug"), QStringLiteral("[--upload]")}});
+        CommandHostDialog hb(CommandUi::planFor(QStringLiteral("heartbeat")), liveCmd("heartbeat", "Heartbeat"));
+        hb.setLiveAction(QStringLiteral("set"));
+        hb.setIntervalText(QStringLiteral("1h"));
+        hb.setTextArgument(QStringLiteral("ping"));
+        QCOMPARE(hb.commandLine(), QString("/heartbeat set 1h ping"));
+        CommandHostDialog g(CommandUi::planFor(QStringLiteral("goal")), liveCmd("goal", "Goal"));
+        g.setLiveAction(QStringLiteral("set"));
+        g.setTextArgument(QStringLiteral("ship"));
+        QCOMPARE(g.commandLine(), QString("/goal set ship"));
+        g.setLiveAction(QStringLiteral("draft"));
+        QCOMPARE(g.liveAction(), QString("set"));   // not advertised: not offered
+        g.setLiveAction(QStringLiteral("subgoal-add"));
+        QCOMPARE(g.commandLine(), QString("/subgoal add ship"));
+        CommandHostDialog dbg(CommandUi::planFor(QStringLiteral("debug")), liveCmd("debug", "Debug"));
+        dbg.setLiveAction(QStringLiteral("upload"));
+        QCOMPARE(dbg.commandLine(), QString("/debug --upload"));
+        QCOMPARE(CommandUi::seedCommands(CommandUi::planFor(QStringLiteral("debug"))),
+                 QStringList() << QStringLiteral("/debug"));
+        CommandUi::setLiveHints({});
+        CommandHostDialog dbg2(CommandUi::planFor(QStringLiteral("debug")), liveCmd("debug", "Debug"));
+        dbg2.setLiveAction(QStringLiteral("upload"));
+        QCOMPARE(dbg2.commandLine(), QString("/debug upload"));   // bug 017
+    }
+
+    void pickersReadHermes023Reports() {
+        // Bug 010: "• `name ✓` — description" rows.
+        const QString personalities = QStringLiteral(
+            "🎭 **Available Personalities**\n\n"
+            "• `none` — (no personality overlay)\n"
+            "• `helpful ✓` — You are a helpful, friendly AI assistant.\n"
+            "• `concise` — You are a concise assistant.\n");
+        const auto items = CommandUi::itemsFromReport(personalities);
+        QCOMPARE(items.size(), 3);
+        QCOMPARE(items[1].value, QString("helpful"));
+        QVERIFY(items[1].description.contains("friendly"));
+        QStringList names;
+        for (const auto &it : items) names << it.value;
+        QCOMPARE(CommandUi::currentFromReport(personalities, names), QString("helpful"));
+        CommandHostDialog p(CommandUi::planFor(QStringLiteral("personality")), liveCmd("personality", "Personality"));
+        p.host()->seedReport(personalities);
+        QCOMPARE(p.pickerCount(), 3);
+        QCOMPARE(p.currentPickerValue(), QString("helpful"));
+
+        // Bug 011: the stated value, not a choice named in the advice.
+        const QStringList busy{QStringLiteral("queue"), QStringLiteral("steer"), QStringLiteral("interrupt")};
+        const QString busyReport = QStringLiteral(
+            "**Busy input mode: `interrupt`\nMessages while busy: _interrupts current run_\n"
+            "Change with `/busy queue`, `/busy steer`, or `/busy interrupt`.");
+        QCOMPARE(CommandUi::currentFromReport(busyReport, busy), QString("interrupt"));
+        const QStringList prune{QStringLiteral("on"), QStringLiteral("off"), QStringLiteral("later")};
+        const QString pruneReport = QStringLiteral(
+            "Auto-prune is off (default), retention 90 days. state.db 0 MB; 100.8 GB free of 124.9 GB. "
+            "Usage: /autoprune on | off | later");
+        QCOMPARE(CommandUi::currentFromReport(pruneReport, prune), QString("off"));
+        QCOMPARE(CommandUi::currentFromReport(QStringLiteral("Approval mode: smart (persistent profile setting)."),
+                                              {QStringLiteral("manual"), QStringLiteral("smart"), QStringLiteral("off")}),
+                 QString("smart"));
+        CommandHostDialog ap(CommandUi::planFor(QStringLiteral("autoprune")), liveCmd("autoprune", "Auto-prune"));
+        ap.host()->seedReport(pruneReport);
+        QCOMPARE(ap.currentPickerValue(), QString("off"));
+        ap.setSelectedValue(QStringLiteral("on"));
+        QVERIFY(ap.canApply());   // could not be turned on before
+    }
+
+    void settingChangesAreReviewedAndCancelSendsNothing() {
+        CommandHostDialog hb(CommandUi::planFor(QStringLiteral("heartbeat")), liveCmd("heartbeat", "Heartbeat"));
+        hb.ingestReport(QStringLiteral("heartbeat"), QStringLiteral("No heartbeat. Set one with /heartbeat every <interval> <prompt>."));
+        hb.show();
+        int applied = 0;
+        CommandApplyRequest last;
+        QObject::connect(&hb, &CommandHostDialog::applyRequested, [&](const CommandApplyRequest &r) { ++applied; last = r; });
+        hb.setLiveAction(QStringLiteral("set"));
+        hb.setIntervalText(QStringLiteral("1h"));
+        hb.setTextArgument(QStringLiteral("ping"));
+        QTest::mouseClick(hb.saveButton(), Qt::LeftButton);
+        QCOMPARE(applied, 0);                       // first Save only shows the review
+        QVERIFY(hb.isReviewingChanges());
+        QVERIFY(hb.changeReviewText().contains("Heartbeat"));
+        QVERIFY(hb.changeReviewText().contains("No heartbeat"));
+        QVERIFY(hb.changeReviewText().contains("every 1h: ping"));
+        QCOMPARE(hb.saveButton()->text(), QString("Confirm change"));
+        QTest::mouseClick(hb.cancelButton(), Qt::LeftButton);   // Back
+        QCOMPARE(applied, 0);
+        QVERIFY(!hb.isReviewingChanges());
+        QVERIFY(hb.isVisible());                    // Back returns to the form, it doesn't close
+        QTest::mouseClick(hb.saveButton(), Qt::LeftButton);
+        QVERIFY(hb.isReviewingChanges());
+        QTest::mouseClick(hb.saveButton(), Qt::LeftButton);     // Confirm change
+        QCOMPARE(applied, 1);
+        QCOMPARE(last.quietLines, QStringList() << QStringLiteral("/heartbeat every 1h ping"));
+        QCOMPARE(last.changes.size(), 1);
+        QVERIFY(!last.backupConfig);
     }
 
     void memorySkillsAndAutomations() {

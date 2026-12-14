@@ -183,6 +183,11 @@ public:
     QJsonObject agentCapabilities() const;
     bool canListSessions() const;
     bool canResumeSessions() const;
+    // session/fork (sessionCapabilities.fork): copy the live session into a
+    // new one. Emits sessionForked(child, parent) or forkFailed(message); the
+    // live session is unchanged until the caller resumes the child.
+    bool canForkSessions() const;
+    bool forkSession(const QString &cwd = QString());
     QString resolvedExecutable() const;
 
     // Resolve the Hermes executable: an explicit request, else $HERMES_BIN,
@@ -225,6 +230,8 @@ signals:
     void errorOccurred(const QString &message);
     void sessionsListed(QList<SessionInfo> sessions);
     void sessionStopped();                     // active session ended
+    void sessionForked(const QString &childId, const QString &parentId);
+    void forkFailed(const QString &message);
     void messageChunk(const QString &text);   // streamed final answer
     void thoughtChunk(const QString &text);   // streamed reasoning
     void toolCallStarted(const QString &id, const QString &title, const QString &kind);
@@ -266,7 +273,7 @@ private slots:
 
 private:
     enum class ReqKind { Initialize, NewSession, ResumeSession, LoadSession, ListSessions, Prompt,
-                         QuietPrompt, SetConfigOption, SetMode };
+                         QuietPrompt, SetConfigOption, SetMode, ForkSession };
 
     bool launchInternal();
     void stopProcess();
@@ -310,6 +317,7 @@ private:
     bool m_stopping = false;           // shutdown()/restartAgent() in progress
     QString m_sessionId;
     QString m_sessionCwd;
+    QString m_forkParentId;
     QStringList m_models;
     QList<SlashCommand> m_commands;
     QList<ConfigOption> m_configOptions;

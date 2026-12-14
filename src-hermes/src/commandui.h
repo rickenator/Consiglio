@@ -42,6 +42,7 @@ enum class CommandApply {
     ConfigOption,   // session/set_config_option
     QuietCommand,   // hidden /command; output stays in the dialog
     NewSession,     // ACP session/new
+    ForkSession,    // ACP session/fork (falls back to the quiet /command on an agent without it)
     OpenSettings,   // existing Settings page
     OpenPalette,    // command palette, optional prefill
     CheckUpdates,   // existing updater
@@ -51,6 +52,7 @@ enum class CommandApply {
     OpenSetup,      // provider / login setup
     SendPrompt,     // compose in a dialog, then send as a visible chat turn
     ResumeSession,  // ACP session resume from a picker
+    ClientQueue,    // Consiglio's own prompt queue (sent after the current turn)
     Passthrough     // send the line to chat
 };
 
@@ -79,6 +81,15 @@ inline bool operator==(const CommandPickerItem &a, const CommandPickerItem &b) {
 }
 inline bool operator!=(const CommandPickerItem &a, const CommandPickerItem &b) { return !(a == b); }
 
+// One setting a dialog is about to change, shown for an explicit confirm
+// before anything is sent (key, what it is now, what it will be).
+struct CommandConfigChange {
+    QString key;
+    QString oldValue;
+    QString newValue;
+    bool writesConfigFile = false;   // Hermes persists it in its config file
+};
+
 struct CommandApplyRequest {
     CommandApply method = CommandApply::Passthrough;
     QString configId;
@@ -89,13 +100,26 @@ struct CommandApplyRequest {
     bool keepOpen = false;        // live panels: apply, then refresh instead of closing
     bool reseedAfter = true;      // when keepOpen, ask Hermes for a fresh list
     QString sessionCwd;           // workspace for ResumeSession
+    bool stayHere = false;        // ForkSession: keep working in the parent session
     QString settingsPage;
     QString paletteQuery;
+    QList<CommandConfigChange> changes;   // what the user confirmed (empty = not a setting)
+    bool backupConfig = false;            // back the Hermes config up before applying
 };
 
 class CommandUi {
 public:
     static CommandPlan planFor(const QString &name);
+    // Hermes answers some commands with a normal reply that is really a
+    // refusal ("/x is not available on the shared gateway yet", "Usage: /x …",
+    // "No user message found to undo", "/fast is only available for …").
+    // Returns the message to show, or an empty string for a real report.
+    // forSeed = true is stricter: a bare report that starts with "Usage:" or
+    // "Unknown" can still be a valid seed.
+    static QString refusalOf(const QString &reply, bool forSeed = false);
+    // A Hermes documentation link (the parity table and other docs pages), not
+    // a portal or billing page.
+    static bool isDocsUrl(const QString &url);
     static bool hasNativeUi(const QString &name);
     static bool isAppLink(const QString &name);
     // TUI-only / petdex chrome: advertised or not, it stays out of menus and the palette.
@@ -112,6 +136,20 @@ public:
     // Numbered or id-tagged rows from a quiet /command report (queue, memory, …).
     static QList<CommandPickerItem> itemsFromLiveReport(const QString &commandName, const QString &text);
     static QString statusFromReport(const QString &text);
+
+    // Subcommand syntax, read from the live Hermes catalog instead of being
+    // hardcoded, so a renamed verb after a hermes update degrades gracefully.
+    // argsHint is the catalog's "[every <interval> <prompt> | status | ...]".
+    static QStringList hintWords(const QString &argsHint);
+    static bool hintOffers(const QString &argsHint, const QString &word);
+    // The first candidate the hint offers; candidates.first() when the hint
+    // is empty or offers none of them (the newest known syntax).
+    static QString hintVerb(const QString &argsHint, const QStringList &candidates);
+    // The catalog's args hints by command name (MainWindow refreshes them
+    // whenever the catalog changes; empty until discovery). liveHint() falls
+    // back to the given hint (usually the host's own command().argsHint).
+    static void setLiveHints(const QHash<QString, QString> &hints);
+    static QString liveHint(const QString &name, const QString &fallback = QString());
 };
 
 // Shared dialog shell for the native archetypes. Preview-on-select, apply
@@ -199,6 +237,13 @@ public:
     CommandApplyRequest applyRequest() const;
     QString commandLine() const;          // quiet / passthrough line for the current form
     bool canApply() const;
+
+    // Setting changes are reviewed before they are sent: the first Save shows
+    // key / current / new, the second ("Confirm change") applies. Cancel or
+    // Back during the review sends nothing.
+    bool isReviewingChanges() const { return m_reviewing; }
+    QString changeReviewText() const;
+    void cancelChangeReview();
 
     QPushButton *saveButton() const { return m_save; }
     QPushButton *cancelButton() const { return m_cancel; }
@@ -297,6 +342,11 @@ private:
     QPushButton *m_save = nullptr;
     QPushButton *m_cancel = nullptr;
     bool m_cancelVisible = true;
+    bool m_reviewing = false;
+    QList<CommandConfigChange> m_reviewChanges;
+    QFrame *m_review = nullptr;
+    QLabel *m_reviewText = nullptr;
+    QString m_saveTextBeforeReview;
     QPushButton *m_refresh = nullptr;
 
     QList<CommandPickerItem> m_items;
