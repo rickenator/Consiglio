@@ -51,6 +51,7 @@ enum class CommandApply {
     OpenSetup,      // provider / login setup
     SendPrompt,     // compose in a dialog, then send as a visible chat turn
     ResumeSession,  // ACP session resume from a picker
+    ClientQueue,    // Consiglio's own prompt queue (sent after the current turn)
     Passthrough     // send the line to chat
 };
 
@@ -79,6 +80,15 @@ inline bool operator==(const CommandPickerItem &a, const CommandPickerItem &b) {
 }
 inline bool operator!=(const CommandPickerItem &a, const CommandPickerItem &b) { return !(a == b); }
 
+// One setting a dialog is about to change, shown for an explicit confirm
+// before anything is sent (key, what it is now, what it will be).
+struct CommandConfigChange {
+    QString key;
+    QString oldValue;
+    QString newValue;
+    bool writesConfigFile = false;   // Hermes persists it in its config file
+};
+
 struct CommandApplyRequest {
     CommandApply method = CommandApply::Passthrough;
     QString configId;
@@ -91,6 +101,8 @@ struct CommandApplyRequest {
     QString sessionCwd;           // workspace for ResumeSession
     QString settingsPage;
     QString paletteQuery;
+    QList<CommandConfigChange> changes;   // what the user confirmed (empty = not a setting)
+    bool backupConfig = false;            // back the Hermes config up before applying
 };
 
 class CommandUi {
@@ -112,6 +124,20 @@ public:
     // Numbered or id-tagged rows from a quiet /command report (queue, memory, …).
     static QList<CommandPickerItem> itemsFromLiveReport(const QString &commandName, const QString &text);
     static QString statusFromReport(const QString &text);
+
+    // Subcommand syntax, read from the live Hermes catalog instead of being
+    // hardcoded, so a renamed verb after a hermes update degrades gracefully.
+    // argsHint is the catalog's "[every <interval> <prompt> | status | ...]".
+    static QStringList hintWords(const QString &argsHint);
+    static bool hintOffers(const QString &argsHint, const QString &word);
+    // The first candidate the hint offers; candidates.first() when the hint
+    // is empty or offers none of them (the newest known syntax).
+    static QString hintVerb(const QString &argsHint, const QStringList &candidates);
+    // The catalog's args hints by command name (MainWindow refreshes them
+    // whenever the catalog changes; empty until discovery). liveHint() falls
+    // back to the given hint (usually the host's own command().argsHint).
+    static void setLiveHints(const QHash<QString, QString> &hints);
+    static QString liveHint(const QString &name, const QString &fallback = QString());
 };
 
 // Shared dialog shell for the native archetypes. Preview-on-select, apply
@@ -199,6 +225,13 @@ public:
     CommandApplyRequest applyRequest() const;
     QString commandLine() const;          // quiet / passthrough line for the current form
     bool canApply() const;
+
+    // Setting changes are reviewed before they are sent: the first Save shows
+    // key / current / new, the second ("Confirm change") applies. Cancel or
+    // Back during the review sends nothing.
+    bool isReviewingChanges() const { return m_reviewing; }
+    QString changeReviewText() const;
+    void cancelChangeReview();
 
     QPushButton *saveButton() const { return m_save; }
     QPushButton *cancelButton() const { return m_cancel; }
@@ -297,6 +330,11 @@ private:
     QPushButton *m_save = nullptr;
     QPushButton *m_cancel = nullptr;
     bool m_cancelVisible = true;
+    bool m_reviewing = false;
+    QList<CommandConfigChange> m_reviewChanges;
+    QFrame *m_review = nullptr;
+    QLabel *m_reviewText = nullptr;
+    QString m_saveTextBeforeReview;
     QPushButton *m_refresh = nullptr;
 
     QList<CommandPickerItem> m_items;

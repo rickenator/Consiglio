@@ -185,9 +185,11 @@ private slots:
         QCOMPARE(host->plan().archetype, CommandArchetype::LivePanel);
         host->setLiveAction(QStringLiteral("set"));
         host->setTextArgument(QStringLiteral("write the changelog"));
-        QCOMPARE(host->commandLine(), QString("/goal set write the changelog"));
-        QCOMPARE(host->applyRequest().keepOpen, true);
-        QCOMPARE(host->applyRequest().quietLines, QStringList() << QStringLiteral("/goal set write the changelog"));
+        // Bug 002: the syntax comes from the live catalog ("-- <text>"), and
+        // setting a goal is a visible turn.
+        QCOMPARE(host->commandLine(), QString("/goal -- write the changelog"));
+        QCOMPARE(host->applyRequest().method, CommandApply::SendPrompt);
+        QCOMPARE(host->applyRequest().keepOpen, false);
         bool inPalette = false;
         QString badge;
         for (const auto &p : w->palette()->actions()) {
@@ -267,18 +269,97 @@ private slots:
     }
 
     void commandDialogForArgs() {
+        // Bug 001: the Queue dialog never asks Hermes anything and Save fills
+        // Consiglio's own queue; the first prompt goes out right away when idle,
+        // the next one after that turn finishes, each as a visible turn.
         QScopedPointer<MainWindow> w(makeWindow());
         QVERIFY(waitDiscovered(w.data()));
+        const int promptsBefore = logged("session/prompt").size();
         QScopedPointer<QDialog> d(w->createCommandDialog("queue"));
         auto *host = qobject_cast<CommandHostDialog *>(d.data());
         QVERIFY(host);
-        QVERIFY(!host->canApply());
+        w->wireCommandDialog(host);
         QCOMPARE(host->plan().archetype, CommandArchetype::LivePanel);
+        QVERIFY(!host->canApply());
+        QTest::qWait(300);
+        QCOMPARE(logged("session/prompt").size(), promptsBefore);   // opening sent nothing
+        host->addLiveItem(QStringLiteral("hello world"));
         host->addLiveItem(QStringLiteral("then write tests"));
-        QCOMPARE(host->commandLine(), QString("/queue add then write tests"));
-        QCOMPARE(host->applyLines(), QStringList() << QStringLiteral("/queue add then write tests"));
         QVERIFY(host->canApply());
-        QVERIFY(host->applyRequest().keepOpen);
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(logged("session/prompt").size() >= promptsBefore + 2, 15000);
+        QStringList sent;
+        for (const auto &o : logged("session/prompt"))
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                sent << b.toObject().value("text").toString();
+        QVERIFY(sent.contains("hello world"));
+        QVERIFY(sent.contains("then write tests"));
+        QVERIFY(sent.indexOf("hello world") < sent.indexOf("then write tests"));
+        for (const QString &s : sent) QVERIFY2(!s.startsWith("/queue"), qPrintable(s));
+        QTRY_VERIFY_WITH_TIMEOUT(w->promptQueue().isEmpty(), 10000);
+    }
+
+    void goalSubgoalHeartbeatReachHermesCorrectly() {
+        // Bugs 002-004 end to end against the 0.23.3-faithful fake.
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto sentTexts = [this]() {
+            QStringList out;
+            for (const auto &o : logged("session/prompt"))
+                for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                    out << b.toObject().value("text").toString();
+            return out;
+        };
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog("goal"));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            w->wireCommandDialog(host);
+            QTRY_VERIFY_WITH_TIMEOUT(!host->isBusy(), 10000);
+            host->setLiveAction(QStringLiteral("set"));
+            host->setTextArgument(QStringLiteral("ship the release"));
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(sentTexts().contains("/goal -- ship the release"), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Ready"), 10000);
+        }
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog("subgoal"));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            w->wireCommandDialog(host);
+            QTRY_VERIFY_WITH_TIMEOUT(!host->isBusy(), 10000);
+            host->setLiveAction(QStringLiteral("subgoal-add"));
+            host->setTextArgument(QStringLiteral("tests pass"));
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            // Kept open and reseeded: the new row is "tests pass", not "add tests pass".
+            QTRY_VERIFY_WITH_TIMEOUT(host->liveItems().size() == 1 && !host->isBusy(), 10000);
+            QCOMPARE(host->liveItems()[0].name, QString("tests pass"));
+            host->setLiveAction(QStringLiteral("subgoal-remove"));
+            host->setSelectedValue(QStringLiteral("1"));
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(sentTexts().contains("/subgoal remove 1"), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(host->liveItems().isEmpty() && !host->isBusy(), 10000);
+        }
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog("heartbeat"));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            host->show();
+            w->wireCommandDialog(host);
+            QTRY_VERIFY_WITH_TIMEOUT(!host->isBusy(), 10000);
+            host->setLiveAction(QStringLiteral("set"));
+            host->setIntervalText(QStringLiteral("1h"));
+            host->setTextArgument(QStringLiteral("ping"));
+            const int before = sentTexts().size();
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);   // review
+            QVERIFY(host->isReviewingChanges());
+            QTest::mouseClick(host->cancelButton(), Qt::LeftButton); // Back: nothing sent
+            QTest::qWait(300);
+            QCOMPARE(sentTexts().size(), before);
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);   // Confirm change
+            QTRY_VERIFY_WITH_TIMEOUT(sentTexts().contains("/heartbeat every 1h ping"), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(sentTexts().contains("/heartbeat status") && !host->isBusy(), 10000);
+            auto *status = host->findChild<QLabel *>(QStringLiteral("commandLiveStatus"));
+            QVERIFY(status && status->text().contains("every 1h"));
+        }
     }
 
     // A command-dialog seed and /commands discovery share the quiet channel.

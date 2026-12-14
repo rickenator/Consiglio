@@ -668,6 +668,14 @@ void MainWindow::addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cm
 }
 
 void MainWindow::rebuildCommandMenus() {
+    // Dialogs read subcommand syntax from what this Hermes advertises.
+    QHash<QString, QString> hints;
+    for (const auto &c : m_catalog.commands()) {
+        if (c.argsHint.isEmpty()) continue;
+        hints.insert(c.name.toLower(), c.argsHint);
+        for (const QString &a : c.aliases) hints.insert(a.toLower(), c.argsHint);
+    }
+    CommandUi::setLiveHints(hints);
     if (!m_hermesMenu) return;
     for (QAction *a : qAsConst(m_dynamicSessionActions)) { m_sessionMenu->removeAction(a); a->deleteLater(); }
     m_dynamicSessionActions.clear();
@@ -980,11 +988,7 @@ void MainWindow::triggerCommand(const QString &rawName, const QString &prefill) 
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
     QScopedPointer<QDialog> dlg(createCommandDialog(name, prefill));
     if (auto *host = qobject_cast<CommandHostDialog *>(dlg.data())) {
-        connect(host, &CommandHostDialog::applyRequested, this,
-                [this, host](const CommandApplyRequest &req) { applyCommandHost(host, req); });
-        connect(host, &CommandHostDialog::refreshRequested, this,
-                [this, host]() { seedCommandHost(host); });
-        seedCommandHost(host);
+        wireCommandDialog(host);
         dlg->exec();
         if (m_commandUi == host) {
             m_commandUi.clear();
@@ -1035,8 +1039,29 @@ bool MainWindow::handleCommandAppLink(const CommandPlan &plan) {
 
 void MainWindow::seedCommandDialog(CommandHostDialog *dialog) { seedCommandHost(dialog); }
 
+void MainWindow::wireCommandDialog(CommandHostDialog *host) {
+    if (!host) return;
+    connect(host, &CommandHostDialog::applyRequested, this,
+            [this, host](const CommandApplyRequest &req) { applyCommandHost(host, req); });
+    connect(host, &CommandHostDialog::refreshRequested, this, [this, host]() { seedCommandHost(host); });
+    seedCommandHost(host);
+}
+
 void MainWindow::seedCommandHost(CommandHostDialog *dialog) {
     if (!dialog) return;
+    if (dialog->plan().name == QLatin1String("queue")) {
+        QList<CommandPickerItem> items;
+        for (const QString &p : qAsConst(m_promptQueue)) items.push_back({p, p, QString(), QString()});
+        dialog->setLiveItems(items, true);
+        if (auto *live = dynamic_cast<LivePanelHost *>(dialog->host())) {
+            live->setStatusText(m_promptQueue.isEmpty()
+                ? tr("Nothing queued. Add prompts here and Consiglio sends them one at a time, "
+                     "each after the current turn finishes.")
+                : tr("%n prompt(s) waiting. Each is sent after the current turn finishes.", nullptr,
+                     m_promptQueue.size()));
+        }
+        return;
+    }
     if (dialog->plan().name == QLatin1String("resume")) {
         m_commandUi = dialog;
         dialog->setBusy(true);
@@ -1081,6 +1106,14 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         }
         dialog->endApply(true);
         resumeSession(id, dir);
+        return;
+    }
+    if (request.method == CommandApply::ClientQueue) {
+        m_promptQueue = request.quietLines;
+        dialog->endApply(true);
+        if (m_promptQueue.isEmpty()) showToast(tr("Queue cleared."));
+        else showToast(tr("%n prompt(s) queued.", nullptr, m_promptQueue.size()));
+        pumpPromptQueue();
         return;
     }
     if (request.method == CommandApply::SendPrompt) {
@@ -1255,6 +1288,12 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     dialog->endApply(true);
 }
 
+
+void MainWindow::pumpPromptQueue() {
+    if (m_promptQueue.isEmpty() || m_conn != Conn::Connected || m_opening) return;
+    if (m_busy || m_client.isBusy()) return;   // onTurnCompleted pumps again
+    sendOrQueue(m_promptQueue.takeFirst(), true);
+}
 
 SettingsDialog *MainWindow::openSettings(const QString &page) {
     if (!m_settings) {
@@ -1531,6 +1570,15 @@ void MainWindow::onTurnCompleted(const QString &stopReason, qint64 inputTokens, 
     else if (stopReason == QLatin1String("refusal")) m_chat->appendNotice(tr("The model declined to answer."), ChatBlock::Warning);
     m_lastCommand.clear();
     updateUiState();
+    if (!m_promptQueue.isEmpty()) {
+        if (stopReason == QLatin1String("cancelled")) {
+            // A stop means "hold on": keep the queue for the user to resume.
+            showToast(tr("%n queued prompt(s) on hold — open Queue to send or clear them.", nullptr,
+                         m_promptQueue.size()), 8000);
+        } else {
+            QTimer::singleShot(0, this, &MainWindow::pumpPromptQueue);
+        }
+    }
 }
 
 void MainWindow::onProcessExited(int code) {

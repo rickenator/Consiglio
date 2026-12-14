@@ -55,6 +55,10 @@ public:
 
     virtual bool canApply() const { return dirty(); }
 
+    // Settings this apply would change, for the confirm-before-write review.
+    // Empty (the default) for commands that don't change a setting.
+    virtual QList<CommandConfigChange> pendingChanges() const { return {}; }
+
 protected:
     CommandHost(const CommandPlan &plan, const CommandCatalog::Command &command)
         : m_plan(plan), m_command(command) {}
