@@ -180,6 +180,12 @@ target_link_libraries(test_hermessetup PRIVATE Qt5::Test HermesUi)
 add_test(NAME HermesSetupTests COMMAND test_hermessetup)
 set_tests_properties(HermesSetupTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_localprovider tests/test_localprovider.cpp)
+target_link_libraries(test_localprovider PRIVATE Qt5::Test Qt5::Network HermesUi)
+target_compile_definitions(test_localprovider PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+add_test(NAME LocalProviderTests COMMAND test_localprovider)
+set_tests_properties(LocalProviderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_sessioncatalog tests/test_sessioncatalog.cpp)
 target_link_libraries(test_sessioncatalog PRIVATE Qt5::Test Qt5::Sql HermesAcp)
 add_test(NAME SessionCatalogTests COMMAND test_sessioncatalog)

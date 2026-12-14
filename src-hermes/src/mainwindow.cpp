@@ -798,6 +798,7 @@ void MainWindow::rebuildConfigCombos() {
     bool haveMode = false;
     for (const auto &o : options) {
         if (o.type != QLatin1String("select")) continue;
+        if (m_noProvider && (o.category == QLatin1String("model") || o.id == QLatin1String("model"))) continue;
         if (o.category == QLatin1String("mode")) haveMode = true;
         const QString id = o.id;
         addCombo(id, o.category, o.name.isEmpty() ? id : o.name, o.description, o.choices, o.currentValue,
@@ -1456,8 +1457,10 @@ void MainWindow::onReady() {
         bool hasModelOption = false;
         for (const auto &o : m_client.configOptions())
             if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
-        if (!hasModelOption && m_client.availableModels().isEmpty()) m_noProvider = true;
-        else if (hasModelOption || !m_client.availableModels().isEmpty()) m_noProvider = false;
+        // Only ever evidence of "no provider": Hermes 1.0 advertises a model
+        // option even when nothing is configured, so its presence proves
+        // nothing (hermes status decides that).
+        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
     }
     startDiscovery(false);
     if (!m_pendingPrompt.isEmpty()) {
@@ -1485,10 +1488,8 @@ void MainWindow::onError(const QString &message) {
 void MainWindow::onMessageChunk(const QString &text) {
     static const QRegularExpression noProvider(QStringLiteral("not connected to any (AI )?provider"),
                                                QRegularExpression::CaseInsensitiveOption);
-    if (!m_noProvider && text.contains(noProvider)) {
-        m_noProvider = true;
-        QMetaObject::invokeMethod(this, [this]() { updateUiState(); }, Qt::QueuedConnection);
-    }
+    if (!m_noProvider && text.contains(noProvider))
+        QMetaObject::invokeMethod(this, [this]() { setNoProvider(true); }, Qt::QueuedConnection);
     m_chat->appendAgentChunk(text);
     m_streamedChars += text.length();
 }
@@ -1679,8 +1680,10 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
         bool hasModelOption = false;
         for (const auto &o : m_client.configOptions())
             if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
-        if (!hasModelOption && m_client.availableModels().isEmpty()) m_noProvider = true;
-        else if (hasModelOption || !m_client.availableModels().isEmpty()) m_noProvider = false;
+        // Only ever evidence of "no provider": Hermes 1.0 advertises a model
+        // option even when nothing is configured, so its presence proves
+        // nothing (hermes status decides that).
+        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
     }
     startDiscovery(false);
     updateUiState();
@@ -1797,7 +1800,7 @@ void MainWindow::onPaletteAction(const QString &id) {
 
 void MainWindow::checkProvider() {
     if (m_client.isRemote() || !HostManager::active().isLocal()) {
-        m_noProvider = false;
+        setNoProvider(false);
         return;
     }
     QPointer<MainWindow> self(this);
@@ -1805,10 +1808,7 @@ void MainWindow::checkProvider() {
         if (!self || code != 0) return;
         static const QRegularExpression none(QStringLiteral("Providers:\\s*none connected"));
         const bool missing = out.contains(none);
-        if (missing != self->m_noProvider) {
-            self->m_noProvider = missing;
-            self->updateUiState();
-        }
+        self->setNoProvider(missing);
     }, 30000);
 }
 
@@ -1860,8 +1860,15 @@ void MainWindow::openCloudProviderSetup() {
     updateUiState();
 }
 
+void MainWindow::setNoProvider(bool none) {
+    if (none == m_noProvider) return;
+    m_noProvider = none;
+    rebuildConfigCombos();   // no model picker for a model that can't be used
+    updateUiState();
+}
+
 void MainWindow::providerApplied(const QString &model, const QString &baseUrl) {
-    m_noProvider = false;
+    setNoProvider(false);
     m_offerProviderSetup = false;
     if (m_conn == Conn::Connected && !m_busy) {
         startSession(cwd());   // a new session reads the new config; the model list refreshes
@@ -2022,6 +2029,12 @@ void MainWindow::updateEmptyState() {
 }
 
 void MainWindow::updateModelLabel() {
+    if (m_noProvider && m_client.isReady()) {
+        m_modelLabel->setText(tr("No model"));
+        m_modelLabel->setToolTip(tr("Hermes isn't connected to an AI provider yet. Configure Provider… gives it one."));
+        m_modelLabel->setVisible(true);
+        return;
+    }
     QString model;
     for (const auto &o : m_client.configOptions()) {
         if (o.category != QLatin1String("model") && o.id != QLatin1String("model")) continue;

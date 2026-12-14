@@ -36,7 +36,20 @@ QString HermesCli::stripAnsi(const QString &text) {
 QProcess *HermesCli::run(const QStringList &args, QObject *context,
                          std::function<void(int, const QString &)> done, int timeoutMs,
                          std::function<void(const QString &)> progress) {
-    auto *proc = new QProcess(context);
+    // Not a child of `context`: a widget deletes its children before its
+    // QPointers clear, so a child process killed then would run `done` on a
+    // half-destroyed widget. Instead, when the context goes away the process
+    // is killed and `done` is dropped.
+    auto *proc = new QProcess();
+    auto dead = std::make_shared<bool>(false);
+    if (context) {
+        QObject::connect(context, &QObject::destroyed, proc, [proc, dead]() {
+            *dead = true;
+            proc->disconnect();
+            if (proc->state() != QProcess::NotRunning) proc->kill();
+            proc->deleteLater();
+        });
+    }
     QProcessEnvironment env = HermesSetup::processEnvironment();
     env.insert("NO_COLOR", "1");
     env.insert("TERM", "dumb");
@@ -46,8 +59,8 @@ QProcess *HermesCli::run(const QStringList &args, QObject *context,
     proc->setProcessChannelMode(QProcess::MergedChannels);
     auto output = std::make_shared<QString>();
     auto finished = std::make_shared<bool>(false);
-    auto finish = [proc, done, output, finished](int code) {
-        if (*finished) return;
+    auto finish = [proc, done, output, finished, dead](int code) {
+        if (*finished || *dead) return;
         *finished = true;
         if (done) done(code, stripAnsi(*output));
         proc->deleteLater();

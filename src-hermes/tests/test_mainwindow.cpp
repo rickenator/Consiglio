@@ -1,6 +1,10 @@
 // Integration tests for the Hermes GUI: the main window driven against the
 // scripted ACP agent (fake_hermes_acp.py), offscreen.
 #include "mainwindow.h"
+#include "chatpane.h"
+#include "localproviderpanel.h"
+#include "localprovider.h"
+#include "hermesconfig.h"
 #include "hermessetup.h"
 #include "hermessetupdialog.h"
 #include "commanddialog.h"
@@ -41,6 +45,11 @@ private:
                     .arg(m_log, extraEnv, QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
         f.close();
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+    static QString chatText(MainWindow *w) {
+        QString out;
+        for (auto *b : w->chat()->findChildren<ChatBlock *>()) out += b->plainText() + QLatin1Char('\n');
+        return out;
     }
     MainWindow *makeWindow() {
         MainWindow::Options o;
@@ -380,6 +389,60 @@ private slots:
         qputenv("HOME", savedHome);
         if (!savedBin.isEmpty()) qputenv("HERMES_BIN", savedBin);
         HermesSetup::reset();
+    }
+
+    // DIAGNOSIS issue 2 / QA bug 06: Hermes installed, no provider. The window
+    // says so (banner, status, no fake model) instead of "Ready" + a raw
+    // -32603, and connecting a local model refreshes the model list without
+    // restarting the app.
+    void unconfiguredHermesGuidesToAProvider() {
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString hh = m_dir.filePath("hh-unconfigured");
+        QDir().mkpath(hh);
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Connected") || w->client()->isReady(), 15000);
+            if (!w->client()->isReady()) w->startNewSession();
+            QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(w->noProvider(), 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(w->chat()->bannerTitle(), QStringLiteral("Hermes has no model yet"), 5000);
+            QVERIFY(w->chat()->isBannerVisible());
+            QCOMPARE(w->stateText().section(QStringLiteral(" · Hermes"), 0, 0), QStringLiteral("Ready · no model"));
+            QVERIFY(!w->configCombo("model"));
+            auto *label = w->findChild<QLabel *>(QStringLiteral("statusModel"));
+            QVERIFY(label);
+            QCOMPARE(label->text(), QStringLiteral("No model"));
+            // A prompt gets Hermes's own explanation and a plain sentence, not "ACP error -32603".
+            QVERIFY(w->client()->sendPrompt(QStringLiteral("hello")));
+            QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains("Hermes couldn't complete this request."), 10000);
+            QVERIFY(chatText(w.data()).contains("not connected to any AI provider"));
+            QVERIFY2(!chatText(w.data()).contains("-32603"), qPrintable(chatText(w.data())));
+            QVERIFY(!chatText(w.data()).contains("ACP error"));
+            // Connect a model (confirmed write), as the provider dialog does.
+            HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+            bool done = false;
+            HermesConfig::Result result;
+            HermesConfig::apply(LocalProvider::hermesSettings("http://127.0.0.1:18791/v1", "qwen-test"), w.data(),
+                                [&](const HermesConfig::Result &r) { result = r; done = true; });
+            QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+            HermesConfig::setConfirmHandler({});
+            QCOMPARE(result.outcome, HermesConfig::Outcome::Applied);
+            LocalProviderDialog *dlg = w->openProviderSetup();
+            QVERIFY(dlg);
+            emit dlg->applied(QStringLiteral("qwen-test"), QStringLiteral("http://127.0.0.1:18791/v1"));
+            dlg->close();
+            QTRY_VERIFY_WITH_TIMEOUT(w->configCombo("model") != nullptr, 10000);
+            QCOMPARE(w->configCombo("model")->currentData().toString(), QStringLiteral("qwen-test"));
+            QVERIFY(!w->noProvider());
+            QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes has no model yet") || !w->chat()->isBannerVisible());
+            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Ready") && !w->stateText().contains("no model"), 5000);
+        }
+        if (savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", savedHome);
+        if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
+        writeWrapper();
     }
 };
 

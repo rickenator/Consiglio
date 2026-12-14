@@ -5,6 +5,7 @@
 #include "hermescli.h"
 #include "hermesconfig.h"
 #include "localproviderpanel.h"
+#include "localprovider.h"
 #include "hostmanager.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
@@ -996,9 +997,20 @@ QWidget *SettingsDialog::buildLocalModel() {
     connect(m_lmStart, &QPushButton::clicked, this, [this]() { runLocalModelAction("start"); });
     connect(m_lmStop, &QPushButton::clicked, this, [this]() { runLocalModelAction("stop"); });
     connect(m_lmUse, &QPushButton::clicked, this, [this]() {
-        m_lmProgress->setText(tr("Reading Hermes's current settings…"));
+        // Prove the server answers before pointing Hermes at it: a stopped
+        // or broken server would leave Hermes on a dead endpoint.
+        m_lmUse->setEnabled(false);
+        m_lmProgress->setText(tr("Checking %1…").arg(LocalModel::baseUrl()));
         QPointer<SettingsDialog> self(this);
-        HermesConfig::apply(LocalModel::hermesSettings(), this, [self](const HermesConfig::Result &r) {
+        LocalProvider::probe(LocalModel::baseUrl(), this, [self](const LocalProvider::ProbeResult &probe) {
+            if (!self) return;
+            if (!probe.ok()) {
+                self->refreshLocalModel();
+                self->m_lmProgress->setText(tr("Hermes was not changed: %1").arg(probe.message));
+                return;
+            }
+            self->m_lmProgress->setText(tr("Reading Hermes's current settings…"));
+            HermesConfig::apply(LocalModel::hermesSettings(), self, [self](const HermesConfig::Result &r) {
             if (!self) return;
             QString text;
             switch (r.outcome) {
@@ -1009,9 +1021,11 @@ QWidget *SettingsDialog::buildLocalModel() {
                 text = tr("Hermes now uses %1. Starting a new session with it.").arg(LocalModel::modelName());
                 break;
             }
+            self->refreshLocalModel();
             self->m_lmProgress->setText(text);
             if (r.outcome == HermesConfig::Outcome::Applied)
                 emit self->providerChanged(LocalModel::modelName(), LocalModel::baseUrl());
+            });
         });
     });
     connect(m_lmRemove, &QPushButton::clicked, this, [this, w]() {

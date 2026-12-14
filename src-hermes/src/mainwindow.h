@@ -225,6 +225,7 @@ private:
     bool m_noProvider = false;
     bool m_awaitingTerminalSetup = false;   // a provider wizard is open in a terminal
     void checkProvider();
+    void setNoProvider(bool none);
     void providerApplied(const QString &model, const QString &baseUrl);
     void configRestored();
     void openCloudProviderSetup();
