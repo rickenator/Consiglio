@@ -642,6 +642,37 @@ private slots:
 
     // ── QA first-run bugs 01–05 ──────────────────────────────────────────
 
+    // Playtest: the official installer exited 1 on an optional extra (a pinned
+    // cua-driver download failed) after Hermes itself was installed and ran.
+    void installerNonzeroButWorkingHermesCounts() {
+        if (isWindows()) QSKIP("POSIX launcher");
+        HermesSetupDialog dlg(env(), HermesSetup::detect(env()));
+        dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+        dlg.setInstallerLauncher([](const HermesSetup::InstallCommand &, QString *) { return true; });
+        dlg.setPollInterval(100);
+        dlg.show();
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        writeFakeHermes(QDir(m_home).filePath(".local/bin"));
+        finishTerminal(dlg, 1);
+        QTRY_COMPARE_WITH_TIMEOUT(dlg.result(), int(QDialog::Accepted), 5000);
+        QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::Installed);
+    }
+
+    // ...but a launcher that doesn't run is still a failure.
+    void installerNonzeroWithBrokenHermesIsAFailure() {
+        if (isWindows()) QSKIP("POSIX launcher");
+        HermesSetupDialog dlg(env(), HermesSetup::detect(env()));
+        dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+        dlg.setInstallerLauncher([](const HermesSetup::InstallCommand &, QString *) { return true; });
+        dlg.setPollInterval(100);
+        dlg.show();
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        writeFile(QDir(m_home).filePath(".local/bin/hermes"), "#!/bin/sh\nexit 1\n", true);
+        finishTerminal(dlg, 1);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.statusText().contains("exit code 1"), 5000);
+        QVERIFY(dlg.result() != int(QDialog::Accepted));
+    }
+
     void terminalInstallFailureIsShownAndCanBeRetried() {   // bug 01
         int launches = 0;
         HermesSetupDialog dlg(env(), HermesSetup::detect(env()));

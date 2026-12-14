@@ -582,6 +582,10 @@ void HermesSetupDialog::onInAppFinished(int code, bool cancelled, const QString 
         return;
     }
     if (code == 0 && hermesAppeared()) return;
+    // The official installer can exit non-zero on an optional extra step
+    // (e.g. a pinned cua-driver download failing) after Hermes itself is
+    // installed and runs. A working hermes is what matters.
+    if (code != 0 && code != 3 && hermesAppeared()) return;
     m_installerStarted = false;
     updateState();
     m_continue->setText(tr("Try again"));
@@ -705,7 +709,7 @@ void HermesSetupDialog::checkTerminalInstall(bool clicked) {
         QFile::remove(m_statusFile);
         QFile::remove(m_statusFile + QStringLiteral(".hint"));
         m_statusFile.clear();
-        if (code == 0) {
+        if (code == 0 || (code != 3 && code != 129 && hermesAppeared())) {
             if (hermesAppeared()) return;
             installFailed(tr("The installer finished, but no hermes executable turned up in the usual places. "
                              "Check the terminal's output, or point Consiglio at hermes with “Use a different "
