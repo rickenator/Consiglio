@@ -320,6 +320,21 @@ QString CommandUi::refusalOf(const QString &reply, bool forSeed) {
     return msg.trimmed();
 }
 
+bool CommandUi::isGatewayOnly(const QString &name) {
+    const QString n = planFor(name).name.isEmpty() ? name.trimmed().toLower() : planFor(name).name;
+    static const QSet<QString> gateway = {
+        QStringLiteral("start"), QStringLiteral("topic"), QStringLiteral("pause"),
+        QStringLiteral("approve"), QStringLiteral("deny"), QStringLiteral("sethome"),
+        QStringLiteral("restart"), QStringLiteral("platform"), QStringLiteral("egress"),
+        QStringLiteral("discard"), QStringLiteral("handoff"), QStringLiteral("wake"),
+    };
+    return gateway.contains(n) || gateway.contains(name.trimmed().toLower());
+}
+
+bool CommandUi::isVoiceCommand(const QString &name) {
+    return name.trimmed().toLower() == QLatin1String("voice");
+}
+
 bool CommandUi::isDocsUrl(const QString &url) {
     const QString u = url.toLower();
     return u.contains(QLatin1String("/docs/")) || u.contains(QLatin1String("gateway-command-parity"))
@@ -367,6 +382,8 @@ bool CommandUi::isHiddenChrome(const QString &name) {
 }
 
 QString CommandUi::badgeFor(const QString &name) {
+    if (isGatewayOnly(name)) return QStringLiteral("Gateway only");
+    if (isVoiceCommand(name)) return QStringLiteral("Voice");
     return hasNativeUi(name) ? QStringLiteral("Dialog") : QStringLiteral("Chat");
 }
 
@@ -968,6 +985,8 @@ void CommandHostDialog::buildExportForm() {
     hint->setProperty("role", "faint");
     layout->addWidget(hint);
     layout->addStretch(1);
+    connect(m_profileName, &QLineEdit::textChanged, this, [this](const QString &) { updateSaveEnabled(); });
+    connect(m_archivePath, &QLineEdit::textChanged, this, [this](const QString &) { updateSaveEnabled(); });
 }
 
 void CommandHostDialog::buildImportForm() {

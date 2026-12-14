@@ -1,6 +1,7 @@
 // Unit tests for the command UI map and the shared dialog shell: pickers
 // preview without applying, Save is required, unknown commands are passthrough.
 #include "commandui.h"
+#include "commandlivehosts.h"
 #include "commandhost.h"
 #include "commanddialog.h"
 #include "theme.h"
@@ -181,6 +182,39 @@ private slots:
         }
     }
 
+    void gatewayAndVoiceLabelsAndSkillsCli() {
+        // 018: gateway-only and voice commands are labelled, not shown as ordinary ones.
+        QCOMPARE(CommandUi::badgeFor(QStringLiteral("restart")), QString("Gateway only"));
+        QCOMPARE(CommandUi::badgeFor(QStringLiteral("sethome")), QString("Gateway only"));
+        QCOMPARE(CommandUi::badgeFor(QStringLiteral("voice")), QString("Voice"));
+        QCOMPARE(CommandUi::badgeFor(QStringLiteral("goal")), QString("Dialog"));
+        QVERIFY(!CommandUi::isGatewayOnly(QStringLiteral("login")));
+
+        // Skills marketplace goes through the hermes CLI (ACP refuses /skills).
+        CommandCatalog::Command cmd; cmd.name = QStringLiteral("skills");
+        CommandHostDialog d(CommandUi::planFor(cmd.name), cmd);
+        d.setLiveAction(QStringLiteral("search"));
+        d.setTextArgument(QStringLiteral("web search"));
+        auto req = d.applyRequest();
+        QCOMPARE(req.method, CommandApply::HermesCli);
+        QCOMPARE(req.cliArgs, QStringList({"skills", "search", "web search", "--json", "--limit", "25"}));
+        QVERIFY(req.keepOpen);
+        auto *skills = dynamic_cast<SkillsHost *>(d.host());
+        QVERIFY(skills);
+        skills->showSearchResults({{"official/research/parallel-cli", "parallel-cli", "Agent-native web search", "official"}},
+                                  QStringLiteral("1 found"));
+        QCOMPARE(d.liveItems().size(), 1);
+        d.setSelectedValue(QStringLiteral("official/research/parallel-cli"));
+        d.setLiveAction(QStringLiteral("inspect"));
+        QCOMPARE(d.applyRequest().cliArgs, QStringList({"skills", "inspect", "official/research/parallel-cli"}));
+        d.setLiveAction(QStringLiteral("install"));
+        d.setTextArgument(QString());
+        QCOMPARE(d.applyRequest().cliArgs, QStringList({"skills", "install", "official/research/parallel-cli", "--yes"}));
+        // Approving a pending write still goes over ACP.
+        d.setLiveAction(QStringLiteral("approve"));
+        QCOMPARE(d.applyRequest().method, CommandApply::QuietCommand);
+    }
+
     void cancelDoesNotApply() {
         CommandCatalog::Command cmd;
         cmd.name = QStringLiteral("reasoning");
@@ -269,9 +303,12 @@ private slots:
         CommandCatalog::Command expProf;
         expProf.name = QStringLiteral("export");
         CommandHostDialog exportDlg(CommandUi::planFor(QStringLiteral("export")), expProf);
-        QVERIFY(exportDlg.saveButton()->isEnabled());
+        QVERIFY(!exportDlg.saveButton()->isEnabled());   // "hermes profile export" needs the name
         QCOMPARE(exportDlg.commandLine(), QString("/export"));
         exportDlg.setProfileName(QStringLiteral("work"));
+        QVERIFY(exportDlg.saveButton()->isEnabled());
+        QCOMPARE(exportDlg.applyRequest().method, CommandApply::HermesCli);
+        QCOMPARE(exportDlg.applyRequest().cliArgs, QStringList({"profile", "export", "work"}));
         exportDlg.setArchivePath(QStringLiteral("/tmp/work.tar.gz"));
         QCOMPARE(exportDlg.commandLine(), QString("/export work -o /tmp/work.tar.gz"));
 
@@ -282,6 +319,7 @@ private slots:
         importDlg.setArchivePath(QStringLiteral("/tmp/work.tar.gz"));
         QVERIFY(importDlg.saveButton()->isEnabled());
         QCOMPARE(importDlg.commandLine(), QString("/import /tmp/work.tar.gz"));
+        QCOMPARE(importDlg.applyRequest().cliArgs, QStringList({"profile", "import", "/tmp/work.tar.gz"}));
         importDlg.setProfileName(QStringLiteral("shared"));
         QCOMPARE(importDlg.commandLine(), QString("/import /tmp/work.tar.gz --name shared"));
 

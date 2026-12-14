@@ -66,6 +66,11 @@ private:
         }
         return out;
     }
+    static QString liveBody(QDialog *d) {
+        QString out;
+        for (auto *t : d->findChildren<QPlainTextEdit *>()) out += t->toPlainText() + QLatin1Char('\n');
+        return out;
+    }
     static QList<QAction *> allActions(QMenu *menu) {
         QList<QAction *> out;
         for (QAction *a : menu->actions()) {
@@ -407,6 +412,119 @@ private slots:
         QVERIFY2(host->errorText().contains("No user message found"), qPrintable(host->errorText()));
         QVERIFY(host->isVisible());
         QVERIFY(host->result() != QDialog::Accepted);
+    }
+
+    void unlistedNativeDialogsAreReachable() {
+        // 008: dialogs whose command this Hermes doesn't list are still in the menus and palette.
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QStringList missing;
+        for (const QString &n : {QStringLiteral("export"), QStringLiteral("import"), QStringLiteral("skills"),
+                                 QStringLiteral("snapshot"), QStringLiteral("cron")})
+            if (!w->catalog()->contains(n)) missing << n;
+        if (missing.isEmpty()) QSKIP("fake catalog lists every native command");
+        for (const QString &n : missing) {
+            bool inMenu = false;
+            for (QAction *top : w->menuBar()->actions())
+                if (top->menu() && findCommand(top->menu(), n)) inMenu = true;
+            QVERIFY2(inMenu, qPrintable("not in menus: " + n));
+            bool inPalette = false;
+            for (const auto &p : w->palette()->actions()) if (p.id == QLatin1Char('/') + n) inPalette = true;
+            QVERIFY2(inPalette, qPrintable("not in palette: " + n));
+        }
+    }
+
+    void typedSlashCommandOpensItsDialog() {
+        // 013: a pasted "/usage" opens the Usage dialog instead of going to chat.
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        const int before = 0;
+        bool sawDialog = false;
+        QString title;
+        QTimer::singleShot(300, [&]() {
+            for (QWidget *t : QApplication::topLevelWidgets())
+                if (auto *d = qobject_cast<QDialog *>(t); d && d->isVisible()) {
+                    sawDialog = true;
+                    title = d->windowTitle();
+                    d->reject();
+                }
+        });
+        emit w->chat()->promptSubmitted(QStringLiteral("/usage"));
+        QTRY_VERIFY_WITH_TIMEOUT(sawDialog, 5000);
+        QVERIFY2(title.contains("Usage", Qt::CaseInsensitive), qPrintable(title));
+        Q_UNUSED(before);   // opening the dialog seeds it with a quiet /usage, which is fine
+        // A path is not a command.
+        QVERIFY(!w->openDialogForTypedCommand(QStringLiteral("/usr/bin/env")));
+        QVERIFY(!w->openDialogForTypedCommand(QStringLiteral("hello /usage")));
+    }
+
+    void midTextSlashIsTyped() {
+        // 014
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setFocus();
+        QTest::keyClicks(input, "see http:");
+        QTest::keyClick(input, Qt::Key_Slash);
+        QTest::keyClicks(input, "/x");
+        QCOMPARE(input->toPlainText(), QString("see http://x"));
+        QTest::keyClicks(input, " and");
+        QTest::keyClick(input, Qt::Key_Slash);
+        QCOMPARE(input->toPlainText(), QString("see http://x and/"));
+    }
+
+    void skillsMarketplaceUsesTheCli() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QScopedPointer<QDialog> d(w->createCommandDialog("skills"));
+        auto *host = qobject_cast<CommandHostDialog *>(d.data());
+        QVERIFY(host);
+        w->wireCommandDialog(host);
+        host->setLiveAction(QStringLiteral("search"));
+        host->setTextArgument(QStringLiteral("web search"));
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isBusy(), 10000);
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        if (host->isReviewingChanges()) QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTest::qWait(3000);
+        QTRY_VERIFY_WITH_TIMEOUT(host->liveItems().size() == 1, 15000);
+        QCOMPARE(host->liveItems()[0].value, QString("official/research/parallel-cli"));
+        host->setSelectedValue(QStringLiteral("official/research/parallel-cli"));
+        host->setLiveAction(QStringLiteral("inspect"));
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(liveBody(host).contains("Identifier: official/research/parallel-cli"), 15000);
+        QStringList cli;
+        QFile f(m_log);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        for (const auto &line : f.readAll().split('\n')) {
+            const auto o = QJsonDocument::fromJson(line).object();
+            if (o.contains("cli")) {
+                QStringList a;
+                for (const auto &v : o.value("cli").toArray()) a << v.toString();
+                cli << a.join(QLatin1Char(' '));
+            }
+        }
+        QVERIFY(cli.contains("skills search web search --json --limit 25"));
+        QVERIFY(cli.contains("skills inspect official/research/parallel-cli"));
+    }
+
+    void profileExportUsesTheCli() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QScopedPointer<QDialog> d(w->createCommandDialog("export"));
+        auto *host = qobject_cast<CommandHostDialog *>(d.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        const QString out = m_dir.filePath(QStringLiteral("work.tar.gz"));
+        host->setProfileName(QStringLiteral("work"));
+        host->setArchivePath(out);
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(out), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 5000);
+        for (const auto &o : logged("session/prompt"))
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                QVERIFY(!b.toObject().value("text").toString().startsWith("/export"));
     }
 
     void commandSeedDoesNotIngestDiscoveryPages() {

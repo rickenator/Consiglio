@@ -83,6 +83,8 @@ public:
     // Connect a command dialog's Save/Refresh to Hermes and seed it: what
     // opening it from a menu does, minus exec() (tests drive it directly).
     void wireCommandDialog(class CommandHostDialog *dialog);
+    bool openDialogForTypedCommand(const QString &text);
+    void runCommandCli(class CommandHostDialog *dialog, const CommandApplyRequest &request);
     // Consiglio's own prompt queue (the Queue dialog), oldest first.
     QStringList promptQueue() const { return m_promptQueue; }
     void refreshCommands();
@@ -147,6 +149,7 @@ private:
     void updateModelLabel();
     void updateActionStates();
     void rebuildCommandMenus();
+    QList<CommandCatalog::Command> unlistedNativeCommands(const QString &groupId) const;
     void rebuildConfigCombos();
     void rebuildPalette();
     void addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cmd);

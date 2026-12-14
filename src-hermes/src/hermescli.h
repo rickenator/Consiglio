@@ -27,6 +27,12 @@ public:
                          std::function<void(int, const QString &)> done,
                          int timeoutMs = 60000,
                          std::function<void(const QString &)> progress = {});
+    // Same, on a given hermes executable (the one the window connected with);
+    // "" = executable().
+    static QProcess *runOn(const QString &executable, const QStringList &args, QObject *context,
+                           std::function<void(int, const QString &)> done,
+                           int timeoutMs = 60000,
+                           std::function<void(const QString &)> progress = {});
 
     // Open `hermes <args>` in a terminal window (interactive wizards).
     // Returns false (with `error`) when no terminal could be started.

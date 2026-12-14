@@ -36,6 +36,12 @@ QString HermesCli::stripAnsi(const QString &text) {
 QProcess *HermesCli::run(const QStringList &args, QObject *context,
                          std::function<void(int, const QString &)> done, int timeoutMs,
                          std::function<void(const QString &)> progress) {
+    return runOn(QString(), args, context, std::move(done), timeoutMs, std::move(progress));
+}
+
+QProcess *HermesCli::runOn(const QString &executable, const QStringList &args, QObject *context,
+                           std::function<void(int, const QString &)> done, int timeoutMs,
+                           std::function<void(const QString &)> progress) {
     auto *proc = new QProcess(context);
     QProcessEnvironment env = HermesSetup::processEnvironment();
     env.insert("NO_COLOR", "1");
@@ -77,7 +83,7 @@ QProcess *HermesCli::run(const QStringList &args, QObject *context,
             }
         });
     }
-    proc->start(executable(), args);
+    proc->start(executable.isEmpty() ? HermesCli::executable() : executable, args);
     return proc;
 }
 

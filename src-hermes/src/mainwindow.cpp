@@ -5,6 +5,9 @@
 #include "commandui.h"
 #include "commandlivehosts.h"
 #include "hermescli.h"
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include "hermesremote.h"
 #include "hostmanager.h"
 #include "remotemount.h"
@@ -669,6 +672,10 @@ void MainWindow::addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cm
     const QString syntax = cmd.argsHint.isEmpty() ? slash : slash + QLatin1Char(' ') + cmd.argsHint;
     QString tip = syntax;
     if (!cmd.description.isEmpty()) tip += QStringLiteral(" — ") + cmd.description;
+    if (CommandUi::isGatewayOnly(cmd.name))
+        tip += QLatin1Char(' ') + tr("(For messaging gateways such as Telegram or Discord; the desktop session can't run it.)");
+    else if (CommandUi::isVoiceCommand(cmd.name))
+        tip += QLatin1Char(' ') + tr("(Voice chat in the Hermes terminal.)");
     if (!cmd.aliases.isEmpty())
         tip += QStringLiteral("  (") + tr("also") + QStringLiteral(" /") + cmd.aliases.join(QStringLiteral(", /")) + QLatin1Char(')');
     const QIcon icon = theme().icon(cmd.icon);
@@ -687,9 +694,35 @@ void MainWindow::addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cm
     QString label = (cmd.takesArgs() || CommandUi::hasNativeUi(cmd.name))
                         ? cmd.label + QStringLiteral("…") : cmd.label;
     label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+    if (CommandUi::isGatewayOnly(cmd.name)) label += QLatin1Char(' ') + tr("(gateway only)");
+    else if (CommandUi::isVoiceCommand(cmd.name)) label += QLatin1Char(' ') + tr("(voice)");
     QAction *a = menu->addAction(label);
     finish(a);
     connect(a, &QAction::triggered, this, [this, name]() { triggerCommand(name); });
+}
+
+QList<CommandCatalog::Command> MainWindow::unlistedNativeCommands(const QString &groupId) const {
+    // Bug 008: Hermes 0.23's ACP /commands leaves out export, import, skills,
+    // snapshot, cron, plugins, toolsets, subscription, reload…, although their
+    // dialogs exist. List every native dialog; ones not discovered are marked.
+    QList<CommandCatalog::Command> out;
+    if (m_catalog.commands().isEmpty()) return out;   // nothing discovered yet
+    for (const QString &n : CommandUi::nativeCommandNames()) {
+        if (m_catalog.contains(n) || CommandUi::isHiddenChrome(n) || CommandUi::isAppLink(n)) continue;
+        if (n == QLatin1String("subgoal")) continue;   // reached from the Goal dialog
+        CommandCatalog::Command c;
+        c.name = n;
+        c.label = CommandCatalog::labelFor(n);
+        c.group = CommandCatalog::groupFor(n, false);
+        c.icon = CommandCatalog::iconFor(n, c.group);
+        if (c.group != groupId) continue;
+        c.description = tr("Not listed by this Hermes version; opens Consiglio's dialog.");
+        out << c;
+    }
+    std::sort(out.begin(), out.end(), [](const CommandCatalog::Command &a, const CommandCatalog::Command &b) {
+        return a.label.localeAwareCompare(b.label) < 0;
+    });
+    return out;
 }
 
 void MainWindow::rebuildCommandMenus() {
@@ -713,13 +746,15 @@ void MainWindow::rebuildCommandMenus() {
     };
 
     const auto sessionCmds = m_catalog.commandsInGroup(QStringLiteral("session"));
-    if (!sessionCmds.isEmpty()) {
+    const auto extraSession = unlistedNativeCommands(QStringLiteral("session"));
+    if (!sessionCmds.isEmpty() || !extraSession.isEmpty()) {
         track(m_sessionMenu, m_dynamicSessionActions, [&]() {
             m_sessionMenu->addSection(tr("Hermes Session Commands"));
             for (const auto &c : sessionCmds) {
                 if (CommandUi::isHiddenChrome(c.name)) continue;
                 addCommandToMenu(m_sessionMenu, c);
             }
+            for (const auto &c : extraSession) addCommandToMenu(m_sessionMenu, c);
         });
     }
 
@@ -727,7 +762,8 @@ void MainWindow::rebuildCommandMenus() {
     bool any = false;
     for (const auto &g : CommandCatalog::groups()) {
         if (g.id == QLatin1String("session")) continue;
-        const auto cmds = m_catalog.commandsInGroup(g.id);
+        auto cmds = m_catalog.commandsInGroup(g.id);
+        cmds += unlistedNativeCommands(g.id);
         bool anyVisible = false;
         for (const auto &c : cmds) if (!CommandUi::isHiddenChrome(c.name)) { anyVisible = true; break; }
         if (!anyVisible) continue;
@@ -888,6 +924,21 @@ void MainWindow::rebuildPalette() {
         p.enabled = m_conn == Conn::Connected;
         list << p;
     }
+    for (const auto &g : CommandCatalog::groups()) {
+        for (const auto &c : unlistedNativeCommands(g.id)) {
+            PaletteAction p;
+            p.id = QLatin1Char('/') + c.name;
+            p.label = c.label;
+            p.description = c.description;
+            p.group = tr("Hermes · %1").arg(g.title);
+            p.icon = c.icon;
+            p.detail = p.id;
+            p.keywords = p.id + QLatin1Char(' ') + c.name;
+            p.badge = CommandUi::badgeFor(c.name);
+            p.enabled = m_conn == Conn::Connected;
+            list << p;
+        }
+    }
     m_palette->setActions(list);
 }
 
@@ -1025,7 +1076,13 @@ void MainWindow::triggerCommand(const QString &rawName, const QString &prefill) 
         return;
     }
     if (dlg->exec() == QDialog::Accepted) {
-        if (auto *cd = qobject_cast<CommandDialog *>(dlg.data())) runCommand(cd->commandLine());
+        if (auto *cd = qobject_cast<CommandDialog *>(dlg.data())) {
+            const QString line = cd->commandLine();
+            // The console of an unknown command sends it; one that names a
+            // command with its own dialog opens that dialog instead.
+            const QString typed = line.trimmed().section(QLatin1Char(' '), 0, 0).mid(1).toLower();
+            if (typed == name || !openDialogForTypedCommand(line)) runCommand(line);
+        }
     }
 }
 
@@ -1156,6 +1213,10 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         return;
     }
     // ForkSession on an agent without session/fork: the quiet /branch below.
+    if (request.method == CommandApply::HermesCli) {
+        runCommandCli(dialog, request);
+        return;
+    }
     if (request.method == CommandApply::SendPrompt) {
         const QString line = request.quietLine.isEmpty()
             ? (request.quietLines.isEmpty() ? QString() : request.quietLines.first())
@@ -1346,6 +1407,82 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
 }
 
 
+void MainWindow::runCommandCli(CommandHostDialog *dialog, const CommandApplyRequest &request) {
+    if (!dialog) return;
+    if (!HostManager::active().isLocal() || m_client.isRemote()) {
+        dialog->endApply(false, tr("This runs the hermes command-line tool on this computer, which "
+                                   "can't reach a Hermes on another machine."));
+        return;
+    }
+    if (request.cliArgs.size() < 2 || request.cliArgs.contains(QString())) {
+        dialog->endApply(false, tr("Fill in the required fields first."));
+        return;
+    }
+    QPointer<CommandHostDialog> guard(dialog);
+    const QString kind = request.cliKind;
+    const QStringList args = request.cliArgs;
+    const int timeout = kind == QLatin1String("skills-install") ? 300000 : 120000;
+    // The hermes this window connected with (a chosen path, the test fake), not
+    // whatever else is on PATH.
+    const QString exe = !m_client.resolvedExecutable().isEmpty() ? m_client.resolvedExecutable()
+                      : (!m_executable.isEmpty() ? m_executable : HermesCli::executable());
+    HermesCli::runOn(exe, args, dialog, [this, guard, kind, args](int code, const QString &rawOut) {
+        CommandHostDialog *d = guard.data();
+        if (!d) return;
+        // Drop launcher chatter before the real output.
+        QStringList kept;
+        for (const QString &l : rawOut.split(QLatin1Char('\n'))) {
+            const QString t = l.trimmed();
+            if (t.startsWith(QLatin1String("hermes: preparing")) || t.startsWith(QLatin1String("Preparing the isolated"))
+                || t.startsWith(QString::fromUtf8("\u2192 Installing")) || t.startsWith(QString::fromUtf8("\u2713 Installing")))
+                continue;
+            kept << l;
+        }
+        const QString out = kept.join(QLatin1Char('\n')).trimmed();
+        const bool ok = code == 0 && !out.startsWith(QLatin1String("Error")) && !out.contains(QLatin1String("\nError:"));
+        auto *skills = dynamic_cast<SkillsHost *>(d->host());
+        if (kind.startsWith(QLatin1String("skills-"))) {
+            if (!skills) { d->endApply(ok); return; }
+            if (!ok) {
+                d->endApply(false, out.isEmpty() ? tr("The hermes skills command failed.") : out.left(600));
+                return;
+            }
+            if (kind == QLatin1String("skills-search") && args.contains(QStringLiteral("--json"))) {
+                QList<CommandPickerItem> results;
+                const int start = out.indexOf(QLatin1Char('['));
+                const int end = out.lastIndexOf(QLatin1Char(']'));
+                const QJsonDocument doc = (start >= 0 && end > start)
+                    ? QJsonDocument::fromJson(out.mid(start, end - start + 1).toUtf8()) : QJsonDocument();
+                for (const auto &v : doc.array()) {
+                    const QJsonObject o = v.toObject();
+                    CommandPickerItem it;
+                    it.value = o.value("identifier").toString(o.value("name").toString());
+                    it.name = o.value("name").toString(it.value);
+                    it.description = o.value("description").toString();
+                    it.group = o.value("source").toString();
+                    if (!it.value.isEmpty()) results << it;
+                }
+                skills->showSearchResults(results, results.isEmpty()
+                    ? tr("No skills matched. Try other words.")
+                    : tr("%n skill(s) found. Select one to inspect or install it.", nullptr, results.size()));
+            } else if (kind == QLatin1String("skills-install")) {
+                skills->showCliOutput(out, tr("Installed. New skills load in new sessions."));
+                showToast(tr("Skill installed."));
+            } else {
+                skills->showCliOutput(out);
+            }
+            d->releaseApply();
+            return;
+        }
+        if (!ok) {
+            d->endApply(false, out.isEmpty() ? tr("The hermes profile command failed.") : out.left(600));
+            return;
+        }
+        showToast(kind == QLatin1String("profile-import") ? tr("Profile imported.") : tr("Profile exported."), 5000);
+        d->endApply(true);
+    }, timeout);
+}
+
 void MainWindow::pumpPromptQueue() {
     if (m_promptQueue.isEmpty() || m_conn != Conn::Connected || m_opening) return;
     if (m_busy || m_client.isBusy()) return;   // onTurnCompleted pumps again
@@ -1445,10 +1582,30 @@ void MainWindow::onStopRequested() { stopSession(); }
 
 void MainWindow::onResumeRequested(const QString &sessionId, const QString &dir) { resumeSession(sessionId, dir); }
 
+bool MainWindow::openDialogForTypedCommand(const QString &text) {
+    // Bug 013: a "/command" typed, pasted or recalled in the composer, or sent
+    // from the Command console, opens that command's dialog when it has one.
+    const QString t = text.trimmed();
+    if (!t.startsWith(QLatin1Char('/')) || t.size() < 2) return false;
+    const QString name = t.mid(1).section(QRegularExpression(QStringLiteral("\\s")), 0, 0).toLower();
+    if (name.isEmpty() || name.contains(QLatin1Char('/'))) return false;   // a path, not a command
+    const CommandPlan plan = CommandUi::planFor(name);
+    if (!CommandUi::isAppLink(name) && (!CommandUi::hasNativeUi(name) || plan.name.isEmpty())) return false;
+    if (plan.name == QLatin1String("queue") || plan.name == QLatin1String("steer")) {
+        // Over ACP these submit their argument as the next prompt; with an
+        // argument, keep that meaning.
+        if (!t.mid(1).section(QRegularExpression(QStringLiteral("\\s")), 1).trimmed().isEmpty()) return false;
+    }
+    const QString args = t.mid(1).section(QRegularExpression(QStringLiteral("\\s")), 1).trimmed();
+    QTimer::singleShot(0, this, [this, name, args]() { triggerCommand(name, args); });
+    return true;
+}
+
 void MainWindow::onPromptSubmitted(const QString &raw) {
     const QString text = raw.trimmed();
     if (text.isEmpty()) return;
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
+    if (openDialogForTypedCommand(text)) return;
     if (m_busy || m_client.isBusy()) { showToast(tr("Hermes is still answering — press Esc to stop it.")); return; }
     sendOrQueue(text, true);
 }
@@ -1757,7 +1914,10 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:command-console")) {
         QScopedPointer<QDialog> d(CommandDialog::console(this));
         if (d->exec() == QDialog::Accepted) {
-            if (auto *cd = qobject_cast<CommandDialog *>(d.data())) runCommand(cd->commandLine());
+            if (auto *cd = qobject_cast<CommandDialog *>(d.data())) {
+                const QString line = cd->commandLine();
+                if (!openDialogForTypedCommand(line)) runCommand(line);
+            }
         }
     }
     else if (id == QLatin1String("app:refresh-commands")) {
@@ -2126,5 +2286,7 @@ void MainWindow::onPathSelected(const QString &path) {
         const QString rel = relativeToCwd(cwd(), path);
         if (!rel.isEmpty() && !rel.startsWith(QLatin1String(".."))) insert = QStringLiteral("./") + rel;
     }
-    m_chat->insertPathAt(m_filePickerColumn, insert, m_filePickerRelative);
+    // m_filePickerColumn is just after the inserted "/"; the "/" itself (and a
+    // "." before it for "./") is replaced along with the path.
+    m_chat->insertPathAt(qMax(0, m_filePickerColumn - 1), insert, m_filePickerRelative);
 }

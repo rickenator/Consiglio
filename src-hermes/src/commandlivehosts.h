@@ -96,6 +96,7 @@ private:
     void rebuildList();
 
     QLabel *m_status = nullptr;
+protected:
     QPlainTextEdit *m_body = nullptr;
     QListWidget *m_list = nullptr;
     QComboBox *m_action = nullptr;
@@ -187,6 +188,11 @@ public:
     bool showBody() const override { return true; }
     QStringList applyLines() const override;
     QString placeholder(const QString &action) const override;
+    CommandApplyRequest request() const override;
+    // Show the output of "hermes skills …" in the panel body and status card.
+    void showCliOutput(const QString &text, const QString &status = QString());
+    // Search results ("hermes skills search --json") become the list.
+    void showSearchResults(const QList<CommandPickerItem> &results, const QString &status);
 };
 
 class RollbackHost : public LivePanelHost {
