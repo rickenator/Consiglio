@@ -40,13 +40,20 @@ QStringList CommandUi::seedCommands(const CommandPlan &plan) {
         return {QStringLiteral("/goal status"), QStringLiteral("/subgoal")};
     if (n == QLatin1String("heartbeat")) return {QStringLiteral("/heartbeat status")};
     if (n == QLatin1String("loop")) return {QStringLiteral("/loop status")};
-    if (n == QLatin1String("queue")) return {QStringLiteral("/queue list")};
+    if (n == QLatin1String("queue")) return {};  // Consiglio's own queue: nothing to ask Hermes
     if (n == QLatin1String("agents")) return {QStringLiteral("/agents")};
     if (n == QLatin1String("memory")) return {QStringLiteral("/memory pending")};
     if (n == QLatin1String("skills")) return {QStringLiteral("/skills")};
     if (n == QLatin1String("rollback")) return {QStringLiteral("/rollback")};
     if (n == QLatin1String("snapshot")) return {QStringLiteral("/snapshot list")};
-    if (n == QLatin1String("debug")) return {QStringLiteral("/debug")};
+    if (n == QLatin1String("debug")) {
+        // "/debug local" renders the report without touching the network; a
+        // bare /debug only prints the upload notice. Use it when advertised.
+        const QString hint = CommandUi::liveHint(n);
+        if (hint.isEmpty() || CommandUi::hintOffers(hint, QStringLiteral("local")))
+            return {QStringLiteral("/debug local")};
+        return {QStringLiteral("/debug")};
+    }
     if (n == QLatin1String("insights")) return {QStringLiteral("/insights")};
     if (n == QLatin1String("diff")) return {QStringLiteral("/diff --stat")};
     if (n == QLatin1String("cron")) return {QStringLiteral("/cron")};
@@ -114,9 +121,15 @@ QList<CommandPickerItem> CommandUi::itemsFromLiveReport(const QString &commandNa
         if (looksLikeUsageOrHint(raw)) continue;
         const auto m = numbered.match(raw);
         if (!m.hasMatch()) continue;
-        const QString marker = m.captured(1);
+        QString marker = m.captured(1);
         QString id = m.captured(2);
         QString rest = m.captured(3);
+        // "- 1. criterion": a bullet around a numbered row (Hermes 0.23 subgoals).
+        if (marker.isEmpty() && id.isEmpty()) {
+            static const QRegularExpression inner(QStringLiteral("^(\\d+)[\\.\\):]\\s+(.+)$"));
+            const auto im = inner.match(rest);
+            if (im.hasMatch()) { marker = im.captured(1); rest = im.captured(2); }
+        }
         // "1. short_hash  timestamp  reason"
         if (id.isEmpty() && (name == QLatin1String("rollback") || name == QLatin1String("snapshot")
                              || name == QLatin1String("cron") || name == QLatin1String("blueprint")

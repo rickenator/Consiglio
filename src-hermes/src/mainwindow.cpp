@@ -621,6 +621,31 @@ void MainWindow::connectClient() {
     connect(&m_client, &AcpClient::agentVersionChanged, this, &MainWindow::onAgentVersionChanged);
     connect(&m_client, &AcpClient::sessionRestored, this, &MainWindow::onSessionRestored);
     connect(&m_client, &AcpClient::quietCommandFinished, this, &MainWindow::onQuietCommandFinished);
+    connect(&m_client, &AcpClient::sessionForked, this, [this](const QString &child, const QString &) {
+        CommandHostDialog *dlg = m_forkDialog.data();
+        const QString title = m_forkTitle;
+        const bool stay = m_forkStay;
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        m_forkStay = false;
+        if (dlg) dlg->endApply(true);
+        if (stay) {
+            showToast(tr("Branch saved. Open it from the session list when you want it."));
+            refreshSessionList();
+            return;
+        }
+        m_pendingTitle = title;
+        resumeSession(child, m_client.sessionCwd());
+        showToast(tr("Switched to the new branch."));
+    });
+    connect(&m_client, &AcpClient::forkFailed, this, [this](const QString &message) {
+        const QString text = tr("Hermes couldn't branch this session: %1").arg(message);
+        if (CommandHostDialog *dlg = m_forkDialog.data()) dlg->endApply(false, text);
+        else showToast(text, 6000);
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        m_forkStay = false;
+    });
     connect(&m_client, &AcpClient::configOptionsChanged, this, &MainWindow::rebuildConfigCombos);
     connect(&m_client, &AcpClient::modesChanged, this, &MainWindow::rebuildConfigCombos);
     connect(&m_client, &AcpClient::configChangeSucceeded, this, [this](const QString &id) {
@@ -683,6 +708,14 @@ void MainWindow::addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cm
 }
 
 void MainWindow::rebuildCommandMenus() {
+    // Dialogs read subcommand syntax from what this Hermes advertises.
+    QHash<QString, QString> hints;
+    for (const auto &c : m_catalog.commands()) {
+        if (c.argsHint.isEmpty()) continue;
+        hints.insert(c.name.toLower(), c.argsHint);
+        for (const QString &a : c.aliases) hints.insert(a.toLower(), c.argsHint);
+    }
+    CommandUi::setLiveHints(hints);
     if (!m_hermesMenu) return;
     for (QAction *a : qAsConst(m_dynamicSessionActions)) { m_sessionMenu->removeAction(a); a->deleteLater(); }
     m_dynamicSessionActions.clear();
@@ -998,11 +1031,7 @@ void MainWindow::triggerCommand(const QString &rawName, const QString &prefill) 
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
     QScopedPointer<QDialog> dlg(createCommandDialog(name, prefill));
     if (auto *host = qobject_cast<CommandHostDialog *>(dlg.data())) {
-        connect(host, &CommandHostDialog::applyRequested, this,
-                [this, host](const CommandApplyRequest &req) { applyCommandHost(host, req); });
-        connect(host, &CommandHostDialog::refreshRequested, this,
-                [this, host]() { seedCommandHost(host); });
-        seedCommandHost(host);
+        wireCommandDialog(host);
         dlg->exec();
         if (m_commandUi == host) {
             m_commandUi.clear();
@@ -1053,8 +1082,29 @@ bool MainWindow::handleCommandAppLink(const CommandPlan &plan) {
 
 void MainWindow::seedCommandDialog(CommandHostDialog *dialog) { seedCommandHost(dialog); }
 
+void MainWindow::wireCommandDialog(CommandHostDialog *host) {
+    if (!host) return;
+    connect(host, &CommandHostDialog::applyRequested, this,
+            [this, host](const CommandApplyRequest &req) { applyCommandHost(host, req); });
+    connect(host, &CommandHostDialog::refreshRequested, this, [this, host]() { seedCommandHost(host); });
+    seedCommandHost(host);
+}
+
 void MainWindow::seedCommandHost(CommandHostDialog *dialog) {
     if (!dialog) return;
+    if (dialog->plan().name == QLatin1String("queue")) {
+        QList<CommandPickerItem> items;
+        for (const QString &p : qAsConst(m_promptQueue)) items.push_back({p, p, QString(), QString()});
+        dialog->setLiveItems(items, true);
+        if (auto *live = dynamic_cast<LivePanelHost *>(dialog->host())) {
+            live->setStatusText(m_promptQueue.isEmpty()
+                ? tr("Nothing queued. Add prompts here and Consiglio sends them one at a time, "
+                     "each after the current turn finishes.")
+                : tr("%n prompt(s) waiting. Each is sent after the current turn finishes.", nullptr,
+                     m_promptQueue.size()));
+        }
+        return;
+    }
     if (dialog->plan().name == QLatin1String("resume")) {
         m_commandUi = dialog;
         dialog->setBusy(true);
@@ -1101,6 +1151,29 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         resumeSession(id, dir);
         return;
     }
+    if (request.method == CommandApply::ClientQueue) {
+        m_promptQueue = request.quietLines;
+        dialog->endApply(true);
+        if (m_promptQueue.isEmpty()) showToast(tr("Queue cleared."));
+        else showToast(tr("%n prompt(s) queued.", nullptr, m_promptQueue.size()));
+        pumpPromptQueue();
+        return;
+    }
+    if (request.method == CommandApply::ForkSession && m_client.canForkSessions()) {
+        if (m_busy || m_client.isBusy()) {
+            dialog->endApply(false, tr("Wait for the current turn to finish, then branch."));
+            return;
+        }
+        m_forkDialog = dialog;
+        m_forkTitle = request.value.trimmed();
+        m_forkStay = request.stayHere;
+        if (m_client.forkSession(m_client.sessionCwd())) return;
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        dialog->endApply(false, tr("Couldn't branch this session right now."));
+        return;
+    }
+    // ForkSession on an agent without session/fork: the quiet /branch below.
     if (request.method == CommandApply::SendPrompt) {
         const QString line = request.quietLine.isEmpty()
             ? (request.quietLines.isEmpty() ? QString() : request.quietLines.first())
@@ -1209,12 +1282,24 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         return true;
     };
 
+    // A reply can be a refusal dressed as a normal answer (Hermes 0.23 sends
+    // "/x is not available on the shared gateway yet" as end_turn text).
+    QString refusal;
+    if (ok) {
+        refusal = CommandUi::refusalOf(output, m_commandUiWait == CommandUiWait::Seed);
+        if (!refusal.isEmpty()) ok = false;
+    }
+    const QString failure = !refusal.isEmpty() ? refusal : output.trimmed();
+
     if (m_commandUiWait == CommandUiWait::Seed) {
         if (!ok) {
             m_pendingQuietLines.clear();
             dialog->setBusy(false);
             m_commandUiWait = CommandUiWait::None;
-            dialog->setError(output.isEmpty() ? tr("Hermes didn't answer that command.") : output);
+            dialog->setError(failure.isEmpty() ? tr("Hermes didn't answer that command.") : failure);
+            // An Info-style report still shows the reply (the banner says why).
+            if (!refusal.isEmpty() && dialog->plan().archetype == CommandArchetype::Info)
+                dialog->setBodyText(refusal);
             return;
         }
         dialog->clearError();
@@ -1227,7 +1312,12 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     if (m_commandUiWait == CommandUiWait::Persist) {
         m_commandUiWait = CommandUiWait::None;
         m_pendingPersistLine.clear();
-        if (!ok) showToast(tr("The session was updated, but saving it as the default didn't work."));
+        if (!ok) {
+            showToast(failure.isEmpty()
+                ? tr("The session was updated, but saving it as the default didn't work.")
+                : tr("The session was updated, but saving it as the default didn't work: %1").arg(failure),
+                8000);
+        }
         if (m_pendingKeepOpen) {
             m_pendingKeepOpen = false;
             dialog->releaseApply();
@@ -1242,14 +1332,14 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         m_commandUiWait = CommandUiWait::None;
         dialog->releaseApply();
         if (ok) dialog->setBodyText(output.isEmpty() ? tr("Nothing to preview.") : output);
-        else dialog->setError(output.isEmpty() ? tr("Preview failed.") : output);
+        else dialog->setError(failure.isEmpty() ? tr("Preview failed.") : failure);
         return;
     }
     if (!ok) {
         m_pendingQuietLines.clear();
         m_pendingKeepOpen = false;
         m_commandUiWait = CommandUiWait::None;
-        dialog->endApply(false, output.isEmpty() ? tr("Hermes couldn't run that command.") : output);
+        dialog->endApply(false, failure.isEmpty() ? tr("Hermes couldn't run that command.") : failure);
         return;
     }
     ingest(command, output);
@@ -1293,6 +1383,7 @@ HermesSetupDialog *MainWindow::openHermesSetup() {
             // The setup chose how to find hermes; an executable named on the
             // command line no longer applies.
             m_executable.clear();
+            HermesCli::setRunExecutable(QString());
             if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
             else onPaletteAction(QStringLiteral("app:restart"));
         }
@@ -1301,6 +1392,12 @@ HermesSetupDialog *MainWindow::openHermesSetup() {
     m_setupDialog = dlg;
     dlg->open();
     return dlg;
+}
+
+void MainWindow::pumpPromptQueue() {
+    if (m_promptQueue.isEmpty() || m_conn != Conn::Connected || m_opening) return;
+    if (m_busy || m_client.isBusy()) return;   // onTurnCompleted pumps again
+    sendOrQueue(m_promptQueue.takeFirst(), true);
 }
 
 SettingsDialog *MainWindow::openSettings(const QString &page) {
@@ -1468,6 +1565,14 @@ void MainWindow::onReady() {
         if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
     }
     startDiscovery(false);
+    if (!m_pendingTitle.isEmpty()) {
+        // A new branch: name it the way the Branch dialog asked.
+        const QString title = m_pendingTitle;
+        m_pendingTitle.clear();
+        m_client.runQuietCommand(QStringLiteral("/title ") + title);
+        m_sessionTitle = title;
+        setActive(true);
+    }
     if (!m_pendingPrompt.isEmpty()) {
         const QString text = m_pendingPrompt;
         const bool display = m_pendingDisplay;
@@ -1597,6 +1702,15 @@ void MainWindow::onTurnCompleted(const QString &stopReason, qint64 inputTokens, 
     if (stopReason != QLatin1String("cancelled")) diagnoseTurnFailure(QString());
     m_lastCommand.clear();
     updateUiState();
+    if (!m_promptQueue.isEmpty()) {
+        if (stopReason == QLatin1String("cancelled")) {
+            // A stop means "hold on": keep the queue for the user to resume.
+            showToast(tr("%n queued prompt(s) on hold — open Queue to send or clear them.", nullptr,
+                         m_promptQueue.size()), 8000);
+        } else {
+            QTimer::singleShot(0, this, &MainWindow::pumpPromptQueue);
+        }
+    }
 }
 
 void MainWindow::onProcessExited(int code) {

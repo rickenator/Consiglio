@@ -189,6 +189,11 @@ void LivePanelHost::seedReport(const QString &report) {
     ingestReport(name(), report);
 }
 
+void LivePanelHost::setStatusText(const QString &text) {
+    m_statusText = text;
+    updateStatus();
+}
+
 void LivePanelHost::refreshChrome() {
     const QString a = liveAction();
     const QString n = name();
@@ -536,17 +541,34 @@ void LivePanelHost::ingestReport(const QString &commandName, const QString &text
 
 // ─── Per-command hosts ────────────────────────────────────────────────────
 
+QString GoalHost::goalHint() const {
+    return CommandUi::liveHint(QStringLiteral("goal"),
+                               name() == QLatin1String("goal") ? command().argsHint : QString());
+}
+
+QString GoalHost::subgoalHint() const {
+    return CommandUi::liveHint(QStringLiteral("subgoal"),
+                               name() == QLatin1String("subgoal") ? command().argsHint : QString());
+}
+
 QList<QPair<QString, QString>> GoalHost::actions() const {
-    return {
-        {QStringLiteral("set"), CommandHostDialog::tr("Set goal")},
-        {QStringLiteral("draft"), CommandHostDialog::tr("Draft from instruction")},
-        {QStringLiteral("pause"), CommandHostDialog::tr("Pause")},
-        {QStringLiteral("resume"), CommandHostDialog::tr("Resume")},
-        {QStringLiteral("clear"), CommandHostDialog::tr("Clear goal")},
-        {QStringLiteral("subgoal-add"), CommandHostDialog::tr("Add subgoal")},
-        {QStringLiteral("subgoal-remove"), CommandHostDialog::tr("Remove selected")},
-        {QStringLiteral("subgoal-clear"), CommandHostDialog::tr("Clear subgoals")},
+    // Offer what this Hermes advertises; with no catalog yet, offer everything.
+    const QString g = goalHint();
+    const QString s = subgoalHint();
+    auto offers = [](const QString &hint, const char *word) {
+        return hint.isEmpty() || CommandUi::hintOffers(hint, QLatin1String(word));
     };
+    QList<QPair<QString, QString>> out;
+    out << qMakePair(QStringLiteral("set"), CommandHostDialog::tr("Set goal"));
+    if (offers(g, "draft")) out << qMakePair(QStringLiteral("draft"), CommandHostDialog::tr("Draft from instruction"));
+    if (offers(g, "pause")) out << qMakePair(QStringLiteral("pause"), CommandHostDialog::tr("Pause"));
+    if (offers(g, "resume")) out << qMakePair(QStringLiteral("resume"), CommandHostDialog::tr("Resume"));
+    if (offers(g, "clear")) out << qMakePair(QStringLiteral("clear"), CommandHostDialog::tr("Clear goal"));
+    out << qMakePair(QStringLiteral("subgoal-add"), CommandHostDialog::tr("Add subgoal"));
+    if (s.isEmpty() || CommandUi::hintOffers(s, QStringLiteral("remove")) || CommandUi::hintOffers(s, QStringLiteral("rm")))
+        out << qMakePair(QStringLiteral("subgoal-remove"), CommandHostDialog::tr("Remove selected"));
+    if (offers(s, "clear")) out << qMakePair(QStringLiteral("subgoal-clear"), CommandHostDialog::tr("Clear subgoals"));
+    return out;
 }
 
 LivePanelHost::Kind GoalHost::kindOf(const QString &action) const {
@@ -574,16 +596,42 @@ QStringList GoalHost::applyLines() const {
     const QString a = liveAction();
     const QString text = textArgument();
     const QString selected = selectedValue();
-    if (a == QLatin1String("set")) return {QStringLiteral("/goal set ") + text};
-    if (a == QLatin1String("draft")) return {QStringLiteral("/goal ") + text};
+    const QString g = goalHint();
+    const QString s = subgoalHint();
+    if (a == QLatin1String("set") && !text.isEmpty()) {
+        // Hermes 0.23 takes everything after /goal as the goal ("set" would be
+        // part of it); "--" keeps a goal that starts with a verb ("pause the
+        // deploy") from being read as one. An older/newer "set" verb wins.
+        if (CommandUi::hintOffers(g, QStringLiteral("set"))) return {QStringLiteral("/goal set ") + text};
+        if (g.isEmpty() || CommandUi::hintOffers(g, QStringLiteral("--"))) return {QStringLiteral("/goal -- ") + text};
+        return {QStringLiteral("/goal ") + text};
+    }
+    if (a == QLatin1String("draft") && !text.isEmpty()) return {QStringLiteral("/goal draft ") + text};
     if (a == QLatin1String("pause")) return {QStringLiteral("/goal pause")};
     if (a == QLatin1String("resume")) return {QStringLiteral("/goal resume")};
     if (a == QLatin1String("clear")) return {QStringLiteral("/goal clear")};
-    if (a == QLatin1String("subgoal-add")) return {QStringLiteral("/subgoal add ") + text};
+    if (a == QLatin1String("subgoal-add") && !text.isEmpty()) {
+        if (CommandUi::hintOffers(s, QStringLiteral("add"))) return {QStringLiteral("/subgoal add ") + text};
+        return {QStringLiteral("/subgoal ") + text};
+    }
     if (a == QLatin1String("subgoal-remove") && !selected.isEmpty())
-        return {QStringLiteral("/subgoal rm ") + selected};
+        return {QStringLiteral("/subgoal %1 %2").arg(CommandUi::hintVerb(s, {QStringLiteral("remove"), QStringLiteral("rm")}), selected)};
     if (a == QLatin1String("subgoal-clear")) return {QStringLiteral("/subgoal clear")};
     return {};
+}
+
+CommandApplyRequest GoalHost::request() const {
+    CommandApplyRequest req = LivePanelHost::request();
+    const QString a = liveAction();
+    if (a == QLatin1String("set") || a == QLatin1String("draft")) {
+        // Setting or drafting a goal starts Hermes working on it: that turn
+        // belongs in the conversation, not in a hidden command.
+        req.method = CommandApply::SendPrompt;
+        req.quietLine = line();
+        req.keepOpen = false;
+        req.reseedAfter = false;
+    }
+    return req;
 }
 
 QList<QPair<QString, QString>> HeartbeatHost::actions() const {
@@ -593,6 +641,24 @@ QList<QPair<QString, QString>> HeartbeatHost::actions() const {
         {QStringLiteral("resume"), CommandHostDialog::tr("Resume")},
         {QStringLiteral("clear"), CommandHostDialog::tr("Clear")},
     };
+}
+
+QList<CommandConfigChange> HeartbeatHost::pendingChanges() const {
+    const QString a = liveAction();
+    const QString now = statusText();
+    QString next;
+    if (a == QLatin1String("set")) next = CommandHostDialog::tr("every %1: %2").arg(intervalText(), textArgument());
+    else if (a == QLatin1String("pause")) next = CommandHostDialog::tr("paused");
+    else if (a == QLatin1String("resume")) next = CommandHostDialog::tr("running");
+    else if (a == QLatin1String("clear")) next = CommandHostDialog::tr("no heartbeat");
+    else return {};
+    return {{CommandHostDialog::tr("Heartbeat (this session)"), now, next, false}};
+}
+
+bool HeartbeatHost::dirty() const {
+    // Hermes needs both the interval and the prompt.
+    if (liveAction() == QLatin1String("set")) return !intervalText().isEmpty() && !textArgument().isEmpty();
+    return LivePanelHost::dirty();
 }
 
 LivePanelHost::Kind HeartbeatHost::kindOf(const QString &action) const {
@@ -611,10 +677,10 @@ QString HeartbeatHost::placeholder(const QString &action) const {
 QStringList HeartbeatHost::applyLines() const {
     const QString a = liveAction();
     if (a == QLatin1String("set")) {
-        QString line = QStringLiteral("/heartbeat set");
-        if (!intervalText().isEmpty()) line += QLatin1Char(' ') + intervalText();
-        if (!textArgument().isEmpty()) line += QLatin1Char(' ') + textArgument();
-        return {line};
+        if (intervalText().isEmpty() || textArgument().isEmpty()) return {};
+        const QString verb = CommandUi::hintVerb(CommandUi::liveHint(QStringLiteral("heartbeat"), command().argsHint),
+                                                 {QStringLiteral("every"), QStringLiteral("set")});
+        return {QStringLiteral("/heartbeat %1 %2 %3").arg(verb, intervalText(), textArgument())};
     }
     if (a == QLatin1String("pause")) return {QStringLiteral("/heartbeat pause")};
     if (a == QLatin1String("resume")) return {QStringLiteral("/heartbeat resume")};
@@ -652,6 +718,10 @@ QStringList LoopHost::applyLines() const {
     return {};
 }
 
+// Hermes's ACP adapter treats everything after /queue as a prompt to submit
+// (its advertised hint is "prompt to run next"), so "/queue list" would start
+// a model turn. The queue shown here is Consiglio's own: prompts wait in the
+// client and go out, visibly, one after another as each turn finishes.
 QList<QPair<QString, QString>> QueueHost::actions() const {
     return {
         {QStringLiteral("edit"), CommandHostDialog::tr("Edit list")},
@@ -659,8 +729,18 @@ QList<QPair<QString, QString>> QueueHost::actions() const {
     };
 }
 
+CommandApplyRequest QueueHost::request() const {
+    CommandApplyRequest req;
+    req.method = CommandApply::ClientQueue;
+    if (liveAction() != QLatin1String("clear"))
+        for (const auto &it : m_items) req.quietLines << it.name;
+    req.keepOpen = false;
+    req.reseedAfter = false;
+    return req;
+}
+
 LivePanelHost::Kind QueueHost::kindOf(const QString &action) const {
-    if (action == QLatin1String("clear")) return Kind::Always;
+    if (action == QLatin1String("clear")) return m_original.isEmpty() && m_items.isEmpty() ? Kind::Never : Kind::Always;
     return Kind::ListEdit;
 }
 
@@ -670,26 +750,12 @@ QString QueueHost::placeholder(const QString &action) const {
 }
 
 QStringList QueueHost::applyLines() const {
-    const QString a = liveAction();
-    if (a == QLatin1String("clear")) return {QStringLiteral("/queue clear")};
-    bool prefixSame = m_items.size() >= m_original.size();
-    if (prefixSame) {
-        for (int i = 0; i < m_original.size(); ++i) {
-            if (m_items[i].name != m_original[i].name) { prefixSame = false; break; }
-        }
-    }
-    if (m_items == m_original) return {};
+    // Nothing goes to Hermes as a command: the queued prompts themselves are
+    // sent as ordinary turns. Exposed for the Command console preview.
+    if (liveAction() == QLatin1String("clear")) return {};
     QStringList lines;
-    if (prefixSame && m_items.size() > m_original.size() && !m_original.isEmpty()) {
-        for (int i = m_original.size(); i < m_items.size(); ++i)
-            lines << QStringLiteral("/queue add ") + m_items[i].name;
-    } else if (prefixSame && m_original.isEmpty()) {
-        for (const auto &it : m_items) lines << QStringLiteral("/queue add ") + it.name;
-    } else {
-        lines << QStringLiteral("/queue clear");
-        for (const auto &it : m_items) lines << QStringLiteral("/queue add ") + it.name;
-    }
-    return lines;
+    for (const auto &it : m_items) lines << it.name;
+    return m_items == m_original ? QStringList() : lines;
 }
 
 QList<QPair<QString, QString>> AgentsHost::actions() const {
@@ -861,7 +927,12 @@ bool DebugHost::keepOpenFor(const QString &action) const {
 }
 
 QStringList DebugHost::applyLines() const {
-    if (liveAction() == QLatin1String("upload")) return {QStringLiteral("/debug --upload")};
+    if (liveAction() == QLatin1String("upload")) {
+        // Hermes 0.23: "/debug upload" (the word is the consent); older builds took "--upload".
+        const QString verb = CommandUi::hintVerb(CommandUi::liveHint(QStringLiteral("debug"), command().argsHint),
+                                                 {QStringLiteral("upload"), QStringLiteral("--upload")});
+        return {QStringLiteral("/debug ") + verb};
+    }
     return {};
 }
 
@@ -1008,6 +1079,13 @@ void UsageHost::build(CommandHostDialog &shell) {
     });
 }
 
+void UsageHost::seedReport(const QString &report) {
+    if (!shell()) return;
+    shell()->setBodyText(report.trimmed().isEmpty()
+        ? CommandHostDialog::tr("Hermes has no usage report for this session yet.")
+        : report.trimmed());
+}
+
 QString UsageHost::line() const {
     if (m_reset && m_reset->property("armed").toBool())
         return QStringLiteral("/usage reset --force");
@@ -1048,13 +1126,9 @@ void ChoicePickerHost::seedReport(const QString &report) {
     if (!this->shell()) return;
     QStringList known;
     for (const auto &it : m_choices) known << it.value;
-    QString current = CommandUi::currentFromReport(report, known);
-    if (current.isEmpty()) {
-        const QString lower = report.toLower();
-        for (const auto &it : m_choices) {
-            if (lower.contains(it.value.toLower())) { current = it.value; break; }
-        }
-    }
+    // currentFromReport only trusts a stated value ("mode: x", "is off"),
+    // never a choice that merely appears in advice like "Change with /busy queue".
+    const QString current = CommandUi::currentFromReport(report, known);
     this->shell()->setPickerItems(m_choices, current);
     if (!report.trimmed().isEmpty() && this->shell()->previewBody().isEmpty())
         this->shell()->setBodyText(report);
@@ -1100,8 +1174,15 @@ void BillingHost::setPortal(const QString &report) {
     m_portalUrl.clear();
     const QRegularExpression url(QStringLiteral("https?://[^\\s\\)>\"']+"),
                                  QRegularExpression::CaseInsensitiveOption);
-    const auto m = url.match(report);
-    if (m.hasMatch()) m_portalUrl = m.captured(0);
+    // Only a real billing/portal page counts: a refusal's parity-table link
+    // (or any docs page) must not turn into an "Open portal" button.
+    if (CommandUi::refusalOf(report, true).isEmpty()) {
+        auto it = url.globalMatch(report);
+        while (it.hasNext()) {
+            const QString u = it.next().captured(0);
+            if (!CommandUi::isDocsUrl(u)) { m_portalUrl = u; break; }
+        }
+    }
     if (m_open) m_open->setEnabled(!m_portalUrl.isEmpty());
 }
 

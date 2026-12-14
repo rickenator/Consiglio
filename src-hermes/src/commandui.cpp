@@ -292,6 +292,41 @@ const CommandPlan kPlans[] = {
 
 // ─── CommandUi ────────────────────────────────────────────────────────────
 
+QString CommandUi::refusalOf(const QString &reply, bool forSeed) {
+    QString first;
+    for (const QString &l : reply.split(QLatin1Char('\n'))) {
+        if (!l.trimmed().isEmpty()) { first = l.trimmed(); break; }
+    }
+    if (first.isEmpty()) return QString();
+    // Leading decoration: a kaomoji like "(._.)", emoji, markdown emphasis.
+    static const QRegularExpression lead(
+        QStringLiteral("^(?:\\([^()\\s]{1,6}\\)\\s*|[^\\p{L}\\p{N}/]+)+"));
+    QString core = first;
+    core.remove(lead);
+    static const QRegularExpression always(QStringLiteral(
+        "is not available on the shared gateway|use your editor's|is only available (?:for|on|in|with)"
+        "|^No user message found|is not supported (?:here|over|on|by|in)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression afterApply(QStringLiteral(
+        "^Usage:\\s*/|^Unknown (?:command|personality|subcommand|option|skill|model|interval|mode)"
+        "|^Error(?: executing)?\\b|^Invalid\\b|^Couldn't\\b|^Could not\\b|^Failed\\b"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!always.match(core).hasMatch() && (forSeed || !afterApply.match(core).hasMatch()))
+        return QString();
+    QString msg = reply.trimmed();
+    // The parity-table link is for Hermes developers; the sentence says enough.
+    static const QRegularExpression parity(QStringLiteral("\\s*Parity table:\\s*https?://\\S+"));
+    msg.remove(parity);
+    return msg.trimmed();
+}
+
+bool CommandUi::isDocsUrl(const QString &url) {
+    const QString u = url.toLower();
+    return u.contains(QLatin1String("/docs/")) || u.contains(QLatin1String("gateway-command-parity"))
+        || u.contains(QLatin1String("docs.")) || u.contains(QLatin1String("/developer-guide/"))
+        || u.contains(QLatin1String("github.com/"));
+}
+
 CommandPlan CommandUi::planFor(const QString &name) {
     const QString key = normName(name);
     CommandPlan fallback;
@@ -345,9 +380,10 @@ QStringList CommandUi::nativeCommandNames() {
 QList<CommandPickerItem> CommandUi::itemsFromReport(const QString &text) {
     QList<CommandPickerItem> items;
     QStringList seen;
-    auto add = [&](QString raw) {
+    auto add = [&](QString raw, const QString &description = QString()) {
         raw = raw.trimmed();
         raw.remove(QLatin1Char('`'));
+        raw.remove(QChar(0x2713));  // the current-choice tick
         raw = raw.trimmed();
         if (raw.endsWith(QLatin1Char(','))) raw.chop(1);
         if (raw.isEmpty() || raw.size() > 64) return;
@@ -355,8 +391,12 @@ QList<CommandPickerItem> CommandUi::itemsFromReport(const QString &text) {
         if (seen.contains(key)) return;
         if (key.contains(QLatin1Char(' ')) && key != QLatin1String("don't ask")) return;
         seen << key;
-        items.push_back({raw, raw, QString(), QString()});
+        items.push_back({raw, raw, description.trimmed(), QString()});
     };
+    // A bullet whose code span is the value and whatever follows the dash is its
+    // description (Hermes 0.23 personalities: bullet, code span "concise", tick, dash, text).
+    static const QRegularExpression codeRow(
+        QStringLiteral("^`([^`]+)`\\s*(?:[\\x{2014}\\x{2013}:-]+\\s*(.*))?$"));
     const QStringList lines = text.split(QLatin1Char('\n'));
     for (QString line : lines) {
         line = line.trimmed();
@@ -374,38 +414,119 @@ QList<CommandPickerItem> CommandUi::itemsFromReport(const QString &text) {
         }
         if (line.startsWith(QLatin1Char('-')) || line.startsWith(QLatin1Char('*'))
             || line.startsWith(QStringLiteral("•"))) {
-            add(line.mid(1));
+            const QString body = line.mid(1).trimmed();
+            const auto m = codeRow.match(body);
+            if (m.hasMatch()) add(m.captured(1), m.captured(2));
+            else add(body);
         }
     }
     return items;
 }
 
 QString CommandUi::currentFromReport(const QString &text, const QStringList &known) {
+    auto matchKnown = [&](const QString &value) -> QString {
+        if (known.isEmpty()) return value;
+        for (const QString &k : known) if (k.compare(value, Qt::CaseInsensitive) == 0) return k;
+        return QString();
+    };
+    // 1. A row whose code span carries the current-choice tick (personalities).
+    static const QRegularExpression ticked(QStringLiteral("`([^`]*?)\\s*\\x{2713}\\s*`"));
+    const auto t = ticked.match(text);
+    if (t.hasMatch()) {
+        const QString v = t.captured(1).trimmed();
+        const QString k = matchKnown(v);
+        if (!v.isEmpty()) return k.isEmpty() ? v : k;
+    }
+    // 2. A labelled line: "Approval mode: smart (...)", "**Busy input mode: <code>interrupt</code>".
+    static const QRegularExpression code(QStringLiteral("`([^`]+)`"));
     const QStringList lines = text.split(QLatin1Char('\n'));
     for (QString line : lines) {
         line = line.trimmed();
+        line.remove(QLatin1Char('*'));
         const int colon = line.indexOf(QLatin1Char(':'));
         if (colon <= 0) continue;
         const QString label = line.left(colon).trimmed().toLower();
+        if (!(label.contains(QLatin1String("current")) || label.endsWith(QLatin1String("mode"))
+              || label.contains(QLatin1String("personality")) || label == QLatin1String("value")
+              || label.contains(QLatin1String("using")) || label == QLatin1String("effort")))
+            continue;
         QString rest = line.mid(colon + 1).trimmed();
-        rest.remove(QLatin1Char('`'));
+        const auto c = code.match(rest);
+        if (c.hasMatch()) rest = c.captured(1);
         rest = rest.split(QRegularExpression(QStringLiteral("[,;(]"))).first().trimmed();
-        if (label.contains(QLatin1String("current")) || label == QLatin1String("mode")
-            || label.contains(QLatin1String("personality")) || label == QLatin1String("value")
-            || label.contains(QLatin1String("using"))) {
-            if (rest.isEmpty()) continue;
-            if (known.isEmpty()) return rest;
-            for (const QString &k : known) if (k.compare(rest, Qt::CaseInsensitive) == 0) return k;
-            return rest;
-        }
+        if (rest.isEmpty()) continue;
+        const QString k = matchKnown(rest);
+        return k.isEmpty() ? rest : k;
     }
-    if (!known.isEmpty()) {
-        const QString lower = text.toLower();
-        for (const QString &k : known) {
-            if (lower.contains(k.toLower())) return k;
-        }
+    if (known.isEmpty()) return {};
+    // 3. A sentence that states it: "Auto-prune is off (default)", "set to queue".
+    static const QRegularExpression stated(
+        QStringLiteral("\\b(?:is|set to|mode)\\s*:?\\s*`?([A-Za-z0-9_-]+)`?"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto it = stated.globalMatch(text);
+    while (it.hasNext()) {
+        const QString k = matchKnown(it.next().captured(1));
+        if (!k.isEmpty()) return k;
+    }
+    // 4. A known choice as a whole word in the first line, ignoring advice such
+    // as "Change with /busy queue" or "Usage: on | off" after it.
+    QString head = statusFromReport(text);
+    for (const char *cut : {"Change with", "Usage:", "Use /", "Try "}) {
+        const int at = head.indexOf(QLatin1String(cut), 0, Qt::CaseInsensitive);
+        if (at >= 0) head.truncate(at);
+    }
+    for (const QString &k : known) {
+        const QRegularExpression word(QStringLiteral("(?<![A-Za-z0-9_-])%1(?![A-Za-z0-9_-])")
+                                          .arg(QRegularExpression::escape(k)),
+                                      QRegularExpression::CaseInsensitiveOption);
+        if (word.match(head).hasMatch()) return k;
     }
     return {};
+}
+
+// --- Live command syntax ---------------------------------------------------
+
+namespace {
+QHash<QString, QString> &liveHintStore() {
+    static QHash<QString, QString> hints;
+    return hints;
+}
+}  // namespace
+
+QStringList CommandUi::hintWords(const QString &argsHint) {
+    // Bare words and the "--" separator; placeholders like <interval> are not verbs.
+    QString h = argsHint;
+    h.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+    QStringList words;
+    static const QRegularExpression token(
+        QStringLiteral("(?<![A-Za-z0-9_-])(--[A-Za-z0-9][A-Za-z0-9_-]*|--|[A-Za-z][A-Za-z0-9_-]*)"));
+    auto it = token.globalMatch(h);
+    while (it.hasNext()) {
+        const QString w = it.next().captured(1).toLower();
+        if (!words.contains(w)) words << w;
+    }
+    return words;
+}
+
+bool CommandUi::hintOffers(const QString &argsHint, const QString &word) {
+    return hintWords(argsHint).contains(word.toLower());
+}
+
+QString CommandUi::hintVerb(const QString &argsHint, const QStringList &candidates) {
+    if (candidates.isEmpty()) return {};
+    const QStringList words = hintWords(argsHint);
+    for (const QString &c : candidates)
+        if (words.contains(c.toLower())) return c;
+    return candidates.first();
+}
+
+void CommandUi::setLiveHints(const QHash<QString, QString> &hints) { liveHintStore() = hints; }
+
+QString CommandUi::liveHint(const QString &name, const QString &fallback) {
+    const auto &store = liveHintStore();
+    const auto it = store.constFind(normName(name));
+    if (it != store.constEnd() && !it.value().isEmpty()) return it.value();
+    return fallback;
 }
 
 // ─── CommandHostDialog ────────────────────────────────────────────────────
@@ -503,6 +624,20 @@ void CommandHostDialog::buildShell() {
     sl->addWidget(m_busyLabel, 1);
     l->addWidget(status);
 
+    m_review = new QFrame(this);
+    m_review->setObjectName(QStringLiteral("commandChangeReview"));
+    m_review->setProperty("role", "card");
+    auto *rl = new QVBoxLayout(m_review);
+    rl->setContentsMargins(t.px(12), t.px(10), t.px(12), t.px(10));
+    m_reviewText = new QLabel(m_review);
+    m_reviewText->setObjectName(QStringLiteral("commandChangeReviewText"));
+    m_reviewText->setWordWrap(true);
+    m_reviewText->setTextFormat(Qt::RichText);
+    m_reviewText->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    rl->addWidget(m_reviewText);
+    m_review->setVisible(false);
+    l->addWidget(m_review);
+
     m_buttons = new QDialogButtonBox(this);
     m_cancel = m_buttons->addButton(QDialogButtonBox::Cancel);
     ui::describe(m_cancel, tr("Cancel"), ui::withShortcut(tr("Close without changing anything"),
@@ -532,7 +667,10 @@ void CommandHostDialog::buildShell() {
                                       QKeySequence(Qt::Key_Return)));
     }
     l->addWidget(m_buttons);
-    connect(m_buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(m_buttons, &QDialogButtonBox::rejected, this, [this]() {
+        if (m_reviewing) { cancelChangeReview(); return; }   // Back: nothing was sent
+        reject();
+    });
     connect(m_save, &QPushButton::clicked, this, &CommandHostDialog::onSave);
     auto *ctrlEnter = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
     connect(ctrlEnter, &QShortcut::activated, this, &CommandHostDialog::onSave);
@@ -754,13 +892,24 @@ void CommandHostDialog::buildBranchForm() {
     m_text->setPlaceholderText(tr("Name for the new branch"));
     ui::describe(m_text, tr("Name"), tr("Optional name for the branched session"));
     layout->addWidget(m_text);
-    m_stayHere = new QCheckBox(tr("Stay in this window (--here)"), body);
+    m_stayHere = new QCheckBox(tr("Stay on this session (open the branch later from the session list)"), body);
     m_stayHere->setObjectName(QStringLiteral("commandBranchStayHere"));
-    m_stayHere->setChecked(true);
-    ui::describe(m_stayHere, tr("Stay here"), tr("Keep working in this window instead of moving the new branch elsewhere"));
+    m_stayHere->setChecked(false);
+    ui::describe(m_stayHere, tr("Stay here"),
+                 tr("Keep working in this session; the branch is saved and listed with your other sessions"));
     layout->addWidget(m_stayHere);
+    auto *note = new QLabel(tr("Hermes copies this conversation into a new session. Without "
+                               "“stay”, Consiglio switches to it and gives it the name above."), body);
+    note->setObjectName(QStringLiteral("commandBranchNote"));
+    note->setWordWrap(true);
+    layout->addWidget(note);
     layout->addStretch(1);
     connect(m_text, &QLineEdit::textChanged, this, [this](const QString &) { updateSaveEnabled(); });
+    connect(m_stayHere, &QCheckBox::toggled, this, [this](bool stay) {
+        // A name is applied with /title after switching, so it needs the switch.
+        m_text->setEnabled(!stay);
+        updateSaveEnabled();
+    });
 }
 
 void CommandHostDialog::buildSaveForm() {
@@ -1272,9 +1421,60 @@ void CommandHostDialog::onSave() {
         accept();
         return;
     }
+    if (m_reviewing) {
+        CommandApplyRequest req = applyRequest();
+        req.changes = m_reviewChanges;
+        for (const auto &c : qAsConst(m_reviewChanges)) req.backupConfig = req.backupConfig || c.writesConfigFile;
+        cancelChangeReview();
+        clearError();
+        emit applyRequested(req);
+        return;
+    }
     if (!canApply()) return;
     clearError();
+    const QList<CommandConfigChange> changes = m_host ? m_host->pendingChanges() : QList<CommandConfigChange>();
+    if (!changes.isEmpty()) {
+        m_reviewing = true;
+        m_reviewChanges = changes;
+        bool file = false;
+        QString rows;
+        for (const auto &c : changes) {
+            file = file || c.writesConfigFile;
+            rows += QStringLiteral("<tr><td><b>%1</b></td><td>%2</td><td>&rarr;</td><td><b>%3</b></td></tr>")
+                        .arg(c.key.toHtmlEscaped(),
+                             (c.oldValue.isEmpty() ? tr("(not set)") : c.oldValue).toHtmlEscaped(),
+                             (c.newValue.isEmpty() ? tr("(not set)") : c.newValue).toHtmlEscaped());
+        }
+        QString html = QStringLiteral("<p>%1</p><table cellspacing=6>%2</table>")
+                           .arg(tr("Review this change. Nothing is sent until you confirm.").toHtmlEscaped(), rows);
+        if (file)
+            html += QStringLiteral("<p>%1</p>").arg(tr("Hermes saves this in its config file. Consiglio backs "
+                                                       "the file up first, with a timestamp.").toHtmlEscaped());
+        m_reviewText->setText(html);
+        m_review->setVisible(true);
+        if (auto *body = bodyWidget()) body->setEnabled(false);
+        m_saveTextBeforeReview = m_save->text();
+        m_save->setText(tr("Confirm change"));
+        if (m_cancel) m_cancel->setText(tr("Back"));
+        m_save->setFocus(Qt::OtherFocusReason);
+        return;
+    }
     emit applyRequested(applyRequest());
+}
+
+QString CommandHostDialog::changeReviewText() const {
+    return m_reviewing && m_reviewText ? m_reviewText->text() : QString();
+}
+
+void CommandHostDialog::cancelChangeReview() {
+    if (!m_reviewing) return;
+    m_reviewing = false;
+    m_reviewChanges.clear();
+    if (m_review) m_review->setVisible(false);
+    if (auto *body = bodyWidget()) body->setEnabled(true);
+    if (m_save && !m_saveTextBeforeReview.isEmpty()) m_save->setText(m_saveTextBeforeReview);
+    if (m_cancel) m_cancel->setText(tr("Cancel"));
+    updateSaveEnabled();
 }
 
 
