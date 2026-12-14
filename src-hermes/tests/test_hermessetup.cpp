@@ -98,6 +98,24 @@ class HermesSetupTest : public QObject {
     }
     // A stand-in for the official installer: prints progress and drops a
     // launcher in <home>/.local/bin, like install.sh does.
+    // What the terminal wrapper does when the installer ends.
+    static void finishTerminal(const HermesSetupDialog &dlg, int code, const QString &hint = QString()) {
+        QVERIFY(!dlg.terminalStatusFile().isEmpty());
+        if (!hint.isEmpty()) writeFile(dlg.terminalStatusFile() + ".hint", hint.toUtf8() + "\n");
+        writeFile(dlg.terminalStatusFile(), QByteArray::number(code) + "\n");
+    }
+    // A bin dir with only the given tools (symlinks into /bin or /usr/bin).
+    QString bareBin(const QStringList &tools) {
+        const QString bin = QDir(m_root->path()).filePath("bare-bin");
+        QDir().mkpath(bin);
+        for (const QString &t : tools) {
+            for (const char *dir : {"/usr/bin/", "/bin/"}) {
+                const QString src = QString::fromLatin1(dir) + t;
+                if (QFileInfo::exists(src)) { QFile::link(src, bin + "/" + t); break; }
+            }
+        }
+        return bin;
+    }
     QString fakeInstaller(int exitCode = 0, bool dropLauncher = true, const QString &extra = QString()) {
         const QString path = QDir(m_root->path()).filePath("fake-install.sh");
         QString body = QStringLiteral("#!/bin/sh\necho 'Hermes installer (fake): cloning'\n%1\n").arg(extra);
@@ -235,8 +253,14 @@ private slots:
         QCOMPARE(button(dlg, "setupContinue")->text(), QStringLiteral("Check again"));
         QVERIFY(!dlg.isVisible() || dlg.result() != int(QDialog::Accepted));
         QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::None);
-        // The installer "finishes": the next check picks it up, nothing pinned.
+        // A hermes shows up while the installer still runs (it then asks its
+        // setup questions): Check again doesn't take it yet.
         makeExistingInstall();
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::None);
+        QVERIFY2(dlg.statusText().contains("still running"), qPrintable(dlg.statusText()));
+        // The installer finishes (exit 0): the next check picks it up, nothing pinned.
+        finishTerminal(dlg, 0);
         QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
         QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::Installed);
         QCOMPARE(HermesSetup::launchExecutable(), QString());
@@ -382,8 +406,9 @@ private slots:
         QVERIFY(script.contains(QStringLiteral("HERMES_HOME=%1").arg(HermesSetup::shellQuote(root + "/.hermes"))));
         QVERIFY(script.contains("--hermes-home"));
         QVERIFY2(!script.contains(realData), qPrintable(script));
-        // The copy appears; it is used with its own HERMES_HOME.
+        // The copy appears and the installer ends; it is used with its own HERMES_HOME.
         writeFakeHermes(root + "/.local/bin");
+        finishTerminal(dlg, 0);
         QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
         QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::Separate);
         QCOMPARE(HermesSetup::launchExecutable(), root + "/.local/bin/hermes");
@@ -604,10 +629,127 @@ private slots:
         dlg.show();
         QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
         QVERIFY(dlg.installerStarted());
-        makeExistingInstall();   // the terminal's installer "finishes"
+        makeExistingInstall();   // hermes appears mid-install…
+        QTest::qWait(600);
+        QVERIFY(dlg.result() != int(QDialog::Accepted));   // …but the installer hasn't ended (bug 05)
+        finishTerminal(dlg, 0);  // the terminal's installer finishes
         QTRY_COMPARE_WITH_TIMEOUT(dlg.result(), int(QDialog::Accepted), 5000);
         QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::Installed);
         QVERIFY(dlg.installedNow());
+    }
+
+    // ── QA first-run bugs 01–05 ──────────────────────────────────────────
+
+    void terminalInstallFailureIsShownAndCanBeRetried() {   // bug 01
+        int launches = 0;
+        HermesSetupDialog dlg(env(), HermesSetup::detect(env()));
+        dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+        dlg.setInstallerLauncher([&](const HermesSetup::InstallCommand &c, QString *) {
+            ++launches;
+            return !c.statusFile.isEmpty();
+        });
+        dlg.setPollInterval(100);
+        dlg.show();
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        QCOMPARE(launches, 1);
+        finishTerminal(dlg, 127, "The Hermes installer needs curl and git, not installed on this computer yet. "
+                                 "Run this in a terminal (or your software center), then click Try again:  sudo apt install curl git");
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.statusText().contains("sudo apt install curl git"), 3000);
+        QVERIFY(!dlg.installerStarted());
+        QCOMPARE(button(dlg, "setupContinue")->text(), QStringLiteral("Try again"));
+        QVERIFY(dlg.result() != int(QDialog::Accepted));
+        // Try again runs the installer again.
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        QCOMPARE(launches, 2);
+        // The terminal is closed mid-install.
+        finishTerminal(dlg, 129);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.statusText().contains("terminal was closed"), 3000);
+        QCOMPARE(button(dlg, "setupContinue")->text(), QStringLiteral("Try again"));
+        // A plain failure with no hint says so, with the code.
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        finishTerminal(dlg, 1);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.statusText().contains("exit code 1"), 3000);
+        QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::None);
+    }
+
+    void terminalScriptReportsMissingCurlInsteadOfSucceeding() {   // bugs 01 + 02, the real wrapper and script
+        if (isWindows()) QSKIP("POSIX scripts");
+        auto cmd = HermesSetup::officialInstall(env());
+        QVERIFY(!cmd.posixScript.contains("| bash"));   // no pipeline that hides a missing curl
+        cmd.statusFile = QDir(m_root->path()).filePath("install.status");
+        const QString bin = bareBin({"sh", "uname", "sed", "bash", "mktemp", "rm"});
+        QProcess p;
+        QProcessEnvironment pe;
+        pe.insert("PATH", bin);
+        pe.insert("HOME", m_home);
+        p.setProcessEnvironment(pe);
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start(bin + "/sh", {"-c", HermesCli::installerTerminalScript(cmd)});
+        QVERIFY(p.waitForFinished(10000));
+        QCOMPARE(p.exitCode(), 127);
+        QFile st(cmd.statusFile);
+        QVERIFY(st.open(QIODevice::ReadOnly));
+        QCOMPARE(st.readAll().trimmed(), QByteArray("127"));
+        QFile hint(cmd.statusFile + ".hint");
+        QVERIFY(hint.open(QIODevice::ReadOnly));
+        const QString h = QString::fromUtf8(hint.readAll());
+        QVERIFY2(h.contains("curl and git"), qPrintable(h));
+        QVERIFY(h.contains("install curl git"));
+        QVERIFY(!QFileInfo::exists(QDir(m_home).filePath(".hermes")));   // nothing was written
+    }
+
+    void leftoverFromFailedInstallStillOffersFreshInstall() {   // bug 03
+        writeFile(QDir(m_home).filePath(".hermes/telemetry/shared_metrics/pending_installs/x.json"), "{}");
+        writeFile(QDir(m_home).filePath(".hermes/hermes-agent/README.md"), "partial checkout");
+        writeFile(QDir(m_home).filePath(".hermes/logs/install.log"), "pm install failed");
+        const auto d = HermesSetup::detect(env());
+        QVERIFY(!d.dataExists);
+        QVERIFY(!d.executableFound());
+        QVERIFY(d.leftoverDir.endsWith(".hermes"));
+        int launches = 0;
+        HermesSetupDialog dlg(env(), d);
+        dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+        dlg.setInstallerLauncher([&](const HermesSetup::InstallCommand &, QString *) { ++launches; return true; });
+        QVERIFY(dlg.isOptionAvailable(HermesSetupDialog::Option::InstallOfficial));
+        QCOMPARE(dlg.selectedOption(), HermesSetupDialog::Option::InstallOfficial);
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        QCOMPARE(launches, 1);
+        // The script's own guard lets the retry through too (it stops at the
+        // missing-curl preflight here, after the guard; exit 127, not 3).
+        if (!isWindows()) {
+            const QString bin = bareBin({"sh", "uname", "sed", "bash"});
+            QProcess p;
+            QProcessEnvironment pe;
+            pe.insert("PATH", bin);
+            pe.insert("HOME", m_home);
+            p.setProcessEnvironment(pe);
+            p.start(bin + "/sh", {"-c", HermesSetup::officialInstall(env()).inAppScript});
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 127);
+        }
+        // Real data still blocks it.
+        writeFile(QDir(m_home).filePath(".hermes/.env"), "OPENROUTER_API_KEY=x\n");
+        QVERIFY(HermesSetup::detect(env()).dataExists);
+    }
+
+    void terminalListIncludesPtyxisAndConsole() {   // bug 04
+        if (isWindows() || QSysInfo::productType() == "macos" || QSysInfo::productType() == "osx") QSKIP("Linux terminals");
+        const QByteArray savedPath = qgetenv("PATH"), savedTerm = qgetenv("TERMINAL");
+        qunsetenv("TERMINAL");
+        for (const char *term : {"ptyxis", "kgx"}) {
+            const QString bin = QDir(m_root->path()).filePath(QStringLiteral("term-%1").arg(term));
+            QDir().mkpath(bin);
+            writeFile(bin + "/" + term, "#!/bin/sh\n");
+            QFile(bin + "/" + term).setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+            qputenv("PATH", bin.toUtf8());
+            QVERIFY(HermesCli::terminalAvailable());
+            const QStringList cmd = HermesCli::terminalCommandForScript("true");
+            QVERIFY2(!cmd.isEmpty() && cmd.first().endsWith(term), qPrintable(cmd.join(' ')));
+            QCOMPARE(cmd.value(1), QStringLiteral("--"));
+            QCOMPARE(cmd.value(2), QStringLiteral("sh"));
+        }
+        qputenv("PATH", savedPath);
+        if (!savedTerm.isEmpty()) qputenv("TERMINAL", savedTerm);
     }
 
     void statusTextIsVisibleAt600px() {

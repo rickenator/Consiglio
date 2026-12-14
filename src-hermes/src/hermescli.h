@@ -40,6 +40,9 @@ public:
     static bool terminalAvailable();
     // Run the official Hermes installer where the user can see and answer it.
     static bool openInstallerInTerminal(const HermesSetup::InstallCommand &command, QString *error = nullptr);
+    // The script the terminal runs: posixScript, wrapped to write its exit
+    // status to command.statusFile when one is set.
+    static QString installerTerminalScript(const HermesSetup::InstallCommand &command);
 
     static QString stripAnsi(const QString &text);
 

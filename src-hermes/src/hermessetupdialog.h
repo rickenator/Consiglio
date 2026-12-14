@@ -59,6 +59,8 @@ public:
 
     // Test hooks. A custom terminal launcher implies a terminal is available.
     void setInstallerLauncher(std::function<bool(const HermesSetup::InstallCommand &, QString *)> launcher);
+    // The running terminal install's exit-status file (tests write it).
+    QString terminalStatusFile() const { return m_statusFile; }
     void setTerminalAvailable(bool available);
     // Replaces the in-app script (the real one downloads the official installer).
     void setInAppScriptOverride(const QString &script);
@@ -84,6 +86,11 @@ private:
     void startInAppInstall(const HermesSetup::InstallCommand &cmd);
     void onInAppFinished(int code, bool cancelled, const QString &error);
     bool hermesAppeared();
+    // Terminal install: read the wrapper's status file. `clicked` = the user
+    // pressed Check again (may continue before the installer ends, after a
+    // second click).
+    void checkTerminalInstall(bool clicked);
+    void installFailed(const QString &message);
     void succeed(HermesSetup::Choice choice);
     void setStatus(const QString &text, bool error = false);
     void setInstalling(bool installing);
@@ -104,6 +111,8 @@ private:
     QString m_inAppOverride;
     InstallProcess *m_runner = nullptr;
     QTimer *m_poll = nullptr;
+    QString m_statusFile;            // the running terminal install's exit-status file
+    bool m_continueEarlyArmed = false;
 
     QLabel *m_summary = nullptr;
     QWidget *m_details = nullptr;

@@ -46,6 +46,11 @@ public:
         qint64 sessionsBytes = 0;
         int skillCount = 0;         // entries in skills/
         bool hasCheckout = false;   // hermes-agent/ (the install itself)
+        // A Hermes folder with none of the user's data in it (no config,
+        // keys, sessions, skills or login): what a failed or interrupted
+        // install leaves behind. Not an existing Hermes; a fresh install may
+        // reuse it.
+        QString leftoverDir;
 
         bool executableFound() const { return !executable.isEmpty(); }
         bool anythingFound() const { return executableFound() || dataExists; }
@@ -101,7 +106,14 @@ public:
         QString inAppDisplay;     // what the user sees for the in-app run
         QStringList windowsArgv;  // program + args (Windows)
         QString hermesHome;       // where the install will write
+        // Terminal runs only: the wrapper writes the installer's exit code
+        // here when it ends (129 if the terminal is closed), and the
+        // preflight writes its "consiglio-hint" text to statusFile + ".hint".
+        QString statusFile;
     };
+    // Files that make a folder a real Hermes home (user data), as opposed to
+    // what an unfinished install leaves behind.
+    static QStringList dataMarkers();
     static constexpr const char *kInstallShUrl = "https://hermes-agent.nousresearch.com/install.sh";
     static constexpr const char *kInstallPs1Url = "https://hermes-agent.nousresearch.com/install.ps1";
     // Default location install (only offered when nothing exists, or with an

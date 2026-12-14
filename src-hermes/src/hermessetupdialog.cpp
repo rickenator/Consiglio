@@ -1,5 +1,9 @@
 #include "hermessetupdialog.h"
 
+#include <QFile>
+
+#include <QCoreApplication>
+
 #include "hermescli.h"
 #include "hostmanager.h"
 #include "installprocess.h"
@@ -134,7 +138,7 @@ HermesSetupDialog::HermesSetupDialog(const HermesSetup::Environment &env, const 
     m_poll = new QTimer(this);
     m_poll->setInterval(2000);
     connect(m_poll, &QTimer::timeout, this, [this]() {
-        if (m_installerStarted && !installRunning() && hermesAppeared()) m_poll->stop();
+        if (m_installerStarted && !installRunning()) checkTerminalInstall(false);
     });
     build();
     ui::fitOnShow(this);
@@ -417,6 +421,9 @@ void HermesSetupDialog::rebuildDetails() {
         if (d.skillCount > 0) flow->addWidget(chip("sparkles", d.skillCount == 1 ? tr("1 skill") : tr("%1 skills").arg(d.skillCount), chips));
         if (d.hasCheckout) flow->addWidget(chip("package", tr("install (hermes-agent)"), chips));
         addRow(QString(), chips);
+    } else if (!d.leftoverDir.isEmpty() && !d.executableFound()) {
+        addRow(tr("Note"), text(tr("%1 holds what an unfinished install left behind (no settings, keys, sessions "
+                                   "or skills). Installing again reuses it.").arg(d.leftoverDir), "faint", c));
     }
     cl->addLayout(grid);
     dl->addWidget(c);
@@ -502,13 +509,23 @@ void HermesSetupDialog::setInstalling(bool installing) {
 
 bool HermesSetupDialog::startInstaller(const HermesSetup::InstallCommand &cmd) {
     QString error;
-    if (m_terminalAvailable() && m_launcher && m_launcher(cmd, &error)) {
-        m_installerStarted = true;
-        setStatus(tr("The installer is running in a terminal. Consiglio continues by itself when Hermes "
-                     "appears, or click Check again."));
-        m_continue->setText(tr("Check again"));
-        m_poll->start();
-        return true;
+    if (m_terminalAvailable() && m_launcher) {
+        static int counter = 0;
+        HermesSetup::InstallCommand terminalCmd = cmd;
+        terminalCmd.statusFile = QDir(QDir::tempPath()).filePath(
+            QStringLiteral("consiglio-install-%1-%2.status").arg(QCoreApplication::applicationPid()).arg(++counter));
+        QFile::remove(terminalCmd.statusFile);
+        QFile::remove(terminalCmd.statusFile + QStringLiteral(".hint"));
+        if (m_launcher(terminalCmd, &error)) {
+            m_statusFile = terminalCmd.statusFile;
+            m_installerStarted = true;
+            m_continueEarlyArmed = false;
+            setStatus(tr("The installer is running in a terminal: answer its questions there. Consiglio "
+                         "continues by itself when it finishes."));
+            m_continue->setText(tr("Check again"));
+            m_poll->start();
+            return true;
+        }
     }
     // No terminal (or it wouldn't open): run the installer here instead.
     if (!cmd.inAppScript.isEmpty() || !m_inAppOverride.isEmpty()) {
@@ -647,8 +664,62 @@ void HermesSetupDialog::onContinue() {
 
 void HermesSetupDialog::recheck() {
     if (installRunning()) return;
-    if (hermesAppeared()) return;
-    setStatus(tr("Hermes isn't there yet. Let the installer finish, then click Check again."));
+    checkTerminalInstall(true);
+}
+
+void HermesSetupDialog::installFailed(const QString &message) {
+    m_poll->stop();
+    m_installerStarted = false;
+    m_continueEarlyArmed = false;
+    updateState();
+    m_continue->setText(tr("Try again"));
+    setStatus(message, true);
+}
+
+void HermesSetupDialog::checkTerminalInstall(bool clicked) {
+    QFile status(m_statusFile);
+    if (!m_statusFile.isEmpty() && status.open(QIODevice::ReadOnly)) {
+        bool ok = false;
+        const int code = QString::fromUtf8(status.readAll()).trimmed().toInt(&ok);
+        status.close();
+        if (!ok) return;   // being written; next tick
+        QString hint;
+        QFile hf(m_statusFile + QStringLiteral(".hint"));
+        if (hf.open(QIODevice::ReadOnly)) hint = QString::fromUtf8(hf.readAll()).trimmed();
+        QFile::remove(m_statusFile);
+        QFile::remove(m_statusFile + QStringLiteral(".hint"));
+        m_statusFile.clear();
+        if (code == 0) {
+            if (hermesAppeared()) return;
+            installFailed(tr("The installer finished, but no hermes executable turned up in the usual places. "
+                             "Check the terminal's output, or point Consiglio at hermes with “Use a different "
+                             "hermes executable”."));
+        } else if (!hint.isEmpty()) {
+            installFailed(hint);
+        } else if (code == 129) {
+            installFailed(tr("The terminal was closed before the installer finished. Click Try again to run it again."));
+        } else {
+            installFailed(tr("The installer stopped with an error (exit code %1). The terminal shows why; fix that "
+                             "and click Try again.").arg(code));
+        }
+        return;
+    }
+    if (!clicked) return;   // still running; keep waiting
+    // Still running. A hermes can exist long before the installer is done
+    // (it then asks setup questions), so continuing now needs a second click.
+    const auto d = HermesSetup::detect(m_env, 0);
+    const bool present = m_pendingInstall == Option::InstallSeparate ? !existingHermesAt(Option::InstallSeparate).isEmpty()
+                                                                     : d.executableFound();
+    if (!present) {
+        setStatus(tr("The installer is still running in the terminal. Consiglio continues by itself when it finishes."));
+        return;
+    }
+    if (m_continueEarlyArmed) {
+        if (hermesAppeared()) return;
+    }
+    m_continueEarlyArmed = true;
+    setStatus(tr("Hermes is installed, but the installer is still running in the terminal (it may be asking setup "
+                 "questions). Finish it there, or click Check again once more to continue now."));
 }
 
 void HermesSetupDialog::onSkip() {
