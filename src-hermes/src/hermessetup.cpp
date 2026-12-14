@@ -63,8 +63,13 @@ QStringList HermesSetup::standardExecutableDirs(const Environment &env) {
         dirs << join(env.home, ".local/bin");
     } else {
         dirs << join(env.home, ".local/bin");
-        if (!env.hermesHome.isEmpty()) dirs << join(env.hermesHome, "hermes-agent/venv/bin");
-        dirs << join(env.home, ".hermes/hermes-agent/venv/bin")
+        // The installer's own launcher lives inside the checkout; find it even
+        // when ~/.local/bin isn't there (or isn't on PATH).
+        if (!env.hermesHome.isEmpty())
+            dirs << join(env.hermesHome, "hermes-agent/.hermes/bin") << join(env.hermesHome, "bin")
+                 << join(env.hermesHome, "hermes-agent/venv/bin");
+        dirs << join(env.home, ".hermes/hermes-agent/.hermes/bin") << join(env.home, ".hermes/bin")
+             << join(env.home, ".hermes/hermes-agent/venv/bin")
              << QStringLiteral("/usr/local/bin") << QStringLiteral("/opt/homebrew/bin")
              << join(env.home, "bin");
     }
@@ -269,22 +274,69 @@ QProcessEnvironment HermesSetup::processEnvironment(QProcessEnvironment base) {
 }
 
 namespace {
+// Refuse to run when any Hermes is already there: the official installer
+// would update/overwrite it. Checked by the dialog first; this is the
+// last line of defence inside the script itself.
+QString existingHermesGuard() {
+    return QStringLiteral(
+        "if [ -e \"${HERMES_HOME:-$HOME/.hermes}\" ] || [ -e \"$HOME/.hermes\" ] || [ -e \"$HOME/.local/bin/hermes\" ] "
+        "|| command -v hermes >/dev/null 2>&1; then\n"
+        "  echo \"consiglio-hint: A Hermes install or data folder already exists (${HERMES_HOME:-$HOME/.hermes}). "
+        "Consiglio never installs over an existing Hermes; use it as it is instead.\" >&2\n"
+        "  exit 3\n"
+        "fi\n");
+}
+// The separate copy must land in an empty spot of its own.
+QString separateTargetGuard() {
+    return QStringLiteral(
+        "if [ -e \"$HERMES_HOME/hermes-agent\" ] || [ -e \"$HERMES_HOME/config.yaml\" ] || [ -e \"$HOME/.local/bin/hermes\" ]; then\n"
+        "  echo \"consiglio-hint: $HERMES_HOME already holds a Hermes. Consiglio never installs over one; choose an "
+        "empty folder.\" >&2\n"
+        "  exit 3\n"
+        "fi\n");
+}
+
 // Download the official installer, then run it. A temp file rather than a
 // pipe, so a failed download is reported as such instead of bash reading an
 // empty script. `prefix` runs first (exports for a separate copy).
 QString inAppInstallScript(const QString &prefix, const QString &installerArgs) {
+    // Prerequisites first, with the command that installs them on this
+    // system: a stock desktop often lacks curl and git, and the installer
+    // would only say "git is required". A "consiglio-hint:" line becomes the
+    // dialog's status message.
     QString s = QStringLiteral(
         "set -u\n"
-        "command -v curl >/dev/null 2>&1 || { echo 'consiglio: the Hermes installer needs curl, which is not installed. "
-        "Install curl (for example: sudo apt install curl git) and try again.' >&2; exit 127; }\n"
-        "command -v bash >/dev/null 2>&1 || { echo 'consiglio: the Hermes installer needs bash, which is not installed.' >&2; exit 127; }\n");
-    if (!prefix.isEmpty()) s += prefix + QStringLiteral("\n");
+        "%GUARD%"
+        "missing=''\n"
+        "command -v curl >/dev/null 2>&1 || missing=\"$missing curl\"\n"
+        "command -v bash >/dev/null 2>&1 || missing=\"$missing bash\"\n"
+        "[ \"$(uname -s)\" = Darwin ] || command -v git >/dev/null 2>&1 || missing=\"$missing git\"\n"
+        "if [ -n \"$missing\" ]; then\n"
+        "  list=$(echo $missing | sed 's/ /, /g; s/, \\([^,]*\\)$/ and \\1/')\n"
+        "  [ -n \"$list\" ] || list=\"${missing# }\"\n"
+        "  if command -v apt-get >/dev/null 2>&1; then cmd=\"sudo apt install$missing\"\n"
+        "  elif command -v dnf >/dev/null 2>&1; then cmd=\"sudo dnf install$missing\"\n"
+        "  elif command -v pacman >/dev/null 2>&1; then cmd=\"sudo pacman -S$missing\"\n"
+        "  elif command -v zypper >/dev/null 2>&1; then cmd=\"sudo zypper install$missing\"\n"
+        "  elif command -v brew >/dev/null 2>&1; then cmd=\"brew install$missing\"\n"
+        "  else cmd=\"install$missing with your package manager\"; fi\n"
+        "  echo \"consiglio-hint: The Hermes installer needs $list, not installed on this computer yet. Run this in a terminal "
+        "(or your software center), then click Try again:  $cmd\" >&2\n"
+        "  exit 127\n"
+        "fi\n");
+    // Separate copy: exports first, then the guard checks the copy's own home.
+    if (!prefix.isEmpty()) {
+        s.replace(QStringLiteral("%GUARD%"), QString());
+        s = QStringLiteral("set -u\n") + prefix + QStringLiteral("\n") + separateTargetGuard() + s.mid(7);
+    } else {
+        s.replace(QStringLiteral("%GUARD%"), existingHermesGuard());
+    }
     s += QStringLiteral(
         "tmp=$(mktemp \"${TMPDIR:-/tmp}/hermes-install.XXXXXX\") || exit 1\n"
         "trap 'rm -f \"$tmp\"' EXIT\n"
         "echo \"consiglio: downloading %1\"\n"
-        "curl -fsSL %2 -o \"$tmp\" || { echo 'consiglio: could not download the Hermes installer. "
-        "Check the internet connection and try again.' >&2; exit 90; }\n"
+        "curl -fsSL %2 -o \"$tmp\" || { echo 'consiglio-hint: Could not download the Hermes installer from "
+        "hermes-agent.nousresearch.com. Check the internet connection, then click Try again.' >&2; exit 90; }\n"
         "bash \"$tmp\" %3\n")
         .arg(QString::fromLatin1(HermesSetup::kInstallShUrl), HermesSetup::shellQuote(QLatin1String(HermesSetup::kInstallShUrl)),
              installerArgs);
@@ -307,8 +359,11 @@ HermesSetup::InstallCommand HermesSetup::officialInstall(const Environment &env)
                                     QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"), QStringLiteral("-Command"), cmd};
         c.display = cmd;
     } else {
-        c.posixScript = QStringLiteral("curl -fsSL %1 | bash").arg(shellQuote(QLatin1String(kInstallShUrl)));
+        c.posixScript = existingHermesGuard()
+                        + QStringLiteral("curl -fsSL %1 | bash").arg(shellQuote(QLatin1String(kInstallShUrl)));
         c.inAppScript = inAppInstallScript(QString(), QStringLiteral("--non-interactive"));
+        c.inAppDisplay = QStringLiteral("curl -fsSL %1 -o install.sh\nbash install.sh --non-interactive")
+                             .arg(QLatin1String(kInstallShUrl));
         c.display = QStringLiteral("curl -fsSL %1 | bash").arg(QLatin1String(kInstallShUrl));
     }
     return c;
@@ -323,13 +378,15 @@ HermesSetup::InstallCommand HermesSetup::separateInstall(const Environment &env,
     // HOME is pointed at the separate root too, so the installer's launcher
     // (~/.local/bin/hermes), tool store and shell-profile edits land there
     // instead of in the user's real home.
-    c.posixScript = QStringLiteral("mkdir -p %1 && export HOME=%1 HERMES_HOME=%2 && "
-                                   "curl -fsSL %3 | bash -s -- --dir %4 --hermes-home %2")
-                        .arg(shellQuote(root), shellQuote(home), shellQuote(QLatin1String(kInstallShUrl)),
-                             shellQuote(dir));
+    c.posixScript = QStringLiteral("mkdir -p %1 && export HOME=%1 HERMES_HOME=%2 || exit 1\n").arg(shellQuote(root), shellQuote(home))
+                    + separateTargetGuard()
+                    + QStringLiteral("curl -fsSL %1 | bash -s -- --dir %2 --hermes-home %3")
+                          .arg(shellQuote(QLatin1String(kInstallShUrl)), shellQuote(dir), shellQuote(home));
     c.inAppScript = inAppInstallScript(
         QStringLiteral("mkdir -p %1 && export HOME=%1 HERMES_HOME=%2 || exit 1").arg(shellQuote(root), shellQuote(home)),
         QStringLiteral("--dir %1 --hermes-home %2 --non-interactive").arg(shellQuote(dir), shellQuote(home)));
+    c.inAppDisplay = QStringLiteral("HOME=%1 HERMES_HOME=%2 \\\n  bash install.sh --dir %3 --hermes-home %2 --non-interactive")
+                         .arg(shellQuote(root), shellQuote(home), shellQuote(dir));
     c.display = QStringLiteral("HOME=%1 HERMES_HOME=%2 \\\n  curl -fsSL %3 | bash -s -- --dir %4 --hermes-home %2")
                     .arg(shellQuote(root), shellQuote(home), QLatin1String(kInstallShUrl), shellQuote(dir));
     return c;

@@ -98,6 +98,7 @@ public:
         // official script to a temp file and runs it with --non-interactive,
         // so no stage waits on a terminal that isn't there. POSIX only.
         QString inAppScript;
+        QString inAppDisplay;     // what the user sees for the in-app run
         QStringList windowsArgv;  // program + args (Windows)
         QString hermesHome;       // where the install will write
     };

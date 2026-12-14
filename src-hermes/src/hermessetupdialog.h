@@ -64,6 +64,8 @@ public:
     void setInAppScriptOverride(const QString &script);
     // How often the dialog looks for the new hermes while a terminal install runs.
     void setPollInterval(int ms);
+    // Replaces the "Install Hermes?" confirmation (returns true to go ahead).
+    void setConfirmHandler(std::function<bool(const QString &title, const QString &text)> confirm);
 
     // Show the dialog when HermesSetup::shouldPrompt() says so. Returns the
     // dialog's outcome; *installedNow tells whether Hermes was just installed.
@@ -96,6 +98,9 @@ private:
     Option m_pendingInstall = Option::InstallOfficial;
     std::function<bool(const HermesSetup::InstallCommand &, QString *)> m_launcher;
     std::function<bool()> m_terminalAvailable;
+    std::function<bool(const QString &, const QString &)> m_confirm;
+    bool confirmInstall(const HermesSetup::InstallCommand &cmd, bool separate);
+    QString existingHermesAt(Option option) const;
     QString m_inAppOverride;
     InstallProcess *m_runner = nullptr;
     QTimer *m_poll = nullptr;

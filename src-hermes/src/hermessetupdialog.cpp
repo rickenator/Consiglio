@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollBar>
@@ -112,6 +113,14 @@ HermesSetupDialog::HermesSetupDialog(const HermesSetup::Environment &env, const 
     setMinimumWidth(th().px(600));
     m_launcher = [](const HermesSetup::InstallCommand &c, QString *err) { return HermesCli::openInstallerInTerminal(c, err); };
     m_terminalAvailable = []() { return HermesCli::terminalAvailable(); };
+    m_confirm = [this](const QString &title, const QString &text) {
+        QMessageBox box(QMessageBox::Question, title, text, QMessageBox::Cancel, this);
+        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        QPushButton *go = box.addButton(tr("Install"), QMessageBox::AcceptRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        return box.clickedButton() == go;
+    };
     m_runner = new InstallProcess(this);
     connect(m_runner, &InstallProcess::output, this, [this](const QString &text) {
         if (!m_log) return;
@@ -145,6 +154,39 @@ void HermesSetupDialog::setTerminalAvailable(bool available) {
 
 void HermesSetupDialog::setInAppScriptOverride(const QString &script) { m_inAppOverride = script; }
 void HermesSetupDialog::setPollInterval(int ms) { m_poll->setInterval(ms); }
+void HermesSetupDialog::setConfirmHandler(std::function<bool(const QString &, const QString &)> c) { m_confirm = std::move(c); }
+
+// What already exists where this install would write ("" = nothing): the
+// installer must never run over an existing Hermes.
+QString HermesSetupDialog::existingHermesAt(Option option) const {
+    if (option == Option::InstallSeparate) {
+        const QString root = separateRoot();
+        for (const QString &p : HermesSetup::separateExecutableCandidates(root, m_env.windows))
+            if (QFileInfo::exists(p)) return QDir::toNativeSeparators(p);
+        const QString home = HermesSetup::separateHermesHome(root);
+        for (const char *marker : {"config.yaml", "hermes-agent", ".env", "state.db"})
+            if (QFileInfo::exists(QDir(home).filePath(QString::fromLatin1(marker))))
+                return QDir::toNativeSeparators(QDir(home).filePath(QString::fromLatin1(marker)));
+        return {};
+    }
+    const auto d = HermesSetup::detect(m_env, 0);
+    if (d.executableFound()) return QDir::toNativeSeparators(d.executable);
+    if (d.dataExists) return d.dataDir;
+    return {};
+}
+
+bool HermesSetupDialog::confirmInstall(const HermesSetup::InstallCommand &cmd, bool separate) {
+    if (!m_confirm) return false;
+    const QString where = separate
+        ? tr("Everything goes under %1 (HOME and HERMES_HOME are pointed there).").arg(QDir::toNativeSeparators(separateRoot()))
+        : tr("It creates %1 (Hermes's data), a hermes launcher in %2, and may add that folder to your shell profile's PATH.")
+              .arg(QDir::toNativeSeparators(cmd.hermesHome.isEmpty() ? QDir(m_env.home).filePath(".hermes") : cmd.hermesHome),
+                   QDir::toNativeSeparators(QDir(m_env.home).filePath(".local/bin")));
+    return m_confirm(tr("Install Hermes Agent?"),
+                     tr("Consiglio checked: no Hermes is installed here, so nothing existing is replaced.\n\n"
+                        "This downloads and runs the official installer from hermes-agent.nousresearch.com. %1\n\n"
+                        "Continue?").arg(where));
+}
 bool HermesSetupDialog::installRunning() const { return m_runner && m_runner->isRunning(); }
 QString HermesSetupDialog::statusText() const { return m_status && !m_status->isHidden() ? m_status->text() : QString(); }
 QString HermesSetupDialog::logText() const { return m_log ? m_log->toPlainText() : QString(); }
@@ -266,20 +308,9 @@ void HermesSetupDialog::build() {
         });
         connect(m_rootPath, &QLineEdit::textChanged, this, [this]() { updateState(); });
     }
-    if (!sandboxed() && !d.executableFound() && d.dataExists) {
-        addOption(Option::InstallIntoExistingData, tr("Run the official installer with my existing data"),
-                  tr("The installer will use, and may update, the Hermes data folder shown above."));
-        auto *consentRow = new QWidget(choices);
-        auto *crl = new QHBoxLayout(consentRow);
-        crl->setContentsMargins(t.px(26), 0, 0, 0);
-        m_consent = new QCheckBox(tr("I understand the installer will write into this data folder"), consentRow);
-        m_consent->setObjectName(QStringLiteral("setupConsent"));
-        crl->addWidget(m_consent, 1);
-        ui::describe(m_consent, tr("Allow writing into the existing Hermes folder"),
-                     tr("Required before the installer may touch %1").arg(d.dataDir));
-        cl->addWidget(consentRow);
-        connect(m_consent, &QCheckBox::toggled, this, [this]() { updateState(); });
-    }
+    // Hermes data without an executable is still an existing Hermes: it is
+    // never installed over (no "install into my data" option). The user can
+    // point Consiglio at a hermes, or install a separate copy elsewhere.
     l->addWidget(choices);
 
     // What will happen.
@@ -304,9 +335,11 @@ void HermesSetupDialog::build() {
     m_log->setReadOnly(true);
     m_log->setAccessibleName(tr("Installer output"));
     m_log->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    QFont mono(QStringLiteral("monospace"));
+    QFont mono = QApplication::font();
+    mono.setFamily(QStringLiteral("monospace"));
     mono.setStyleHint(QFont::Monospace);
-    mono.setPointSizeF(QApplication::font().pointSizeF() * 0.9);
+    if (mono.pointSizeF() > 0) mono.setPointSizeF(mono.pointSizeF() * 0.9);
+    else if (mono.pixelSize() > 0) mono.setPixelSize(qMax(9, qRound(mono.pixelSize() * 0.9)));
     m_log->setFont(mono);
     m_log->setMinimumHeight(t.px(180));
     m_log->setVisible(false);
@@ -316,7 +349,8 @@ void HermesSetupDialog::build() {
     m_skip = buttons->addButton(tr("Skip for now"), QDialogButtonBox::RejectRole);
     ui::describe(m_skip, tr("Skip for now"),
                  tr("Don't set anything up now. Consiglio asks again next time while no hermes is found"));
-    m_cancel = buttons->addButton(tr("Cancel install"), QDialogButtonBox::ActionRole);
+    // Outside the button box: QDialogButtonBox re-shows hidden buttons.
+    m_cancel = new QPushButton(tr("Cancel install"), this);
     m_cancel->setObjectName(QStringLiteral("setupCancel"));
     ui::describe(m_cancel, tr("Cancel install"), tr("Stop the installer"));
     m_cancel->setVisible(false);
@@ -326,7 +360,12 @@ void HermesSetupDialog::build() {
     m_skip->setObjectName(QStringLiteral("setupSkip"));
     m_continue->setDefault(true);
     ui::describe(m_continue, tr("Continue"), tr("Use the selected option"));
-    l->addWidget(buttons);
+    auto *buttonRow = new QHBoxLayout();
+    buttonRow->setContentsMargins(0, 0, 0, 0);
+    buttonRow->addStretch(1);
+    buttonRow->addWidget(m_cancel);
+    buttonRow->addWidget(buttons);
+    l->addLayout(buttonRow);
     connect(m_continue, &QPushButton::clicked, this, &HermesSetupDialog::onContinue);
     connect(m_skip, &QPushButton::clicked, this, &HermesSetupDialog::onSkip);
     connect(m_cancel, &QPushButton::clicked, this, &HermesSetupDialog::cancelInstall);
@@ -421,13 +460,16 @@ void HermesSetupDialog::updateState() {
             || (!sandboxed() && (isInside(m_detection.dataDir, root) || isInside(root, m_detection.dataDir)))
             || QDir::cleanPath(root) == QDir::cleanPath(m_env.home);
         ok = HermesSetup::separateInstallSupported(m_env) && !clash;
+        const auto c = HermesSetup::separateInstall(m_env, root);
         preview = clash ? tr("Choose a folder that isn't your home folder and doesn't contain or sit inside %1.").arg(m_detection.dataDir)
-                        : HermesSetup::separateInstall(m_env, root).display;
+                        : (!m_terminalAvailable() && !c.inAppDisplay.isEmpty() ? c.inAppDisplay : c.display);
         break;
     }
-    case Option::InstallOfficial:
-        preview = HermesSetup::officialInstall(m_env).display;
+    case Option::InstallOfficial: {
+        const auto c = HermesSetup::officialInstall(m_env);
+        preview = !m_terminalAvailable() && !c.inAppDisplay.isEmpty() ? c.inAppDisplay : c.display;
         break;
+    }
     case Option::InstallIntoExistingData:
         ok = m_consent && m_consent->isChecked();
         preview = HermesSetup::officialInstall(m_env).display;
@@ -484,7 +526,9 @@ void HermesSetupDialog::startInAppInstall(const HermesSetup::InstallCommand &cmd
     setInstalling(true);
     setStatus(tr("Installing Hermes Agent. This takes a few minutes; the installer's output is below."));
     const QString script = m_inAppOverride.isEmpty() ? cmd.inAppScript : m_inAppOverride;
-    m_log->appendPlainText(QStringLiteral("$ %1\n").arg(cmd.display.isEmpty() ? script : cmd.display));
+    m_log->appendPlainText(tr("Running the official Hermes installer without a terminal (steps that would ask "
+                              "questions are skipped):"));
+    m_log->appendPlainText(QStringLiteral("$ %1\n").arg(m_inAppOverride.isEmpty() ? cmd.inAppDisplay : script));
     m_runner->start(script);
 }
 
@@ -509,7 +553,12 @@ void HermesSetupDialog::onInAppFinished(int code, bool cancelled, const QString 
     m_installerStarted = false;
     updateState();
     m_continue->setText(tr("Try again"));
+    // The script's own diagnosis (missing curl/git, no network) wins.
+    QString hint;
+    for (const QString &line : logText().split(QLatin1Char('\n')))
+        if (line.startsWith(QLatin1String("consiglio-hint: "))) hint = line.mid(16).trimmed();
     if (!error.isEmpty()) setStatus(error, true);
+    else if (!hint.isEmpty()) setStatus(hint, true);
     else if (code == 0)
         setStatus(tr("The installer finished, but no hermes executable turned up in the usual places. "
                      "Check the output above, or point Consiglio at hermes with “Use a different hermes executable”."), true);
@@ -568,15 +617,31 @@ void HermesSetupDialog::onContinue() {
         accept();
         return;
     case Option::InstallSeparate:
+    case Option::InstallOfficial: {
+        // Look again right before installing: something may have appeared
+        // since the dialog opened, and nothing existing is ever installed over.
+        const QString existing = existingHermesAt(o);
+        if (!existing.isEmpty()) {
+            setStatus(tr("A Hermes is already there (%1). Consiglio never installs over an existing Hermes — "
+                         "use it as it is, or choose another folder.").arg(existing), true);
+            if (o == Option::InstallOfficial) {
+                m_detection = HermesSetup::detect(m_env, 3000);
+                rebuildDetails();
+            }
+            return;
+        }
+        const auto cmd = o == Option::InstallSeparate ? HermesSetup::separateInstall(m_env, separateRoot())
+                                                      : HermesSetup::officialInstall(m_env);
+        if (!confirmInstall(cmd, o == Option::InstallSeparate)) {
+            setStatus(tr("Nothing was installed."));
+            return;
+        }
         m_pendingInstall = o;
-        startInstaller(HermesSetup::separateInstall(m_env, separateRoot()));
+        startInstaller(cmd);
         return;
-    case Option::InstallOfficial:
+    }
     case Option::InstallIntoExistingData:
-        if (o == Option::InstallIntoExistingData && !(m_consent && m_consent->isChecked())) return;
-        m_pendingInstall = o;
-        startInstaller(HermesSetup::officialInstall(m_env));
-        return;
+        return;   // never offered: an existing Hermes is not installed over
     }
 }
 
