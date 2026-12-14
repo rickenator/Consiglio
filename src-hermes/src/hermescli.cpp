@@ -113,9 +113,14 @@ QStringList HermesCli::terminalCommandForScript(const QString &command) {
 #else
     struct Term { const char *bin; QStringList prefix; };
     const QList<Term> terms = {
-        {"x-terminal-emulator", {"-e"}}, {"gnome-terminal", {"--"}}, {"konsole", {"-e"}},
-        {"xfce4-terminal", {"-x"}}, {"kitty", {}}, {"alacritty", {"-e"}}, {"wezterm", {"start", "--"}},
-        {"foot", {}}, {"tilix", {"-e"}}, {"xterm", {"-e"}},
+        // The desktop's default first (Debian alternatives, then the
+        // freedesktop default-terminal launcher), then known terminals —
+        // Ptyxis and GNOME Console are the defaults on current Fedora/GNOME.
+        {"x-terminal-emulator", {"-e"}}, {"xdg-terminal-exec", {}}, {"ptyxis", {"--"}}, {"kgx", {"--"}},
+        {"gnome-terminal", {"--"}}, {"konsole", {"-e"}}, {"xfce4-terminal", {"-x"}}, {"mate-terminal", {"-x"}},
+        {"lxterminal", {"-e"}}, {"qterminal", {"-e"}}, {"terminator", {"-x"}}, {"ghostty", {"-e"}},
+        {"kitty", {}}, {"alacritty", {"-e"}}, {"wezterm", {"start", "--"}}, {"foot", {}}, {"tilix", {"-e"}},
+        {"xterm", {"-e"}},
     };
     QStringList candidates;
     const QString preferred = qEnvironmentVariable("TERMINAL");
@@ -238,6 +243,18 @@ QList<HermesCli::ConfigSection> HermesCli::parseConfigShow(const QString &raw) {
     return sections;
 }
 
+QString HermesCli::installerTerminalScript(const HermesSetup::InstallCommand &command) {
+    if (command.statusFile.isEmpty()) return command.posixScript;
+    // Report how the installer ended: its exit code, or 129 when the terminal
+    // window is closed mid-install. The dialog watches this file instead of
+    // guessing from whether a hermes binary has appeared yet.
+    const QString f = HermesSetup::shellQuote(command.statusFile);
+    return QStringLiteral("trap 'echo 129 > %1; exit 129' HUP INT TERM; "
+                          "CONSIGLIO_HINT_FILE=%2 sh -c %3; s=$?; echo $s > %1; (exit $s)")
+        .arg(f, HermesSetup::shellQuote(command.statusFile + QStringLiteral(".hint")),
+             HermesSetup::shellQuote(command.posixScript));
+}
+
 bool HermesCli::openInstallerInTerminal(const HermesSetup::InstallCommand &command, QString *error) {
 #if defined(Q_OS_WIN)
     if (command.windowsArgv.isEmpty()) {
@@ -251,7 +268,7 @@ bool HermesCli::openInstallerInTerminal(const HermesSetup::InstallCommand &comma
     }
     return true;
 #else
-    const QStringList cmd = terminalCommandForScript(command.posixScript);
+    const QStringList cmd = terminalCommandForScript(installerTerminalScript(command));
     if (cmd.isEmpty()) {
         if (error) *error = QObject::tr("No terminal emulator was found. Run this in a terminal instead:\n\n%1").arg(command.display);
         return false;
