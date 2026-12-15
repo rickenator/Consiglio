@@ -47,6 +47,11 @@ QString backupName(const QDateTime &when);
 // Copy config.yaml to a new timestamped backup beside it. Returns the backup
 // path; "" with no error when there is no config.yaml to back up yet.
 QString backupNow(QString *error);
+// Back up everything an update or upgrade could replace in ~/.hermes:
+// config.yaml and .env (when present), under consiglio-backups with one
+// timestamp. `backedUp` receives the file names actually copied. Returns the
+// config backup path (or "" if only .env existed); sets `error` on failure.
+QString backupForUpdate(QStringList *backedUp, QString *error);
 // <HERMES_HOME>/consiglio-backups: Consiglio's own copies, never pruned.
 QString backupsDir();
 // Newest first.

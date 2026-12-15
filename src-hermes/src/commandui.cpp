@@ -925,10 +925,10 @@ void CommandHostDialog::buildCompressForm() {
     m_body->setReadOnly(true);
     m_body->setVisible(false);
     m_body->setMinimumHeight(t.px(140));
+    m_body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     ui::describe(m_body, tr("Compression preview"), tr("Preview output from Hermes"));
     layout->addWidget(m_body, 1);
-    layout->addStretch(1);
 }
 
 void CommandHostDialog::buildBranchForm() {
@@ -1306,7 +1306,30 @@ void CommandHostDialog::setBodyText(const QString &text) {
         ui::renderMarkdown(m_body, text);
     else
         m_body->setPlainText(text);
+    const bool wasHidden = m_body->isHidden();
     m_body->setVisible(true);
+    // A form whose report area was hidden (the compress preview) needs the
+    // dialog to grow so the full report shows above the footer; shrink it
+    // back only if the preview shrinks.
+    if (wasHidden || m_plan.name == QLatin1String("compress")) {
+        if (QWidget *w = window(); w && w->isVisible()) {
+            ui::refit(w);
+            // When the screen is short (offscreen tests, high interface scale)
+            // refit caps the dialog height to the screen; let the report area
+            // shrink and scroll instead of overlapping the footer.
+            if (QLayout *l = w->layout()) {
+                const int floor = m_body->fontMetrics().lineSpacing() * 3 + 12;
+                for (int i = 0; i < 8; ++i) {
+                    l->invalidate();
+                    l->activate();
+                    const int excess = l->minimumSize().height() - w->height();
+                    if (excess <= 0 || m_body->minimumHeight() <= floor) break;
+                    m_body->setMinimumHeight(qMax(floor, m_body->minimumHeight() - excess));
+                    ui::refit(w);
+                }
+            }
+        }
+    }
 }
 
 QString CommandHostDialog::bodyText() const {

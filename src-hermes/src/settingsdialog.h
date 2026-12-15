@@ -72,13 +72,16 @@ private:
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
     void refreshAgent();
+    // Detect the existing Hermes environment, confirm (Cancel default), back
+    // up config.yaml/.env, then run `hermes update --yes`.
+    void confirmAndUpdateHermes();
     // Re-apply px()-based widths/sizes when the interface scale changes live.
     void restyle();
     void testConnection();
     void refreshLocalModel();
     void runLocalModelAction(const QString &action);
     void runToOutput(const QString &title, const QStringList &args, int timeoutMs = 120000,
-                     std::function<void(int)> after = {});
+                     std::function<void(int)> after = {}, const QString &note = QString());
     void renderConfig(const QString &output);
     void openTerminal(const QStringList &args);
     // Hermes's own wizard in a terminal: confirm + back up config.yaml first.
@@ -129,6 +132,7 @@ private:
     ui::StatusDot *m_agentDot = nullptr;
     QLabel *m_agentStatus = nullptr;
     QLabel *m_agentDetail = nullptr;
+    QString m_agentError;
     QWidget *m_capsRow = nullptr;
     QLabel *m_resolved = nullptr;
     QLineEdit *m_override = nullptr;

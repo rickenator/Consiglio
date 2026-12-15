@@ -76,6 +76,9 @@ def cli(args):
     if args[:2] == ["update", "--check"]:
         print("Up to date with the latest release (stable v%s (fake))" % VERSION)
         return 0
+    if args[:1] == ["update"]:
+        print("Updated Hermes Agent (fake, v%s)" % VERSION)
+        return 0
     if args[:2] == ["config", "path"]:
         print(CONFIG_FILE or "(no config file)")
         return 0

@@ -188,6 +188,42 @@ QString backupNow(QString *error) {
     return dst;
 }
 
+QString backupForUpdate(QStringList *backedUp, QString *error) {
+    if (backedUp) backedUp->clear();
+    const QString home = hermesHome();
+    const QString cfg = QDir(home).filePath(QStringLiteral("config.yaml"));
+    const QString env = QDir(home).filePath(QStringLiteral(".env"));
+    const bool hasCfg = QFileInfo::exists(cfg);
+    const bool hasEnv = QFileInfo::exists(env);
+    if (!hasCfg && !hasEnv) return QString();
+    if (!QDir().mkpath(backupsDir())) {
+        if (error) *error = QObject::tr("Couldn't create the backups folder %1").arg(backupsDir());
+        return QString();
+    }
+    const QDir dir(backupsDir());
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const QString base = QLatin1String(kBackupTag) + stamp;
+    QString tag = base;
+    for (int n = 2; dir.exists(QStringLiteral("config.yaml") + tag)
+                    || dir.exists(QStringLiteral(".env") + tag); ++n)
+        tag = base + QLatin1Char('-') + QString::number(n);
+    QString cfgBackup;
+    if (hasCfg) {
+        cfgBackup = dir.filePath(QStringLiteral("config.yaml") + tag);
+        if (!copyFile(cfg, cfgBackup, error)) return QString();
+        if (backedUp) *backedUp << QStringLiteral("config.yaml");
+    }
+    if (hasEnv) {
+        const QString envBackup = dir.filePath(QStringLiteral(".env") + tag);
+        if (!copyFile(env, envBackup, error)) {
+            if (!cfgBackup.isEmpty()) QFile::remove(cfgBackup);
+            return QString();
+        }
+        if (backedUp) *backedUp << QStringLiteral(".env");
+    }
+    return cfgBackup;
+}
+
 QList<Backup> backups() {
     QList<Backup> list;
     static const QRegularExpression re(QStringLiteral("^config\\.yaml\\.consiglio-bak-(\\d{8}-\\d{6})(?:-\\d+)?$"));
