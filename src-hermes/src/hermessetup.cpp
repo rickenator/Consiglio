@@ -367,6 +367,12 @@ QProcessEnvironment HermesSetup::processEnvironment(QProcessEnvironment base) {
         for (const QString &name : QSettings().value(kExcludedKeysKey).toStringList())
             if (!name.isEmpty()) base.remove(name);
     }
+    // Sandbox: Hermes children get their own HOME inside the sandbox too, so
+    // anything Hermes itself writes to ~/.local/bin or ~/.config (its launcher
+    // shims) stays inside the throwaway folder instead of the real home.
+    const QString sandboxRoot = qEnvironmentVariable("CONSIGLIO_SANDBOX").trimmed();
+    if (!sandboxRoot.isEmpty() && QDir::isAbsolutePath(sandboxRoot))
+        base.insert(QStringLiteral("HOME"), sandboxRoot);
     return base;
 }
 

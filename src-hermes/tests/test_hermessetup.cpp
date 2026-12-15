@@ -932,6 +932,17 @@ private slots:
         qunsetenv("CONSIGLIO_TEST_STRIP_API_KEY");
     }
 
+    // Sandbox: Hermes processes must see a HOME inside the sandbox, otherwise
+    // Hermes's own launcher shims land in the real ~/.local/bin.
+    void sandboxHermesGetsHomeInsideTheSandbox() {
+        const QByteArray saved = qgetenv("CONSIGLIO_SANDBOX");
+        const QString root = QDir(m_root->path()).filePath("sb-root");
+        qputenv("CONSIGLIO_SANDBOX", root.toUtf8());
+        QCOMPARE(HermesSetup::processEnvironment().value(QStringLiteral("HOME")), root);
+        if (saved.isEmpty()) qunsetenv("CONSIGLIO_SANDBOX");
+        else qputenv("CONSIGLIO_SANDBOX", saved);
+    }
+
     void separateCopyTerminalLaunchKeepsItsHermesHome() {
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
         QSKIP("Uses $TERMINAL (Linux terminal discovery)");
