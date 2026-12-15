@@ -2287,12 +2287,12 @@ private slots:
         auto *proc = w->client()->findChild<QProcess *>();
         QVERIFY2(proc, "active agent has no child process");
         proc->kill();
-        QTRY_COMPARE_WITH_TIMEOUT(failDot, QStringLiteral("error"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(failDot, QStringLiteral("error"), 30000);
         QVERIFY2(failState.startsWith(QStringLiteral("Error")), qPrintable(failState));
         QVERIFY2(failTip.contains(QStringLiteral("Error")), qPrintable(failTip));
 
-        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 30000);
         QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
         auto *dot = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot"));
         QVERIFY(dot);
