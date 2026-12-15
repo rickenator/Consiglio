@@ -1507,19 +1507,29 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     });
     connect(c, &AcpClient::thoughtChunk, this, [this, tab, alive, active](const QString &text) {
         if (!alive()) return;
-        if (tab->chat && tab->chat->isRestoringReplay()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) {
+            // A fresh thought starts a new replayed assistant message.
+            tab->chat->appendRestoreReplayBoundary();
+            return;
+        }
         if (active()) onThoughtChunk(text);
         else if (tab->chat) tab->chat->appendThoughtChunk(text);
     });
     connect(c, &AcpClient::toolCallStarted, this, [this, tab, alive, active](const QString &id, const QString &title, const QString &kind) {
         if (!alive()) return;
-        if (tab->chat && tab->chat->isRestoringReplay()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) {
+            tab->chat->appendRestoreReplayBoundary();
+            return;
+        }
         if (active()) onToolCallStarted(id, title, kind);
         else onTabToolCallStarted(tab, id, title, kind);
     });
     connect(c, &AcpClient::toolCallUpdated, this, [this, tab, alive, active](const QString &id, const QString &status, const QString &output) {
         if (!alive()) return;
-        if (tab->chat && tab->chat->isRestoringReplay()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) {
+            tab->chat->appendRestoreReplayBoundary();
+            return;
+        }
         if (active()) onToolCallUpdated(id, status, output);
         else if (tab->chat) tab->chat->updateToolCall(id, status, output);
     });
@@ -1744,6 +1754,7 @@ void MainWindow::onTabReady(const std::shared_ptr<Tab> &tab) {
     SessionMetrics::instance().beginSession(tab->client->sessionId());
     if (tab->chat) {
         tab->chat->hideBanner();
+        tab->chat->finishRestoreReplay();
         tab->chat->setComposerEnabled(true, tr("Message Hermes…   / for commands"));
     }
     if (!tab->client->isRemote()
@@ -3560,6 +3571,7 @@ void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
 
 void MainWindow::onReady() {
     m_opening = false;
+    if (m_chat) m_chat->finishRestoreReplay();
     if (auto *t = activeTab()) {
         if (t->restoring && !t->resumeTitle.isEmpty()) {
             m_sessionTitle = t->resumeTitle;

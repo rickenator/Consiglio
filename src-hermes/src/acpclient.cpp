@@ -382,7 +382,12 @@ bool AcpClient::openSession(const QString &sessionId, const QString &cwd, bool r
     m_openingRestore = restoring;
     m_openedExisting = true;
     m_sessionCwd = cwd;
-    if (restoring) emit sessionRestoreStarted(sessionId);
+    // session/resume and session/load stream the saved transcript back as
+    // session/update notifications before answering. That is true for every
+    // resume (startup/rail reopen as well as reconnect), so collect the replay
+    // every time instead of letting it append onto the transcript as live
+    // chunks (and dropping user_message_chunk turns).
+    emit sessionRestoreStarted(sessionId);
     return sendRequest(m_nextReqId++, method, params, kind);
 }
 

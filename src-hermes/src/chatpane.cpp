@@ -1353,12 +1353,17 @@ void ChatPane::appendRestoreReplayAgentChunk(const QString &text) {
     m_replayAgent += text;
 }
 
-void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
+void ChatPane::appendRestoreReplayBoundary() {
     if (!m_replayActive) return;
     if (!m_replayAgent.isEmpty()) {
         m_replayMessages.append(ReplayMessage{false, m_replayAgent});
         m_replayAgent.clear();
     }
+}
+
+void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
+    if (!m_replayActive) return;
+    appendRestoreReplayBoundary();
     if (!m_replayMessages.isEmpty() && m_replayMessages.last().user)
         m_replayMessages.last().text += text;
     else

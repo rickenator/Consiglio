@@ -189,6 +189,9 @@ public slots:
     bool isRestoringReplay() const { return m_replayActive; }
     void beginRestoreReplay();
     void appendRestoreReplayAgentChunk(const QString &text);
+    // End the current replayed assistant message without starting a user turn
+    // (e.g. a thought or tool call separates two assistant history rows).
+    void appendRestoreReplayBoundary();
     void appendRestoreReplayUserChunk(const QString &text);
     void finishRestoreReplay();
     void cancelRestoreReplay();
