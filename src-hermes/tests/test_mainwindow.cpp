@@ -1865,6 +1865,199 @@ private slots:
         QCOMPARE(combo->itemData(xh).toString(), QStringLiteral("xhigh"));
     }
 
+    // #134: steering while idle must not send a hidden prompt (or start a new
+    // session); the dialog resolves promptly and explains there is no turn.
+    void steerWhileIdleExplainsAndSendsNothing() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        const int sessionsBefore = logged(QStringLiteral("session/new")).size();
+        QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("steer")));
+        auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        host->setTextArgument(QStringLiteral("use the other branch"));
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 3000);
+        QCOMPARE(host->result(), int(QDialog::Accepted));
+        QVERIFY2(chatText(w.data()).contains(QStringLiteral("No active turn to steer")),
+                 qPrintable(chatText(w.data())));
+        for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray()) {
+                const QString text = b.toObject().value("text").toString();
+                QVERIFY2(!text.startsWith(QStringLiteral("/steer")), qPrintable(text));
+            }
+        }
+        QCOMPARE(logged(QStringLiteral("session/new")).size(), sessionsBefore);
+    }
+
+    // #134: while a turn is running, /steer is dispatched immediately (not
+    // queued behind the turn where Hermes would treat it as idle).
+    void steerWhileBusyReachesActiveTurn() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("slow"));
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isBusy(), 5000);
+        QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("steer")));
+        auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        host->setTextArgument(QStringLiteral("avoid deleting the cache"));
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 5000);
+        QCOMPARE(host->result(), int(QDialog::Accepted));
+        bool sentSteer = false;
+        for (const auto &o : logged(QStringLiteral("session/prompt")))
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                if (b.toObject().value("text").toString() == QStringLiteral("/steer avoid deleting the cache"))
+                    sentSteer = true;
+        QVERIFY2(sentSteer, "busy steer did not reach the active turn");
+        w->client()->cancelTurn();
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+    }
+
+    // #135: /undo removes the undone exchange from the visible transcript and
+    // a following /retry matches the server state; cancel changes nothing.
+    void undoUpdatesTranscriptAndRetryMatchesServer() {
+        writeWrapper(QStringLiteral("FAKE_ACP_HAS_HISTORY=1"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Hello, world!")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        emit w->chat()->promptSubmitted(QStringLiteral("second message"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("echo:second message@")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        QVERIFY(chatText(w.data()).contains(QStringLiteral("echo:second message@")));
+
+        // Cancelling the dialog leaves the transcript untouched.
+        const QString beforeCancel = chatText(w.data());
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("undo")));
+            auto *h = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(h);
+            h->show();
+            w->wireCommandDialog(h);
+            QTest::keyClick(h, Qt::Key_Escape);
+            QTRY_VERIFY(!h->isVisible());
+        }
+        QCOMPARE(chatText(w.data()), beforeCancel);
+
+        // Applying /undo drops the last exchange from the transcript.
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("undo")));
+            auto *h = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(h);
+            h->show();
+            w->wireCommandDialog(h);
+            QTest::mouseClick(h->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!h->isVisible(), 10000);
+            QCOMPARE(h->result(), int(QDialog::Accepted));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!chatText(w.data()).contains(QStringLiteral("second message")), 3000);
+        QVERIFY(chatText(w.data()).contains(QStringLiteral("Hello, world!")));
+
+        // Retry now acts on the remaining exchange and appends its new reply.
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("retry")));
+            auto *h = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(h);
+            h->show();
+            w->wireCommandDialog(h);
+            QTest::mouseClick(h->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!h->isVisible(), 10000);
+            QCOMPARE(h->result(), int(QDialog::Accepted));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Hello again!")), 3000);
+        QVERIFY(chatText(w.data()).contains(QStringLiteral("Hello, world!")));
+
+        // A normal prompt after undo/retry still works.
+        emit w->chat()->promptSubmitted(QStringLiteral("after undo"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("echo:after undo@")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+    }
+
+    // #136: Retry Last Message visibly adds the retried reply while keeping the
+    // original exchange in the thread.
+    void retryAddsVisibleExchangeToTranscript() {
+        writeWrapper(QStringLiteral("FAKE_ACP_HAS_HISTORY=1"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Hello, world!")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("retry")));
+        auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 10000);
+        QCOMPARE(host->result(), int(QDialog::Accepted));
+        const QString text = chatText(w.data());
+        QVERIFY2(text.contains(QStringLiteral("Hello, world!")), qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("Hello again!")), qPrintable(text));
+        QVERIFY2(text.contains(QStringLiteral("Retried the last message.")), qPrintable(text));
+        QVERIFY(!w->client()->isBusy());
+    }
+
+    // #137: applying /compress shows the quiet result in the transcript;
+    // preview-only still stays in the dialog, unchanged.
+    void compressApplySurfacesResult() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        {
+            QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("compress")));
+            auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+            QVERIFY(host);
+            host->show();
+            w->wireCommandDialog(host);
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 10000);
+            QCOMPARE(host->result(), int(QDialog::Accepted));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Context compressed")), 3000);
+        {
+            QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("compress")));
+            auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+            QVERIFY(host);
+            host->setCompressPreviewOnly(true);
+            host->show();
+            w->wireCommandDialog(host);
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(host->bodyText().contains(QStringLiteral("Compression preview")), 10000);
+            QVERIFY(host->isVisible());
+            QVERIFY(!host->isApplying());
+            host->reject();
+        }
+    }
+
+    // #116: saving /approvals from a not-yet-started new session starts the
+    // session and applies the mode instead of failing inline.
+    void approvalsSavesFromNewSession() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isConnected() && !w->client()->isReady(), 10000);
+        QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("approvals")));
+        auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        QCOMPARE(host->pickerCount(), 3);
+        host->setSelectedValue(QStringLiteral("off"));
+        QVERIFY(host->saveButton()->isEnabled());
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 10000);
+        QCOMPARE(host->result(), int(QDialog::Accepted));
+        QVERIFY(host->errorText().isEmpty());
+        bool sentOff = false;
+        for (const auto &o : logged(QStringLiteral("session/prompt")))
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                if (b.toObject().value("text").toString() == QStringLiteral("/approvals off"))
+                    sentOff = true;
+        QVERIFY2(sentOff, "Save from a new session did not apply /approvals off");
+    }
+
     // #126: the toolbar model picker keeps the full model+provider text in
     // tooltip/accessible name and is wide enough to be readable.
     void modelPickerKeepsFullIdentityReadable() {

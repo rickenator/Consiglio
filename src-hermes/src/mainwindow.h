@@ -432,6 +432,9 @@ private:
     QSet<int> m_discoveryQuietTokens;
     bool m_pendingKeepOpen = false;
     bool m_pendingReseedAfter = true;
+    // A quiet apply saved before the new session was ready (e.g. /approvals
+    // from a not-yet-started session); sent once session/new answers.
+    bool m_waitingSessionForCommand = false;
     enum class CommandUiWait { None, Seed, Apply, Persist } m_commandUiWait = CommandUiWait::None;
 
     struct RestoreEntry { QString id, cwd, title; };

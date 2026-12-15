@@ -270,6 +270,9 @@ public:
     void endApply(bool ok, const QString &error = QString());
     void releaseApply();
     bool isApplying() const { return m_applying; }
+    // Esc, Cancel and the titlebar X must always dismiss the dialog, even
+    // while a command is applying; pending results are then ignored.
+    void reject() override;
 
     // Test helpers.
     QListWidget *pickerList() const { return m_list; }

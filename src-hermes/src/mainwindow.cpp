@@ -2632,6 +2632,19 @@ void MainWindow::wireCommandDialog(CommandHostDialog *host) {
     connect(host, &CommandHostDialog::applyRequested, this,
             [this, host](const CommandApplyRequest &req) { applyCommandHost(host, req); });
     connect(host, &CommandHostDialog::refreshRequested, this, [this, host]() { seedCommandHost(host); });
+    // Closing the dialog (Save, Cancel, Esc or the titlebar X) drops any
+    // pending apply state so a late quiet result can never resurrect it.
+    connect(host, &QDialog::finished, this, [this, host](int) {
+        if (m_commandUi != host) return;
+        m_commandUi.clear();
+        m_commandUiWait = CommandUiWait::None;
+        m_commandUiQuietTokens.clear();
+        m_pendingQuietLines.clear();
+        m_pendingConfigId.clear();
+        m_pendingPersistLine.clear();
+        m_pendingKeepOpen = false;
+        m_waitingSessionForCommand = false;
+    });
     seedCommandHost(host);
 }
 
@@ -2680,6 +2693,19 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     if (!dialog) return;
     dialog->beginApply();
     m_commandUi = dialog;
+    if (request.method == CommandApply::QuietCommand
+        && dialog->plan().name == QLatin1String("steer")) {
+        // /steer only makes sense during a live turn. Idle Hermes rewrites it
+        // into a hidden plain prompt (new turn, tools, new internal session),
+        // so never send it unless a turn is actually running.
+        if (!m_busy && !(m_client && m_client->isBusy())) {
+            const QString msg = tr("No active turn to steer.");
+            if (m_chat) m_chat->appendNotice(msg, ChatBlock::Warning);
+            showToast(msg, 5000);
+            dialog->endApply(true);
+            return;
+        }
+    }
     if (request.method == CommandApply::NewSession) {
         startNewSession();
         dialog->endApply(true);
@@ -2783,8 +2809,40 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     }
     QStringList lines = request.quietLines;
     if (lines.isEmpty() && !request.quietLine.isEmpty()) lines << request.quietLine;
-    int applyToken = 0;
-    if (!m_client->isReady() || lines.isEmpty() || !(applyToken = m_client->runQuietCommand(lines.first()))) {
+    const bool steerApply = dialog->plan().name == QLatin1String("steer");
+    if (lines.isEmpty()) {
+        dialog->endApply(false, tr("Couldn't apply that change right now."));
+        m_commandUiWait = CommandUiWait::None;
+        m_pendingQuietLines.clear();
+        m_pendingKeepOpen = false;
+        return;
+    }
+    if (!m_client->isReady()) {
+        // A persistent command like /approvals can be saved before session/new
+        // has answered; start/wait for the session, then send it there.
+        if (dialog->plan().name == QLatin1String("approvals") && m_client->isConnected()) {
+            m_pendingQuietLines = lines;
+            m_pendingKeepOpen = request.keepOpen;
+            m_pendingReseedAfter = request.reseedAfter;
+            m_pendingPersistLine = request.persistLine;
+            m_commandUiWait = CommandUiWait::Apply;
+            m_waitingSessionForCommand = true;
+            dialog->setBusy(true);
+            if (!m_opening) startSession(cwd());
+            if (m_opening) return;
+            m_waitingSessionForCommand = false;
+            m_commandUiWait = CommandUiWait::None;
+            m_pendingQuietLines.clear();
+        }
+        dialog->endApply(false, tr("Couldn't apply that change right now."));
+        m_commandUiWait = CommandUiWait::None;
+        m_pendingQuietLines.clear();
+        m_pendingKeepOpen = false;
+        return;
+    }
+    int applyToken = steerApply ? m_client->runSteerCommand(lines.first())
+                                : m_client->runQuietCommand(lines.first());
+    if (!applyToken) {
         dialog->endApply(false, tr("Couldn't apply that change right now."));
         m_commandUiWait = CommandUiWait::None;
         m_pendingQuietLines.clear();
@@ -3067,6 +3125,27 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         m_commandUiWait = CommandUiWait::None;
         dialog->endApply(false, failure.isEmpty() ? tr("Hermes couldn't run that command.") : failure);
         return;
+    }
+    const QString appliedName = commandName(command);
+    if (appliedName == QLatin1String("undo") && m_chat) {
+        static const QRegularExpression undoRe(QStringLiteral("^/undo(?:\\s+(\\d+))?"),
+                                               QRegularExpression::CaseInsensitiveOption);
+        const auto m = undoRe.match(command.trimmed());
+        const int n = (m.hasMatch() && !m.captured(1).isEmpty()) ? qMax(1, m.captured(1).toInt()) : 1;
+        m_chat->undoExchanges(n);
+    } else if (appliedName == QLatin1String("retry") && m_chat) {
+        const QString reply = output.trimmed();
+        m_chat->appendNotice(tr("Retried the last message."), ChatBlock::Info);
+        if (!reply.isEmpty()) m_chat->appendAgentReply(reply);
+        if (!m_busy) m_chat->setBusy(false);
+    } else if (appliedName == QLatin1String("compress") && m_chat) {
+        const QString result = output.trimmed().isEmpty() ? tr("Context compressed.") : output.trimmed();
+        m_chat->appendNotice(result, ChatBlock::Success);
+        if (!m_busy) m_chat->setBusy(false);
+    } else if (appliedName == QLatin1String("steer") && m_chat) {
+        const QString result = output.trimmed().isEmpty()
+            ? tr("Guidance sent to the active turn.") : output.trimmed();
+        m_chat->appendNotice(result, ChatBlock::Info);
     }
     ingest(command, output);
     if (runNextQuiet(CommandUiWait::Apply)) return;
@@ -3445,6 +3524,24 @@ void MainWindow::onReady() {
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
     if (auto t = activeTabShared()) applyRememberedConfig(t);
+    if (m_waitingSessionForCommand) {
+        m_waitingSessionForCommand = false;
+        if (m_commandUi && m_commandUiWait == CommandUiWait::Apply && !m_pendingQuietLines.isEmpty()) {
+            const QString next = m_pendingQuietLines.takeFirst();
+            if (const int token = m_client->runQuietCommand(next)) {
+                m_commandUiQuietTokens.insert(token);
+                m_commandUiWait = CommandUiWait::Apply;
+                m_commandUi->setBusy(true);
+            } else {
+                m_commandUiWait = CommandUiWait::None;
+                m_pendingQuietLines.clear();
+                m_commandUi->endApply(false, tr("Couldn't apply that change right now."));
+            }
+        } else {
+            m_commandUiWait = CommandUiWait::None;
+            m_pendingQuietLines.clear();
+        }
+    }
     rebuildConfigCombos();
     startDiscovery(false);
     checkProvider();
@@ -3744,6 +3841,14 @@ void MainWindow::onSessionFailed(const QString &message) {
     }
     m_opening = false;
     setActive(false);
+    if (m_waitingSessionForCommand) {
+        m_waitingSessionForCommand = false;
+        m_pendingQuietLines.clear();
+        if (m_commandUi && m_commandUiWait == CommandUiWait::Apply) {
+            m_commandUiWait = CommandUiWait::None;
+            m_commandUi->endApply(false, tr("Couldn't apply that change right now."));
+        }
+    }
     if (!m_pendingPrompt.isEmpty() && m_chat->composerText().isEmpty()) m_chat->setComposerText(m_pendingPrompt);
     m_pendingPrompt.clear();
     m_chat->appendNotice(tr("Couldn't open the session: %1").arg(ui::maskSecrets(message)), ChatBlock::Error);

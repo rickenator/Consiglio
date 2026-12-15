@@ -420,7 +420,17 @@ bool AcpClient::sendPrompt(const QString &text) {
 int AcpClient::runQuietCommand(const QString &text) {
     if (!m_sessionReady || text.trimmed().isEmpty()) return 0;
     const int token = ++m_nextQuietToken;
-    m_quietQueue.append(QuietJob{text, token});
+    m_quietQueue.append(QuietJob{text, token, false});
+    pumpQuietQueue();
+    return token;
+}
+
+int AcpClient::runSteerCommand(const QString &text) {
+    if (!m_sessionReady || text.trimmed().isEmpty()) return 0;
+    const int token = ++m_nextQuietToken;
+    // Steer has to go in front of queued discovery/seed commands and is
+    // allowed to run beside the active prompt.
+    m_quietQueue.prepend(QuietJob{text, token, true});
     pumpQuietQueue();
     return token;
 }
@@ -429,15 +439,19 @@ bool AcpClient::hasQuietWork() const { return m_quietReqId >= 0 || !m_quietQueue
 
 void AcpClient::pumpQuietQueue() {
     // One prompt at a time per session: wait for the user's turn (or another
-    // quiet command) to finish first.
-    if (m_quietReqId >= 0 || m_busy || !m_sessionReady || m_quietQueue.isEmpty()) {
+    // quiet command) to finish first — except an urgent steer, which must
+    // reach the running turn.
+    if (m_quietReqId >= 0 || !m_sessionReady || m_quietQueue.isEmpty()) {
         return;
     }
+    if (m_busy && !m_quietQueue.first().urgent) return;
     const QuietJob next = m_quietQueue.takeFirst();
     m_quietToken = next.token;
+    m_quietUrgent = next.urgent;
     if (!dispatchPrompt(next.text, true)) {
         const int token = m_quietToken;
         m_quietToken = 0;
+        m_quietUrgent = false;
         emit quietCommandFinished(next.text, QString(), false, token);
     }
 }
@@ -448,6 +462,7 @@ void AcpClient::finishQuiet(bool ok) {
     const int token = m_quietToken;
     m_quietReqId = -1;
     m_quietToken = 0;
+    m_quietUrgent = false;
     m_quietCommand.clear();
     m_quietOutput.clear();
     emit quietCommandFinished(command, output, ok, token);
@@ -784,6 +799,7 @@ void AcpClient::resetSessionState() {
     const QList<QuietJob> droppedQueue = m_quietQueue;
     m_quietReqId = -1;
     m_quietToken = 0;
+    m_quietUrgent = false;
     m_quietCommand.clear();
     m_quietOutput.clear();
     m_quietQueue.clear();
@@ -1213,11 +1229,13 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
 
     // While a hidden command runs, its reply is captured instead of shown;
     // anything else it might stream (thoughts, tool calls) is dropped.
-    const bool quiet = m_quietReqId >= 0 && m_promptReqId < 0;
+    // An urgent steer runs beside the active turn: capture its reply, but keep
+    // streaming the main turn's text to the conversation.
+    const bool quiet = m_quietReqId >= 0;
     if (kind == "agent_message_chunk") {
         const QString text = update.value("content").toObject().value("text").toString();
         if (quiet) m_quietOutput += text;
-        else emit messageChunk(text);
+        if (!quiet || m_promptReqId >= 0) emit messageChunk(text);
     } else if (kind == "agent_thought_chunk") {
         if (!quiet) emit thoughtChunk(update.value("content").toObject().value("text").toString());
     } else if (quiet && (kind == "tool_call" || kind == "tool_call_update" || kind == "user_message_chunk")) {

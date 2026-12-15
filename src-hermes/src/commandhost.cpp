@@ -236,6 +236,9 @@ public:
         m_shell = &shell;
         shell.buildCompressForm();
     }
+    void seedReport(const QString &report) override {
+        if (m_shell && !report.trimmed().isEmpty()) m_shell->setBodyText(report);
+    }
     bool dirty() const override { return true; }
     QString line() const override {
         if (!m_shell) return slash();

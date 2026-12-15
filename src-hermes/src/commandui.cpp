@@ -693,12 +693,12 @@ void CommandHostDialog::buildShell() {
     auto *ctrlEnter = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
     connect(ctrlEnter, &QShortcut::activated, this, &CommandHostDialog::onSave);
     // Esc always cancels like the Cancel button — even when focus is inside a
-    // control that would otherwise swallow the key. While a setting change is
-    // being reviewed it steps back to the form (nothing is sent).
+    // control that would otherwise swallow the key, and even while an apply is
+    // pending. While a setting change is being reviewed it steps back to the
+    // form (nothing is sent).
     auto *escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     escape->setContext(Qt::WindowShortcut);
     connect(escape, &QShortcut::activated, this, [this]() {
-        if (m_applying) return;
         if (m_reviewing) cancelChangeReview();
         else reject();
     });
@@ -706,16 +706,21 @@ void CommandHostDialog::buildShell() {
 
 void CommandHostDialog::keyPressEvent(QKeyEvent *event) {
     if (event->key() == Qt::Key_Escape) {
-        if (m_applying) {
-            event->accept();
-            return;
-        }
         if (m_reviewing) cancelChangeReview();
         else reject();
         event->accept();
         return;
     }
     QDialog::keyPressEvent(event);
+}
+
+void CommandHostDialog::reject() {
+    if (m_reviewing) { cancelChangeReview(); return; }
+    // Cancel any apply in progress cleanly; the caller ignores late results.
+    m_applying = false;
+    setBusy(false);
+    if (m_cancel) m_cancel->setEnabled(true);
+    QDialog::reject();
 }
 
 void CommandHostDialog::buildBody() {
@@ -1453,7 +1458,6 @@ void CommandHostDialog::beginApply() {
     m_applying = true;
     setBusy(true);
     if (m_save) m_save->setEnabled(false);
-    if (m_cancel) m_cancel->setEnabled(false);
 }
 
 void CommandHostDialog::releaseApply() {

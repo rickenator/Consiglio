@@ -961,6 +961,33 @@ private slots:
         }
     }
 
+    // #134/#118: a pending apply can always be dismissed with Esc or Cancel;
+    // the dialog leaves applying/busy state cleanly.
+    void escapeDismissesDialogWhileApplying() {
+        {
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("undo")), liveCmd("undo", "Undo turns"));
+            d.show();
+            d.beginApply();
+            QVERIFY(d.isApplying());
+            QVERIFY(d.isBusy());
+            QVERIFY(d.cancelButton()->isEnabled());
+            QTest::keyClick(&d, Qt::Key_Escape);
+            QTRY_VERIFY(!d.isVisible());
+            QCOMPARE(d.result(), int(QDialog::Rejected));
+            QVERIFY(!d.isApplying());
+            QVERIFY(!d.isBusy());
+        }
+        {
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("compress")), liveCmd("compress", "Compress context"));
+            d.show();
+            d.beginApply();
+            QTest::mouseClick(d.cancelButton(), Qt::LeftButton);
+            QTRY_VERIFY(!d.isVisible());
+            QCOMPARE(d.result(), int(QDialog::Rejected));
+            QVERIFY(!d.isApplying());
+        }
+    }
+
     // #120: every interactive control in every command dialog has both an
     // accessible name and a tooltip.
     void everyCommandDialogControlIsDescribed() {
