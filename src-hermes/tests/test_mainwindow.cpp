@@ -10,6 +10,7 @@
 #include "commanddialog.h"
 #include "commandui.h"
 #include "theme.h"
+#include "uiutil.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -1119,7 +1120,8 @@ private slots:
         // New-tab affordance explains itself, and the strip carries a caption.
         QToolButton *plus = w->tabStrip()->findChild<QToolButton *>(QStringLiteral("newTabButton"));
         QVERIFY(plus);
-        QCOMPARE(plus->toolTip(), QStringLiteral("New session tab (Ctrl+T)"));
+        QCOMPARE(plus->toolTip(), ui::withShortcut(QStringLiteral("New session tab"),
+                                                   QKeySequence(Qt::CTRL | Qt::Key_T)));
         QLabel *caption = w->tabStrip()->findChild<QLabel *>(QStringLiteral("tabStripCaption"));
         QVERIFY(caption);
         QCOMPARE(caption->text(), QStringLiteral("Sessions"));
