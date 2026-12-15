@@ -2,6 +2,7 @@
 
 #include <QHash>
 #include <QLabel>
+#include <memory>
 #include <QMainWindow>
 #include <QMap>
 #include <QSet>
@@ -21,7 +22,10 @@
 
 class QComboBox;
 class QDialog;
+class QHBoxLayout;
 class QMenu;
+class QScrollArea;
+class QStackedWidget;
 class QToolBar;
 class SettingsDialog;
 namespace ui { class StatusDot; class Sparkline; }
@@ -55,9 +59,25 @@ public:
     ~MainWindow() override;
 
     // ── Introspection / automation (tests, screenshot tour) ─────────────
-    AcpClient *client() { return &m_client; }
+    AcpClient *client() { return m_client; }
     CommandCatalog *catalog() { return &m_catalog; }
     ChatPane *chat() const { return m_chat; }
+    // Session tabs (one Hermes session + ChatPane + AcpClient each).
+    int tabCount() const { return m_tabs.size(); }
+    int activeTabIndex() const { return m_activeTab; }
+    void activateTab(int index);
+    QString tabTitle(int index) const;
+    QString tabStatus(int index) const;
+    AcpClient *tabClient(int index) const;
+    ChatPane *tabChat(int index) const;
+    QWidget *tabStrip() const { return m_tabStrip; }
+    QWidget *tabButton(int index) const;
+    // New Session / Ctrl+N: fresh session in a new tab (reuses a pristine
+    // initial tab so the first session doesn't leave an empty one behind).
+    bool newTab();
+    // Close a tab (asks first when its turn is running). Closing the last tab
+    // closes the window.
+    bool closeTab(int index);
     FilePane *filesPane() const { return m_files; }
     SessionRail *rail() const { return m_rail; }
     CommandPalette *palette() const { return m_palette; }
@@ -103,6 +123,10 @@ public:
     QStringList promptQueue() const { return m_promptQueue; }
     void refreshCommands();
 
+signals:
+    void activeTabChanged(int index);
+    void tabCountChanged(int count);
+
 protected:
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
@@ -144,19 +168,99 @@ private slots:
 private:
     enum class Conn { Connecting, Connected, Reconnecting, Failed };
 
+    // Everything one session tab owns. The active tab's state is mirrored in
+    // MainWindow's members (the single-session code keeps using those); hidden
+    // tabs update their own copy + ChatPane directly from their signals.
+    struct Tab {
+        AcpClient *client = nullptr;
+        ChatPane *chat = nullptr;
+        QPointer<QWidget> button;       // tab-strip frame
+        QPointer<QWidget> dot;          // ui::StatusDot in the strip
+        QPointer<QWidget> label;        // ui::ElidedLabel title
+        Conn conn = Conn::Connecting;
+        QString connError;
+        QString cwd;
+        QString title;
+        QString lastCommand;
+        QString pendingPrompt;
+        bool pendingDisplay = true;
+        QString pendingTitle;
+        bool busy = false;
+        bool active = false;
+        bool opening = false;
+        bool noProvider = false;
+        qint64 streamedChars = 0;
+        qint64 turnStartMs = 0;
+        qint64 turnLogOffset = -1;
+        QString tokensText;
+        QString tokensTip;
+        QString timerText;
+        int contextUsed = 0;
+        int contextSize = 0;
+        QString providerProblem;
+        QString providerProblemAction;
+        int pendingOpen = 0;            // 0 none, 1 new session, 2 resume
+        QString pendingResumeId;
+        QString pendingCwd;
+        int approvals = 0;              // pending permission prompts for this tab
+        bool everOpened = false;
+        bool alive = true;
+    };
+
     void init(const Options &options);
     void setupUI();
+    void setupTabStrip();
     void setupActions();
     void setupMenuBar();
     void setupToolbar();
     void setupStatusBar();
-    void connectClient();
+    std::shared_ptr<Tab> activeTabShared() const;
+    Tab *activeTab() const;
+    std::shared_ptr<Tab> tabAt(int index) const;
+    int indexOfTab(const Tab *tab) const;
+    std::shared_ptr<Tab> findTabByClient(AcpClient *client) const;
+    bool isActiveTab(const Tab *tab) const;
+    std::shared_ptr<Tab> createTab(const QString &dir);
+    void startTabClient(const std::shared_ptr<Tab> &tab);
+    void wireTab(const std::shared_ptr<Tab> &tab);
+    void wireChat(const std::shared_ptr<Tab> &tab);
+    void wireClient(const std::shared_ptr<Tab> &tab);
+    void addTabButton(const std::shared_ptr<Tab> &tab);
+    void updateTabChrome(Tab *tab);
+    void updateAllTabChromes();
+    QString tabDotState(const Tab *tab) const;
+    void syncActiveTab();
+    void loadTabState(Tab *tab);
+    void saveActiveTabState();
+    void closeTabCleanup(const std::shared_ptr<Tab> &tab);
+    void openNewSessionOnTab(const std::shared_ptr<Tab> &tab, const QString &dir);
+    void openResumeOnTab(const std::shared_ptr<Tab> &tab, const QString &sessionId, const QString &dir);
+    void resumeInNewTab(const QString &sessionId, const QString &dir);
+    void onTabConnected(const std::shared_ptr<Tab> &tab);
+    void onTabReady(const std::shared_ptr<Tab> &tab);
+    void onTabError(const std::shared_ptr<Tab> &tab, const QString &message);
+    void onTabMessageChunk(const std::shared_ptr<Tab> &tab, const QString &text);
+    void onTabToolCallStarted(const std::shared_ptr<Tab> &tab, const QString &id, const QString &title, const QString &kind);
+    void onTabTurnCompleted(const std::shared_ptr<Tab> &tab, const QString &stopReason, qint64 inputTokens, qint64 outputTokens);
+    void onTabTurnFailed(const std::shared_ptr<Tab> &tab, const QString &message);
+    void onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QString &message);
+    void onTabProcessExited(const std::shared_ptr<Tab> &tab, int code);
+    void onTabPermissionRequested(const std::shared_ptr<Tab> &tab, const AcpClient::PermissionRequest &request);
+    void onTabAgentRestarting(const std::shared_ptr<Tab> &tab, int attempt, int delayMs);
+    void onTabAgentRestartFailed(const std::shared_ptr<Tab> &tab, const QString &message);
+    void onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QString &sessionId);
+    void cancelTabPermission(AcpClient *client, const QString &key);
+    void showTabMenu(const std::shared_ptr<Tab> &tab, const QPoint &globalPos);
+    void updateContextDisplay(int used, int size);
+    void clearContextDisplay();
+    QString permKey(AcpClient *client, const QString &requestKey) const;
     QAction *makeAction(const QString &id, const QString &text, const QString &icon,
                         const QKeySequence &shortcut, const QString &tip);
     void startSession(const QString &cwd);
     void resumeSession(const QString &sessionId, const QString &cwd);
     void stopSession();
     void refreshSessionList();
+    bool isPristine(const Tab *tab) const;
     void setActive(bool active);
     void updateUiState();
     void updateEmptyState();
@@ -193,9 +297,21 @@ private:
     bool m_forkStay = false;
     QString m_pendingTitle;      // /title for the session being opened (a new branch)
 
-    AcpClient m_client;
+    AcpClient *m_client = nullptr;   // active tab's client (owned by its Tab)
     CommandCatalog m_catalog;
     ChatPane *m_chat = nullptr;
+    QList<std::shared_ptr<Tab>> m_tabs;
+    int m_activeTab = -1;
+    QWidget *m_tabStrip = nullptr;
+    QScrollArea *m_tabScroll = nullptr;
+    QWidget *m_tabRow = nullptr;
+    QHBoxLayout *m_tabRowLayout = nullptr;
+    QToolButton *m_newTabBtn = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    QString m_launchExe;             // what new tab processes launch
+    QString m_remoteDest;
+    QString m_remoteExe;
+    QStringList m_remoteOpts;
     SessionRail *m_rail = nullptr;
     CommandPalette *m_palette = nullptr;
     FilePicker *m_filePicker = nullptr;
@@ -268,7 +384,8 @@ private:
     int m_discoveryPages = 0;
     int m_filePickerColumn = 0; // cursor column where the "/" that opened the picker was typed
     bool m_filePickerRelative = false; // true when the user typed "./" (current directory)
-    QMap<QString, QPointer<QDialog>> m_permissionDialogs; // open approval prompts by request key
+    struct PermissionBinding { QPointer<QDialog> dialog; QPointer<AcpClient> client; };
+    QMap<QString, PermissionBinding> m_permissionDialogs; // open approval prompts by client+request key
     QPointer<CommandHostDialog> m_commandUi;
     QString m_pendingConfigId;
     QString m_pendingPersistLine;

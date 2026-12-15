@@ -30,6 +30,14 @@
 #include <QTimer>
 #include <QActionGroup>
 #include <QApplication>
+#include <QContextMenuEvent>
+#include <QFrame>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QWheelEvent>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QRegularExpression>
@@ -186,13 +194,66 @@ private:
     QString m_choice;
 };
 
+// A tab in the strip: big hit target, status dot, 15px title, >=28px close.
+class TabFrame : public QFrame {
+public:
+    explicit TabFrame(QWidget *parent = nullptr) : QFrame(parent) {
+        setObjectName(QStringLiteral("sessionTab"));
+        setAttribute(Qt::WA_StyledBackground);
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::PointingHandCursor);
+        setMinimumHeight(Theme::instance().px(36));
+        setMaximumHeight(Theme::instance().px(40));
+    }
+    std::function<void()> onActivate;
+    std::function<void()> onCloseRequested;
+    std::function<void(const QPoint &)> onContextMenu;
+
+protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton && onActivate) onActivate();
+        else if (e->button() == Qt::MiddleButton && onCloseRequested) onCloseRequested();
+        QFrame::mousePressEvent(e);
+    }
+    void contextMenuEvent(QContextMenuEvent *e) override {
+        if (onContextMenu) onContextMenu(e->globalPos());
+        e->accept();
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter || e->key() == Qt::Key_Space) {
+            if (onActivate) onActivate();
+            e->accept();
+            return;
+        }
+        QFrame::keyPressEvent(e);
+    }
+};
+
+// The strip scrolls sideways (hidden scrollbar, wheel + auto-reveal of the
+// active tab) so it stays usable when the window is narrow.
+class TabScrollArea : public QScrollArea {
+public:
+    using QScrollArea::QScrollArea;
+protected:
+    void wheelEvent(QWheelEvent *e) override {
+        const int d = e->angleDelta().y() != 0 ? e->angleDelta().y() : e->angleDelta().x();
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() - d);
+        e->accept();
+    }
+};
+
 // ─── Construction ─────────────────────────────────────────────────────────
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) { init(Options()); }
 
 MainWindow::MainWindow(const Options &options, QWidget *parent) : QMainWindow(parent) { init(options); }
 
-MainWindow::~MainWindow() { m_client.shutdown(); }
+MainWindow::~MainWindow() {
+    // Clients are children of the window, but shut their processes down before
+    // any widget starts to go away.
+    for (const auto &tab : qAsConst(m_tabs))
+        if (tab && tab->client) tab->client->shutdown();
+}
 
 void MainWindow::init(const Options &options) {
     setObjectName(QStringLiteral("mainWindow"));
@@ -212,7 +273,6 @@ void MainWindow::init(const Options &options) {
     QSettings s;
     m_cwd = s.value(QStringLiteral("session/workspace")).toString();
     if (!m_cwd.isEmpty() && !QDir(m_cwd).exists()) m_cwd.clear();
-    m_client.setAutoRestart(s.value(QStringLiteral("hermes/autoRestart"), true).toBool());
 
     // Measurements Consiglio keeps itself (never conversation text). Loading is
     // best-effort: a missing or unreadable store must not stop the app.
@@ -226,7 +286,14 @@ void MainWindow::init(const Options &options) {
     setupMenuBar();
     setupToolbar();
     setupStatusBar();
-    connectClient();
+
+    // One session tab exists from the start; the first session reuses it.
+    auto first = createTab(m_cwd);
+    m_activeTab = 0;
+    m_client = first->client;
+    m_chat = first->chat;
+    m_stack->setCurrentWidget(m_chat);
+    loadTabState(first.get());
 
     // A catalog cached from the last run fills the menus instantly; it is
     // refreshed from the live agent once a session opens.
@@ -252,6 +319,7 @@ void MainWindow::init(const Options &options) {
 }
 
 void MainWindow::connectToHermes() {
+    if (!m_client) return;
     m_conn = Conn::Connecting;
     m_connError.clear();
     updateUiState();
@@ -271,28 +339,45 @@ void MainWindow::connectToHermes() {
         m_connError = tr("Looking for Hermes on %1…").arg(host.displayName());
         updateUiState();
         const QStringList opts = QProcess::splitCommand(host.options);
-        HermesRemote::probeAsync(this, dest, opts, [this, dest, opts](const RemoteProbe &probe) {
+        QPointer<AcpClient> target(m_client);
+        HermesRemote::probeAsync(this, dest, opts, [this, dest, opts, target](const RemoteProbe &probe) {
+            if (!target) return;
             if (!probe.ok) {
-                m_conn = Conn::Failed;
-                m_connError = tr("%1: %2").arg(dest, probe.text());
-                updateUiState();
+                if (target == m_client) {
+                    m_conn = Conn::Failed;
+                    m_connError = tr("%1: %2").arg(dest, probe.text());
+                    updateUiState();
+                }
                 return;
             }
-            m_conn = Conn::Connecting;
-            m_connError.clear();
-            m_client.setRemote(dest, opts, probe.executable);
-            if (!m_client.launch()) {
-                m_conn = Conn::Failed;
-                if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes on %1.").arg(dest);
+            m_remoteDest = dest;
+            m_remoteOpts = opts;
+            m_remoteExe = probe.executable;
+            target->setRemote(dest, opts, probe.executable);
+            if (!target->launch()) {
+                if (target == m_client) {
+                    m_conn = Conn::Failed;
+                    if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes on %1.").arg(dest);
+                    updateUiState();
+                }
+                return;
             }
-            updateUiState();
+            if (target == m_client) {
+                m_conn = Conn::Connecting;
+                m_connError.clear();
+                updateUiState();
+            }
         });
         return;
     }
 
-    m_client.clearRemote();
+    m_remoteDest.clear();
+    m_remoteOpts.clear();
+    m_remoteExe.clear();
+    m_client->clearRemote();
     const QString exe = !m_executable.isEmpty() ? m_executable : HermesSetup::launchExecutable();
-    if (!m_client.launch(exe)) {
+    m_launchExe = exe;
+    if (!m_client->launch(exe)) {
         m_conn = Conn::Failed;
         if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes.");
         updateUiState();
@@ -313,8 +398,20 @@ void MainWindow::setupUI() {
     m_rail->setVisible(QSettings().value(QStringLiteral("view/sidebar"), true).toBool());
     layout->addWidget(m_rail, 0);
 
-    m_chat = new ChatPane(central);
-    layout->addWidget(m_chat, 1);
+    // Centre: the tab strip above the stack of conversation panes. Hidden
+    // panes stay mounted, so transcript, scroll position, draft and a running
+    // turn all survive a switch.
+    auto *center = new QWidget(central);
+    center->setObjectName(QStringLiteral("centerColumn"));
+    auto *centerLayout = new QVBoxLayout(center);
+    centerLayout->setContentsMargins(0, 0, 0, 0);
+    centerLayout->setSpacing(0);
+    m_stack = new QStackedWidget(center);
+    m_stack->setObjectName(QStringLiteral("tabStack"));
+    setupTabStrip();
+    centerLayout->addWidget(m_tabStrip);
+    centerLayout->addWidget(m_stack, 1);
+    layout->addWidget(center, 1);
 
     // The workspace files, beside the conversation. Read-only on purpose; the
     // agent owns writes, and it has approvals.
@@ -325,9 +422,10 @@ void MainWindow::setupUI() {
 
     setCentralWidget(central);
 
-    m_chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
     connect(&m_fonts, &FontSettings::changed, this, [this]() {
-        m_chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
+        for (const auto &tab : qAsConst(m_tabs))
+            if (tab && tab->chat)
+                tab->chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
     });
 
     m_palette = new CommandPalette(this);
@@ -350,18 +448,46 @@ void MainWindow::setupUI() {
         refreshSessionList();
         updateEmptyState();
     });
-    connect(m_chat, &ChatPane::promptSubmitted, this, &MainWindow::onPromptSubmitted);
-    connect(m_chat, &ChatPane::slashCommandRequested, this, [this]() { m_palette->open(); });
-    connect(m_chat, &ChatPane::commandsButtonClicked, this, [this]() { m_palette->open(); });
-    connect(m_chat, &ChatPane::filePathRequested, this, &MainWindow::onFilePathRequested);
-    connect(m_chat, &ChatPane::stopRequested, this, [this]() {
-        if (m_busy) m_client.cancelTurn();
-    });
-    connect(m_chat, &ChatPane::quickActionTriggered, this, [this](const QString &id) {
-        if (id.startsWith(QLatin1Char('/'))) triggerCommand(id.mid(1));
-        else onPaletteAction(id);
-    });
-    connect(m_chat, &ChatPane::bannerActionTriggered, this, [this](const QString &id) { onPaletteAction(id); });
+}
+
+void MainWindow::setupTabStrip() {
+    Theme &t = theme();
+    auto *strip = new QFrame(m_stack->parentWidget());
+    strip->setObjectName(QStringLiteral("tabStrip"));
+    strip->setAttribute(Qt::WA_StyledBackground);
+    auto *sl = new QHBoxLayout(strip);
+    sl->setContentsMargins(t.px(8), t.px(4), t.px(8), t.px(4));
+    sl->setSpacing(t.px(6));
+
+    auto *scroll = new TabScrollArea(strip);
+    scroll->setObjectName(QStringLiteral("tabScroll"));
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFixedHeight(t.px(46));
+    m_tabRow = new QWidget;
+    m_tabRow->setObjectName(QStringLiteral("tabRow"));
+    m_tabRowLayout = new QHBoxLayout(m_tabRow);
+    m_tabRowLayout->setContentsMargins(0, 0, 0, 0);
+    m_tabRowLayout->setSpacing(t.px(6));
+    m_tabRowLayout->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    scroll->setWidget(m_tabRow);
+    m_tabScroll = scroll;
+    sl->addWidget(scroll, 1);
+
+    m_newTabBtn = new QToolButton(strip);
+    m_newTabBtn->setObjectName(QStringLiteral("newTabButton"));
+    m_newTabBtn->setIcon(t.icon(QStringLiteral("plus")));
+    m_newTabBtn->setIconSize(QSize(t.px(16), t.px(16)));
+    m_newTabBtn->setFixedSize(t.px(34), t.px(34));
+    m_newTabBtn->setCursor(Qt::PointingHandCursor);
+    ui::describe(m_newTabBtn, tr("New Tab"),
+                 ui::withShortcut(tr("Open a new session in a new tab"), QKeySequence(Qt::CTRL | Qt::Key_T)));
+    connect(m_newTabBtn, &QToolButton::clicked, this, [this]() { newTab(); });
+    sl->addWidget(m_newTabBtn, 0, Qt::AlignVCenter);
+
+    m_tabStrip = strip;
 }
 
 // ─── Actions, menus, toolbar, status bar ──────────────────────────────────
@@ -388,7 +514,20 @@ QAction *MainWindow::makeAction(const QString &id, const QString &text, const QS
 
 void MainWindow::setupActions() {
     makeAction("app:new-session", tr("&New Session"), "message-square-plus", QKeySequence::New,
-               tr("Start a new Hermes session in the workspace folder"));
+               tr("Start a new Hermes session in a new tab"));
+    makeAction("app:new-tab", tr("New &Tab"), "plus", QKeySequence(Qt::CTRL | Qt::Key_T),
+               tr("Open a new session in a new tab"));
+    makeAction("app:close-tab", tr("&Close Tab"), "x", QKeySequence(Qt::CTRL | Qt::Key_W),
+               tr("Close this session tab (asks before stopping a running response)"));
+    makeAction("app:next-tab", tr("Next Tab"), "", QKeySequence(Qt::CTRL | Qt::Key_Tab),
+               tr("Switch to the next session tab"));
+    makeAction("app:prev-tab", tr("Previous Tab"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab),
+               tr("Switch to the previous session tab"));
+    for (int i = 1; i <= 9; ++i) {
+        makeAction(QStringLiteral("app:tab-%1").arg(i), tr("Tab %1").arg(i), "",
+                   QKeySequence(Qt::CTRL | static_cast<Qt::Key>(Qt::Key_1 + i - 1)),
+                   tr("Switch to session tab %1").arg(i));
+    }
     makeAction("app:end-session", tr("&End Session"), "circle-x", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W),
                tr("End the current session (it stays in Recent Sessions)"));
     makeAction("app:stop", tr("&Stop Response"), "square", QKeySequence(Qt::CTRL | Qt::Key_Period),
@@ -468,6 +607,8 @@ void MainWindow::setupMenuBar() {
 
     QMenu *file = bar->addMenu(tr("&File"));
     file->addAction(a("app:new-session"));
+    file->addAction(a("app:new-tab"));
+    file->addAction(a("app:close-tab"));
     m_recentMenu = file->addMenu(theme().icon("history"), tr("&Recent Sessions"));
     m_recentMenu->setProperty("themeIcon", "history");
     m_recentMenu->setToolTipsVisible(true);
@@ -481,6 +622,10 @@ void MainWindow::setupMenuBar() {
     m_sessionMenu = bar->addMenu(tr("&Session"));
     m_sessionMenu->setToolTipsVisible(true);
     m_sessionMenu->addAction(a("app:new-session"));
+    m_sessionMenu->addAction(a("app:new-tab"));
+    m_sessionMenu->addAction(a("app:close-tab"));
+    m_sessionMenu->addAction(a("app:next-tab"));
+    m_sessionMenu->addAction(a("app:prev-tab"));
     m_sessionMenu->addAction(a("app:stop"));
     m_sessionMenu->addAction(a("app:end-session"));
 
@@ -602,30 +747,551 @@ void MainWindow::setupStatusBar() {
     m_contextSpark->hide();
 }
 
-void MainWindow::connectClient() {
-    connect(&m_client, &AcpClient::connected, this, &MainWindow::onConnected);
-    connect(&m_client, &AcpClient::sessionsListed, this, &MainWindow::onSessionsListed);
-    connect(&m_client, &AcpClient::ready, this, &MainWindow::onReady);
-    connect(&m_client, &AcpClient::errorOccurred, this, &MainWindow::onError);
-    connect(&m_client, &AcpClient::messageChunk, this, &MainWindow::onMessageChunk);
-    connect(&m_client, &AcpClient::thoughtChunk, this, &MainWindow::onThoughtChunk);
-    connect(&m_client, &AcpClient::toolCallStarted, this, &MainWindow::onToolCallStarted);
-    connect(&m_client, &AcpClient::toolCallUpdated, this, &MainWindow::onToolCallUpdated);
-    connect(&m_client, &AcpClient::contextUsage, this, &MainWindow::onContextUsage);
-    connect(&m_client, &AcpClient::sessionTitle, this, &MainWindow::onSessionTitle);
-    connect(&m_client, &AcpClient::commandsUpdated, this, &MainWindow::onCommandsUpdated);
-    connect(&m_client, &AcpClient::turnCompleted, this, &MainWindow::onTurnCompleted);
-    connect(&m_client, &AcpClient::processExited, this, &MainWindow::onProcessExited);
-    connect(&m_client, &AcpClient::turnFailed, this, &MainWindow::onTurnFailed);
-    connect(&m_client, &AcpClient::sessionFailed, this, &MainWindow::onSessionFailed);
-    connect(&m_client, &AcpClient::permissionRequested, this, &MainWindow::onPermissionRequested);
-    connect(&m_client, &AcpClient::permissionCancelled, this, &MainWindow::onPermissionCancelled);
-    connect(&m_client, &AcpClient::agentRestarting, this, &MainWindow::onAgentRestarting);
-    connect(&m_client, &AcpClient::agentRestartFailed, this, &MainWindow::onAgentRestartFailed);
-    connect(&m_client, &AcpClient::agentVersionChanged, this, &MainWindow::onAgentVersionChanged);
-    connect(&m_client, &AcpClient::sessionRestored, this, &MainWindow::onSessionRestored);
-    connect(&m_client, &AcpClient::quietCommandFinished, this, &MainWindow::onQuietCommandFinished);
-    connect(&m_client, &AcpClient::sessionForked, this, [this](const QString &child, const QString &) {
+// ─── Session tabs ─────────────────────────────────────────────────────────
+
+std::shared_ptr<MainWindow::Tab> MainWindow::activeTabShared() const {
+    if (m_activeTab < 0 || m_activeTab >= m_tabs.size()) return {};
+    return m_tabs.at(m_activeTab);
+}
+
+MainWindow::Tab *MainWindow::activeTab() const {
+    const auto t = activeTabShared();
+    return t.get();
+}
+
+std::shared_ptr<MainWindow::Tab> MainWindow::tabAt(int index) const {
+    if (index < 0 || index >= m_tabs.size()) return {};
+    return m_tabs.at(index);
+}
+
+int MainWindow::indexOfTab(const Tab *tab) const {
+    for (int i = 0; i < m_tabs.size(); ++i)
+        if (m_tabs.at(i).get() == tab) return i;
+    return -1;
+}
+
+std::shared_ptr<MainWindow::Tab> MainWindow::findTabByClient(AcpClient *client) const {
+    for (const auto &tab : m_tabs)
+        if (tab && tab->client == client) return tab;
+    return {};
+}
+
+bool MainWindow::isActiveTab(const Tab *tab) const {
+    return tab && m_activeTab >= 0 && m_activeTab < m_tabs.size()
+        && m_tabs.at(m_activeTab).get() == tab;
+}
+
+QString MainWindow::tabTitle(int index) const {
+    const auto t = tabAt(index);
+    if (!t) return {};
+    return t->title.isEmpty() ? tr("New session") : t->title;
+}
+
+QString MainWindow::tabStatus(int index) const {
+    const auto t = tabAt(index);
+    return t ? tabDotState(t.get()) : QString();
+}
+
+AcpClient *MainWindow::tabClient(int index) const {
+    const auto t = tabAt(index);
+    return t ? t->client : nullptr;
+}
+
+ChatPane *MainWindow::tabChat(int index) const {
+    const auto t = tabAt(index);
+    return t ? t->chat : nullptr;
+}
+
+QWidget *MainWindow::tabButton(int index) const {
+    const auto t = tabAt(index);
+    return t ? t->button.data() : nullptr;
+}
+
+QString MainWindow::tabDotState(const Tab *tab) const {
+    if (!tab) return QStringLiteral("off");
+    if (tab->approvals > 0) return QStringLiteral("warn");
+    switch (tab->conn) {
+    case Conn::Failed: return QStringLiteral("error");
+    case Conn::Connecting: return QStringLiteral("busy");
+    case Conn::Reconnecting: return QStringLiteral("warn");
+    case Conn::Connected:
+        if (tab->busy || tab->opening) return QStringLiteral("busy");
+        if (tab->active && tab->noProvider) return QStringLiteral("warn");
+        return QStringLiteral("ok");
+    }
+    return QStringLiteral("off");
+}
+
+void MainWindow::updateTabChrome(Tab *tab) {
+    if (!tab || !tab->alive) return;
+    const QString title = tab->title.isEmpty() ? tr("New session") : tab->title;
+    const QString dot = tabDotState(tab);
+    QString status;
+    if (tab->approvals > 0) status = tr("Needs approval");
+    else if (tab->conn == Conn::Failed) status = tr("Not connected");
+    else if (tab->conn == Conn::Connecting) status = tr("Connecting…");
+    else if (tab->conn == Conn::Reconnecting) status = tr("Reconnecting…");
+    else if (tab->busy) status = tr("Working…");
+    else if (tab->opening) status = tr("Opening session…");
+    else if (tab->active && tab->noProvider) status = tr("Ready · no model");
+    else if (tab->active) status = tr("Ready");
+    else status = tr("Connected");
+
+    if (auto *d = qobject_cast<ui::StatusDot *>(tab->dot.data())) d->setState(dot);
+    if (auto *el = qobject_cast<ui::ElidedLabel *>(tab->label.data())) el->setFullText(title);
+    if (auto *frame = tab->button.data()) {
+        const bool active = isActiveTab(tab);
+        if (frame->property("active").toBool() != active) {
+            frame->setProperty("active", active);
+            frame->style()->unpolish(frame);
+            frame->style()->polish(frame);
+            frame->update();
+        }
+        QString tip = tr("%1 — %2").arg(title, status);
+        if (!tab->cwd.isEmpty()) tip += QStringLiteral("\n") + QDir::toNativeSeparators(tab->cwd);
+        if (tab->client && !tab->client->sessionId().isEmpty())
+            tip += QStringLiteral("\n") + tr("Session %1").arg(tab->client->sessionId());
+        tip += QStringLiteral("\n") + tr("Click to switch · middle-click or Ctrl+W to close");
+        ui::describe(frame, tr("Session tab: %1 (%2)").arg(title, status), tip);
+        frame->setAccessibleDescription(status);
+        if (auto *closeBtn = frame->findChild<QToolButton *>(QStringLiteral("tabClose")))
+            ui::describe(closeBtn, tr("Close tab: %1").arg(title),
+                         ui::withShortcut(tr("Close this session tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
+    }
+}
+
+void MainWindow::updateAllTabChromes() {
+    for (const auto &tab : qAsConst(m_tabs)) updateTabChrome(tab.get());
+}
+
+void MainWindow::saveActiveTabState() {
+    auto *t = activeTab();
+    if (!t || !m_chat) return;
+    t->conn = m_conn;
+    t->connError = m_connError;
+    t->busy = m_busy;
+    t->active = m_active;
+    t->opening = m_opening;
+    t->cwd = m_cwd;
+    t->title = m_sessionTitle;
+    t->lastCommand = m_lastCommand;
+    t->pendingPrompt = m_pendingPrompt;
+    t->pendingDisplay = m_pendingDisplay;
+    t->pendingTitle = m_pendingTitle;
+    t->streamedChars = m_streamedChars;
+    t->turnStartMs = m_turnStartMs;
+    t->noProvider = m_noProvider;
+    t->providerProblem = m_providerProblem;
+    t->providerProblemAction = m_providerProblemAction;
+    t->turnLogOffset = m_turnLogOffset;
+    if (m_tokensLabel) {
+        t->tokensText = m_tokensLabel->text();
+        t->tokensTip = m_tokensLabel->toolTip();
+    }
+    if (m_timerLabel) t->timerText = m_timerLabel->text();
+    if (m_client) {
+        t->contextUsed = m_client->contextUsed();
+        t->contextSize = m_client->contextSize();
+    }
+}
+
+void MainWindow::syncActiveTab() {
+    if (!m_chat || m_activeTab < 0) return;
+    saveActiveTabState();
+    if (auto *t = activeTab()) updateTabChrome(t);
+}
+
+void MainWindow::loadTabState(Tab *tab) {
+    if (!tab) return;
+    m_conn = tab->conn;
+    m_connError = tab->connError;
+    m_busy = tab->busy;
+    m_active = tab->active;
+    m_opening = tab->opening;
+    m_cwd = tab->cwd.isEmpty() ? QSettings().value(QStringLiteral("session/workspace")).toString() : tab->cwd;
+    if (!m_cwd.isEmpty() && !QDir(m_cwd).exists()) m_cwd.clear();
+    m_sessionTitle = tab->title;
+    m_lastCommand = tab->lastCommand;
+    m_pendingPrompt = tab->pendingPrompt;
+    m_pendingDisplay = tab->pendingDisplay;
+    m_pendingTitle = tab->pendingTitle;
+    m_streamedChars = tab->streamedChars;
+    m_turnStartMs = tab->turnStartMs;
+    m_noProvider = tab->noProvider;
+    m_providerProblem = tab->providerProblem;
+    m_providerProblemAction = tab->providerProblemAction;
+    m_turnLogOffset = tab->turnLogOffset;
+    if (m_tokensLabel) {
+        m_tokensLabel->setText(tab->tokensText);
+        m_tokensLabel->setToolTip(tab->tokensTip);
+    }
+    if (m_timerLabel) {
+        if (m_busy && m_turnStartMs > 0) {
+            const qint64 elapsed = (QDateTime::currentMSecsSinceEpoch() - m_turnStartMs) / 1000;
+            m_timerLabel->setText(QStringLiteral("%1:%2").arg(elapsed / 60).arg(elapsed % 60, 2, 10, QLatin1Char('0')));
+        } else {
+            m_timerLabel->setText(tab->timerText.isEmpty() ? QStringLiteral("0:00") : tab->timerText);
+        }
+    }
+}
+
+std::shared_ptr<MainWindow::Tab> MainWindow::createTab(const QString &dir) {
+    Theme &t = theme();
+    auto tab = std::make_shared<Tab>();
+    tab->cwd = dir;
+    tab->conn = Conn::Connecting;
+    tab->chat = new ChatPane(m_stack->parentWidget());
+    tab->chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
+    m_stack->addWidget(tab->chat);
+    tab->client = new AcpClient(this);
+    tab->client->setAutoRestart(QSettings().value(QStringLiteral("hermes/autoRestart"), true).toBool());
+    m_tabs.append(tab);
+    wireChat(tab);
+    wireClient(tab);
+    addTabButton(tab);
+    updateTabChrome(tab.get());
+    emit tabCountChanged(m_tabs.size());
+    Q_UNUSED(t);
+    return tab;
+}
+
+void MainWindow::addTabButton(const std::shared_ptr<Tab> &tab) {
+    Theme &t = theme();
+    auto *frame = new TabFrame(m_tabRow);
+    auto *l = new QHBoxLayout(frame);
+    l->setContentsMargins(t.px(10), t.px(4), t.px(4), t.px(4));
+    l->setSpacing(t.px(6));
+
+    auto *dot = new ui::StatusDot(frame);
+    dot->setFixedSize(t.px(12), t.px(12));
+    l->addWidget(dot, 0, Qt::AlignVCenter);
+
+    auto *label = new ui::ElidedLabel(frame);
+    label->setObjectName(QStringLiteral("tabTitle"));
+    label->setProperty("role", QStringLiteral("tabTitle"));
+    QFont f = label->font();
+    f.setPixelSize(t.px(15));
+    f.setWeight(QFont::Medium);
+    label->setFont(f);
+    label->setMinimumWidth(t.px(64));
+    label->setMaximumWidth(t.px(190));
+    l->addWidget(label, 1, Qt::AlignVCenter);
+
+    auto *closeBtn = new QToolButton(frame);
+    closeBtn->setObjectName(QStringLiteral("tabClose"));
+    closeBtn->setIcon(t.icon(QStringLiteral("x")));
+    closeBtn->setIconSize(QSize(t.px(14), t.px(14)));
+    closeBtn->setFixedSize(t.px(30), t.px(30));   // 28px+ hit target for old eyes
+    closeBtn->setCursor(Qt::PointingHandCursor);
+    closeBtn->setAutoRaise(true);
+    l->addWidget(closeBtn, 0, Qt::AlignVCenter);
+
+    frame->setMinimumWidth(t.px(120));
+    frame->setMaximumWidth(t.px(260));
+    frame->onActivate = [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+    };
+    frame->onCloseRequested = [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) closeTab(i);
+    };
+    connect(closeBtn, &QToolButton::clicked, this, [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) closeTab(i);
+    });
+    frame->onContextMenu = [this, tab](const QPoint &pos) { showTabMenu(tab, pos); };
+
+    tab->button = frame;
+    tab->dot = dot;
+    tab->label = label;
+    m_tabRowLayout->addWidget(frame, 0, Qt::AlignVCenter);
+    m_tabRow->adjustSize();
+}
+
+void MainWindow::showTabMenu(const std::shared_ptr<Tab> &tab, const QPoint &globalPos) {
+    if (!tab) return;
+    const int index = indexOfTab(tab.get());
+    if (index < 0) return;
+    QMenu menu(this);
+    menu.setToolTipsVisible(true);
+    QAction *close = menu.addAction(theme().icon(QStringLiteral("x")), tr("Close Tab"));
+    ui::describe(close, ui::withShortcut(tr("Close this tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
+    QAction *others = menu.addAction(tr("Close Other Tabs"));
+    QAction *all = menu.addAction(tr("Close All Tabs"));
+    QAction *picked = menu.exec(globalPos);
+    if (!picked) return;
+    if (picked == close) {
+        closeTab(index);
+    } else if (picked == others) {
+        for (int i = m_tabs.size() - 1; i >= 0; --i)
+            if (i != index) closeTab(i);
+    } else if (picked == all) {
+        for (int i = m_tabs.size() - 1; i >= 0; --i) closeTab(i);
+    }
+}
+
+bool MainWindow::isPristine(const Tab *tab) const {
+    if (!tab || !tab->alive || tab->everOpened || tab->busy || tab->opening || tab->active) return false;
+    if (tab->pendingOpen != 0 || !tab->title.isEmpty()) return false;
+    if (tab->chat && (tab->chat->hasConversation() || !tab->chat->composerText().trimmed().isEmpty())) return false;
+    if (tab->client && (tab->client->isReady() || tab->client->isBusy())) return false;
+    return true;
+}
+
+void MainWindow::activateTab(int index) {
+    if (index < 0 || index >= m_tabs.size() || index == m_activeTab) return;
+    if (m_activeTab >= 0 && m_activeTab < m_tabs.size()) {
+        saveActiveTabState();
+        if (auto *old = m_tabs.at(m_activeTab).get()) updateTabChrome(old);
+    }
+    // Command dialogs are bound to the active session; close the ones that
+    // hold it rather than letting them talk to the wrong client.
+    if (m_commandUi) {
+        if (m_commandUi->isVisible()) m_commandUi->reject();
+        m_commandUi.clear();
+    }
+    m_commandUiWait = CommandUiWait::None;
+    m_commandUiQuietTokens.clear();
+    m_discoveryQuietTokens.clear();
+    m_discoveryPages = 0;
+    m_pendingQuietLines.clear();
+    m_pendingConfigId.clear();
+    m_pendingPersistLine.clear();
+    m_pendingKeepOpen = false;
+    if (m_forkDialog) {
+        m_forkDialog.clear();
+        m_forkTitle.clear();
+        m_forkStay = false;
+    }
+    if (m_settings) {
+        m_settings->close();
+        m_settings.clear();
+    }
+    if (m_stallTimer) m_stallTimer->stop();
+
+    m_activeTab = index;
+    auto tab = m_tabs.at(index);
+    m_client = tab->client;
+    m_chat = tab->chat;
+    if (m_stack) m_stack->setCurrentWidget(m_chat);
+    loadTabState(tab.get());
+
+    if (m_turnTimer) {
+        if (m_busy && m_turnStartMs > 0) m_turnTimer->start();
+        else m_turnTimer->stop();
+    }
+    if (m_rail) {
+        m_rail->setSessionActive(m_active && m_client && m_client->isReady(),
+                                 m_sessionTitle.isEmpty() ? tr("New session") : m_sessionTitle,
+                                 m_cwd, m_client ? m_client->sessionId() : QString());
+    }
+    rebuildConfigCombos();
+    updateContextTrend();
+    if (tab->contextSize > 0) updateContextDisplay(tab->contextUsed, tab->contextSize);
+    else clearContextDisplay();
+    updateUiState();
+    if (m_rail) m_rail->setConnected(m_conn == Conn::Connected);
+    refreshSessionList();
+    updateAllTabChromes();
+    if (tab->button && m_tabScroll) m_tabScroll->ensureWidgetVisible(tab->button.data(), theme().px(24), 0);
+    emit activeTabChanged(index);
+}
+
+void MainWindow::startTabClient(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->client) return;
+    bool ok = false;
+    if (!m_remoteDest.isEmpty()) {
+        tab->client->setRemote(m_remoteDest, m_remoteOpts, m_remoteExe);
+        ok = tab->client->launch();
+    } else {
+        tab->client->clearRemote();
+        ok = tab->client->launch(m_launchExe);
+    }
+    if (!ok) {
+        tab->conn = Conn::Failed;
+        tab->connError = m_remoteDest.isEmpty() ? tr("Couldn't start Hermes.")
+                                               : tr("Couldn't start Hermes on %1.").arg(m_remoteDest);
+        tab->opening = false;
+        if (isActiveTab(tab.get())) {
+            m_conn = Conn::Failed;
+            m_connError = tab->connError;
+            m_opening = false;
+            updateUiState();
+        } else {
+            updateTabChrome(tab.get());
+        }
+    }
+}
+
+void MainWindow::wireChat(const std::shared_ptr<Tab> &tab) {
+    ChatPane *ch = tab->chat;
+    connect(ch, &ChatPane::promptSubmitted, this, [this, tab](const QString &text) {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        onPromptSubmitted(text);
+    });
+    connect(ch, &ChatPane::slashCommandRequested, this, [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        if (m_palette) m_palette->open();
+    });
+    connect(ch, &ChatPane::commandsButtonClicked, this, [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        if (m_palette) m_palette->open();
+    });
+    connect(ch, &ChatPane::filePathRequested, this, [this, tab](int column, bool relative) {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        onFilePathRequested(column, relative);
+    });
+    connect(ch, &ChatPane::stopRequested, this, [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        if (m_busy && m_client) m_client->cancelTurn();
+    });
+    connect(ch, &ChatPane::quickActionTriggered, this, [this, tab](const QString &id) {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        if (id.startsWith(QLatin1Char('/'))) triggerCommand(id.mid(1));
+        else onPaletteAction(id);
+    });
+    connect(ch, &ChatPane::bannerActionTriggered, this, [this, tab](const QString &id) {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) activateTab(i);
+        onPaletteAction(id);
+    });
+}
+
+void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
+    AcpClient *c = tab->client;
+    auto alive = [tab]() { return tab && tab->alive && tab->client; };
+    auto active = [this, tab]() { return isActiveTab(tab.get()); };
+
+    connect(c, &AcpClient::connected, this, [this, tab, alive]() {
+        if (alive()) onTabConnected(tab);
+    });
+    connect(c, &AcpClient::sessionsListed, this, [this, tab, alive, active](QList<AcpClient::SessionInfo> sessions) {
+        if (alive() && active()) onSessionsListed(sessions);
+    });
+    connect(c, &AcpClient::ready, this, [this, tab, alive, active]() {
+        if (!alive()) return;
+        if (active()) onReady();
+        else onTabReady(tab);
+    });
+    connect(c, &AcpClient::errorOccurred, this, [this, tab, alive, active](const QString &message) {
+        if (!alive()) return;
+        if (active()) onError(message);
+        else onTabError(tab, message);
+    });
+    connect(c, &AcpClient::messageChunk, this, [this, tab, alive, active](const QString &text) {
+        if (!alive()) return;
+        if (active()) onMessageChunk(text);
+        else onTabMessageChunk(tab, text);
+    });
+    connect(c, &AcpClient::thoughtChunk, this, [this, tab, alive, active](const QString &text) {
+        if (!alive()) return;
+        if (active()) onThoughtChunk(text);
+        else if (tab->chat) tab->chat->appendThoughtChunk(text);
+    });
+    connect(c, &AcpClient::toolCallStarted, this, [this, tab, alive, active](const QString &id, const QString &title, const QString &kind) {
+        if (!alive()) return;
+        if (active()) onToolCallStarted(id, title, kind);
+        else onTabToolCallStarted(tab, id, title, kind);
+    });
+    connect(c, &AcpClient::toolCallUpdated, this, [this, tab, alive, active](const QString &id, const QString &status, const QString &output) {
+        if (!alive()) return;
+        if (active()) onToolCallUpdated(id, status, output);
+        else if (tab->chat) tab->chat->updateToolCall(id, status, output);
+    });
+    connect(c, &AcpClient::contextUsage, this, [this, tab, alive, active](int used, int size) {
+        if (!alive()) return;
+        if (active()) onContextUsage(used, size);
+        else if (size > 0) {
+            tab->contextUsed = used;
+            tab->contextSize = size;
+            SessionMetrics::instance().noteContext(used, size);
+        }
+    });
+    connect(c, &AcpClient::sessionTitle, this, [this, tab, alive, active](const QString &title) {
+        if (!alive()) return;
+        if (active()) onSessionTitle(title);
+        else {
+            tab->title = title;
+            updateTabChrome(tab.get());
+        }
+    });
+    connect(c, &AcpClient::commandsUpdated, this, [this, tab, alive, active]() {
+        if (!alive()) return;
+        if (active()) onCommandsUpdated();
+        else {
+            QList<CommandCatalog::AdvertisedCommand> adv;
+            for (const auto &cmd : tab->client->slashCommands())
+                adv << CommandCatalog::AdvertisedCommand{cmd.name, cmd.description, cmd.hint};
+            m_catalog.setAdvertised(adv);
+        }
+    });
+    connect(c, &AcpClient::turnCompleted, this, [this, tab, alive, active](const QString &stopReason, qint64 in, qint64 out) {
+        if (!alive()) return;
+        if (active()) onTurnCompleted(stopReason, in, out);
+        else onTabTurnCompleted(tab, stopReason, in, out);
+    });
+    connect(c, &AcpClient::processExited, this, [this, tab, alive, active](int code) {
+        if (!alive()) return;
+        if (active()) onProcessExited(code);
+        else onTabProcessExited(tab, code);
+    });
+    connect(c, &AcpClient::turnFailed, this, [this, tab, alive, active](const QString &message) {
+        if (!alive()) return;
+        if (active()) onTurnFailed(message);
+        else onTabTurnFailed(tab, message);
+    });
+    connect(c, &AcpClient::sessionFailed, this, [this, tab, alive, active](const QString &message) {
+        if (!alive()) return;
+        if (active()) onSessionFailed(message);
+        else onTabSessionFailed(tab, message);
+    });
+    connect(c, &AcpClient::permissionRequested, this, [this, tab, alive](const AcpClient::PermissionRequest &request) {
+        if (alive()) onTabPermissionRequested(tab, request);
+    });
+    connect(c, &AcpClient::permissionCancelled, this, [this, tab, alive, active](const QString &key) {
+        if (!alive()) return;
+        if (active()) onPermissionCancelled(key);
+        else cancelTabPermission(tab->client, key);
+    });
+    connect(c, &AcpClient::agentRestarting, this, [this, tab, alive, active](int attempt, int delayMs) {
+        if (!alive()) return;
+        if (active()) onAgentRestarting(attempt, delayMs);
+        else onTabAgentRestarting(tab, attempt, delayMs);
+    });
+    connect(c, &AcpClient::agentRestartFailed, this, [this, tab, alive, active](const QString &message) {
+        if (!alive()) return;
+        if (active()) onAgentRestartFailed(message);
+        else onTabAgentRestartFailed(tab, message);
+    });
+    connect(c, &AcpClient::agentVersionChanged, this, [this, tab, alive, active](const QString &oldVersion, const QString &newVersion) {
+        if (!alive()) return;
+        if (active()) onAgentVersionChanged(oldVersion, newVersion);
+        else {
+            if (tab->chat)
+                tab->chat->appendNotice(tr("Hermes updated %1 → %2 — refreshing commands").arg(oldVersion, newVersion),
+                                        ChatBlock::Success);
+            showToast(tr("Hermes updated %1 → %2").arg(oldVersion, newVersion), 5000);
+            updateTabChrome(tab.get());
+        }
+    });
+    connect(c, &AcpClient::sessionRestored, this, [this, tab, alive, active](const QString &sessionId) {
+        if (!alive()) return;
+        if (active()) onSessionRestored(sessionId);
+        else onTabSessionRestored(tab, sessionId);
+    });
+    connect(c, &AcpClient::quietCommandFinished, this, [this, alive, active](const QString &command, const QString &output, bool ok, int token) {
+        if (alive() && active()) onQuietCommandFinished(command, output, ok, token);
+    });
+    connect(c, &AcpClient::sessionForked, this, [this, tab, alive, active](const QString &child, const QString &) {
+        if (!alive()) return;
+        if (!active()) return;
         CommandHostDialog *dlg = m_forkDialog.data();
         const QString title = m_forkTitle;
         const bool stay = m_forkStay;
@@ -639,10 +1305,12 @@ void MainWindow::connectClient() {
             return;
         }
         m_pendingTitle = title;
-        resumeSession(child, m_client.sessionCwd());
+        resumeSession(child, m_client->sessionCwd());
         showToast(tr("Switched to the new branch."));
     });
-    connect(&m_client, &AcpClient::forkFailed, this, [this](const QString &message) {
+    connect(c, &AcpClient::forkFailed, this, [this, tab, alive, active](const QString &message) {
+        if (!alive()) return;
+        if (!active()) return;
         const QString text = tr("Hermes couldn't branch this session: %1").arg(message);
         if (CommandHostDialog *dlg = m_forkDialog.data()) dlg->endApply(false, text);
         else showToast(text, 6000);
@@ -650,13 +1318,18 @@ void MainWindow::connectClient() {
         m_forkTitle.clear();
         m_forkStay = false;
     });
-    connect(&m_client, &AcpClient::configOptionsChanged, this, &MainWindow::rebuildConfigCombos);
-    connect(&m_client, &AcpClient::modesChanged, this, &MainWindow::rebuildConfigCombos);
-    connect(&m_client, &AcpClient::configChangeSucceeded, this, [this](const QString &id) {
+    connect(c, &AcpClient::configOptionsChanged, this, [this, alive, active]() {
+        if (alive() && active()) rebuildConfigCombos();
+    });
+    connect(c, &AcpClient::modesChanged, this, [this, alive, active]() {
+        if (alive() && active()) rebuildConfigCombos();
+    });
+    connect(c, &AcpClient::configChangeSucceeded, this, [this, alive, active](const QString &id) {
+        if (!alive() || !active()) return;
         if (!m_commandUi || m_commandUiWait != CommandUiWait::Apply || m_pendingConfigId != id)
             return;
         if (!m_pendingPersistLine.isEmpty()) {
-            if (const int token = m_client.runQuietCommand(m_pendingPersistLine)) {
+            if (const int token = m_client->runQuietCommand(m_pendingPersistLine)) {
                 m_commandUiQuietTokens.insert(token);
                 m_commandUiWait = CommandUiWait::Persist;
                 return;
@@ -667,7 +1340,8 @@ void MainWindow::connectClient() {
         m_pendingPersistLine.clear();
         m_commandUi->endApply(true);
     });
-    connect(&m_client, &AcpClient::configChangeFailed, this, [this](const QString &id, const QString &message) {
+    connect(c, &AcpClient::configChangeFailed, this, [this, alive, active](const QString &id, const QString &message) {
+        if (!alive() || !active()) return;
         rebuildConfigCombos();
         if (m_commandUi && m_commandUiWait == CommandUiWait::Apply && m_pendingConfigId == id) {
             m_commandUiWait = CommandUiWait::None;
@@ -678,7 +1352,396 @@ void MainWindow::connectClient() {
         }
         showToast(tr("Couldn't change %1: %2").arg(id, message), 6000);
     });
-    connect(&m_client, &AcpClient::sessionStopped, this, [this]() { setActive(false); updateUiState(); });
+    connect(c, &AcpClient::sessionStopped, this, [this, tab, alive, active]() {
+        if (!alive()) return;
+        if (active()) { setActive(false); updateUiState(); }
+        else { tab->active = false; updateTabChrome(tab.get()); }
+    });
+}
+
+void MainWindow::onTabConnected(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->alive || !tab->client) return;
+    tab->conn = Conn::Connected;
+    tab->connError.clear();
+    if (isActiveTab(tab.get())) { m_conn = Conn::Connected; m_connError.clear(); updateUiState(); }
+    if (tab->pendingOpen != 0) {
+        const int kind = tab->pendingOpen;
+        const QString sid = tab->pendingResumeId;
+        const QString dir = tab->pendingCwd.isEmpty() ? tab->cwd : tab->pendingCwd;
+        tab->pendingOpen = 0;
+        tab->pendingResumeId.clear();
+        tab->pendingCwd.clear();
+        if (isActiveTab(tab.get())) {
+            onConnected();
+            if (kind == 1) startSession(dir);
+            else resumeSession(sid, dir);
+        } else {
+            tab->opening = true;
+            tab->active = false;
+            tab->title.clear();
+            tab->cwd = dir;
+            tab->everOpened = true;
+            if (tab->chat) tab->chat->clearConversation();
+            const bool ok = kind == 1 ? tab->client->newSession(dir) : tab->client->resumeSession(sid, dir);
+            if (!ok) {
+                tab->opening = false;
+                if (tab->chat) tab->chat->appendNotice(tr("Couldn't open the session in this tab."), ChatBlock::Error);
+            }
+            updateTabChrome(tab.get());
+        }
+        return;
+    }
+    if (isActiveTab(tab.get())) onConnected();
+    else updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabReady(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->alive || !tab->client) return;
+    tab->opening = false;
+    tab->active = true;
+    tab->everOpened = true;
+    if (tab->cwd.isEmpty()) tab->cwd = tab->client->sessionCwd();
+    SessionMetrics::instance().beginSession(tab->client->sessionId());
+    if (tab->chat) {
+        tab->chat->hideBanner();
+        tab->chat->setComposerEnabled(true, tr("Message Hermes…   / for commands"));
+    }
+    if (!tab->client->isRemote()) {
+        bool hasModelOption = false;
+        for (const auto &o : tab->client->configOptions())
+            if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
+        if (!hasModelOption && tab->client->availableModels().isEmpty()) tab->noProvider = true;
+    }
+    if (!tab->pendingTitle.isEmpty()) {
+        const QString title = tab->pendingTitle;
+        tab->pendingTitle.clear();
+        tab->client->runQuietCommand(QStringLiteral("/title ") + title);
+        tab->title = title;
+    }
+    if (!tab->pendingPrompt.isEmpty() && tab->chat) {
+        const QString text = tab->pendingPrompt;
+        const bool display = tab->pendingDisplay;
+        tab->pendingPrompt.clear();
+        if (display) tab->chat->appendUserMessage(text);
+        tab->lastCommand = text.startsWith(QLatin1Char('/')) ? text.section(QLatin1Char(' '), 0, 0) : QString();
+        if (tab->client->sendPrompt(text)) {
+            tab->busy = true;
+            tab->streamedChars = 0;
+            tab->turnStartMs = QDateTime::currentMSecsSinceEpoch();
+            tab->chat->setBusy(true, tab->lastCommand.isEmpty() ? tr("Thinking")
+                                                                 : tr("Running %1").arg(tab->lastCommand.section(' ', 0, 0)));
+        } else {
+            tab->chat->appendNotice(tr("Couldn't send that to Hermes."), ChatBlock::Error);
+        }
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabError(const std::shared_ptr<Tab> &tab, const QString &message) {
+    if (!tab || !tab->alive || !tab->client) return;
+    if (tab->busy && !tab->client->isBusy()) {
+        tab->busy = false;
+        if (tab->chat) { tab->chat->finalizeTurn(); tab->chat->setBusy(false); }
+    }
+    if (!tab->client->isConnected()) {
+        tab->conn = Conn::Failed;
+        tab->connError = message;
+        tab->opening = false;
+    } else {
+        showToast(message, 6000);
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabMessageChunk(const std::shared_ptr<Tab> &tab, const QString &text) {
+    if (!tab || !tab->alive) return;
+    static const QRegularExpression noProvider(QStringLiteral("not connected to any (AI )?provider"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    if (!tab->noProvider && text.contains(noProvider)) tab->noProvider = true;
+    if (tab->chat) tab->chat->appendAgentChunk(text);
+    tab->streamedChars += text.length();
+    if (tab->noProvider) updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabToolCallStarted(const std::shared_ptr<Tab> &tab, const QString &id,
+                                      const QString &title, const QString &kind) {
+    if (!tab || !tab->alive) return;
+    SessionMetrics::instance().noteToolCall();
+    if (tab->chat) tab->chat->addToolCall(id, title, kind);
+}
+
+void MainWindow::onTabTurnCompleted(const std::shared_ptr<Tab> &tab, const QString &stopReason,
+                                    qint64 inputTokens, qint64 outputTokens) {
+    if (!tab || !tab->alive) return;
+    tab->busy = false;
+    if (tab->chat) {
+        tab->chat->finalizeTurn();
+        tab->chat->setBusy(false);
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    SessionMetrics::instance().endTurn(stopReason, inputTokens, outputTokens, now);
+    const double secs = qMax<qint64>(1, now - tab->turnStartMs) / 1000.0;
+    if (inputTokens > 0 || outputTokens > 0) {
+        tab->tokensText = tr("↑ %1  ↓ %2 · %3 tok/s")
+                              .arg(shortCount(inputTokens), shortCount(outputTokens))
+                              .arg(outputTokens / secs, 0, 'f', 1);
+        tab->tokensTip = tr("Last response: %1 input tokens, %2 output tokens in %3 s")
+                             .arg(inputTokens).arg(outputTokens).arg(secs, 0, 'f', 1);
+    }
+    const qint64 elapsed = (now - tab->turnStartMs) / 1000;
+    if (tab->turnStartMs > 0)
+        tab->timerText = QStringLiteral("%1:%2").arg(elapsed / 60).arg(elapsed % 60, 2, 10, QLatin1Char('0'));
+    if (tab->chat) {
+        if (stopReason == QLatin1String("cancelled")) tab->chat->appendNotice(tr("Stopped"), ChatBlock::Warning);
+        else if (stopReason == QLatin1String("max_tokens"))
+            tab->chat->appendNotice(tr("Response cut short: the model hit its output limit."), ChatBlock::Warning);
+        else if (stopReason == QLatin1String("refusal"))
+            tab->chat->appendNotice(tr("The model declined to answer."), ChatBlock::Warning);
+    }
+    tab->lastCommand.clear();
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabTurnFailed(const std::shared_ptr<Tab> &tab, const QString &message) {
+    if (!tab || !tab->alive) return;
+    tab->busy = false;
+    tab->lastCommand.clear();
+    if (tab->chat) {
+        tab->chat->finalizeTurn();
+        tab->chat->setBusy(false);
+        tab->chat->appendNotice(ui::maskSecrets(message), ChatBlock::Error);
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QString &message) {
+    if (!tab || !tab->alive) return;
+    tab->opening = false;
+    tab->active = false;
+    if (tab->chat) {
+        if (!tab->pendingPrompt.isEmpty() && tab->chat->composerText().isEmpty())
+            tab->chat->setComposerText(tab->pendingPrompt);
+        tab->pendingPrompt.clear();
+        tab->chat->appendNotice(tr("Couldn't open the session: %1").arg(ui::maskSecrets(message)), ChatBlock::Error);
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabProcessExited(const std::shared_ptr<Tab> &tab, int code) {
+    if (!tab || !tab->alive) return;
+    if (tab->busy) {
+        tab->busy = false;
+        if (tab->chat) { tab->chat->finalizeTurn(); tab->chat->setBusy(false); }
+    }
+    tab->opening = false;
+    tab->active = false;
+    tab->conn = Conn::Failed;
+    tab->connError = code == 0 ? tr("Hermes exited.") : tr("Hermes exited unexpectedly (code %1).").arg(code);
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabAgentRestarting(const std::shared_ptr<Tab> &tab, int attempt, int delayMs) {
+    if (!tab || !tab->alive) return;
+    if (tab->busy) {
+        tab->busy = false;
+        if (tab->chat) { tab->chat->finalizeTurn(); tab->chat->setBusy(false); }
+    }
+    tab->conn = Conn::Reconnecting;
+    tab->opening = false;
+    tab->active = false;
+    tab->connError = tr("Reconnecting (attempt %1, in %2 s)…").arg(attempt).arg(delayMs / 1000.0, 0, 'f', 1);
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabAgentRestartFailed(const std::shared_ptr<Tab> &tab, const QString &message) {
+    if (!tab || !tab->alive) return;
+    if (tab->busy) {
+        tab->busy = false;
+        if (tab->chat) { tab->chat->finalizeTurn(); tab->chat->setBusy(false); }
+    }
+    tab->conn = Conn::Failed;
+    tab->connError = message;
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QString &sessionId) {
+    Q_UNUSED(sessionId);
+    if (!tab || !tab->alive) return;
+    tab->opening = false;
+    tab->active = true;
+    tab->everOpened = true;
+    SessionMetrics::instance().beginSession(tab->client->sessionId());
+    if (tab->chat) {
+        tab->chat->hideBanner();
+        tab->chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
+    }
+    if (!tab->client->isRemote()) {
+        bool hasModelOption = false;
+        for (const auto &o : tab->client->configOptions())
+            if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
+        if (!hasModelOption && tab->client->availableModels().isEmpty()) tab->noProvider = true;
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::openNewSessionOnTab(const std::shared_ptr<Tab> &tab, const QString &dir) {
+    if (!tab || !tab->client) return;
+    tab->opening = true;
+    tab->active = false;
+    tab->title.clear();
+    tab->cwd = dir;
+    tab->everOpened = true;
+    if (tab->chat) tab->chat->clearConversation();
+    if (!tab->client->newSession(dir)) {
+        tab->opening = false;
+        if (tab->chat) tab->chat->appendNotice(tr("Couldn't start a session in this tab."), ChatBlock::Error);
+    }
+    if (isActiveTab(tab.get())) { loadTabState(tab.get()); updateUiState(); }
+    else updateTabChrome(tab.get());
+}
+
+void MainWindow::openResumeOnTab(const std::shared_ptr<Tab> &tab, const QString &sessionId, const QString &dir) {
+    if (!tab || !tab->client) return;
+    tab->opening = true;
+    tab->active = false;
+    tab->title.clear();
+    tab->cwd = dir;
+    tab->everOpened = true;
+    if (tab->chat) tab->chat->clearConversation();
+    if (!tab->client->resumeSession(sessionId, dir)) {
+        tab->opening = false;
+        if (tab->chat) tab->chat->appendNotice(tr("Couldn't reopen that session."), ChatBlock::Error);
+    }
+    if (isActiveTab(tab.get())) { loadTabState(tab.get()); updateUiState(); }
+    else updateTabChrome(tab.get());
+}
+
+bool MainWindow::newTab() {
+    if (m_conn != Conn::Connected) {
+        showToast(tr("Hermes isn't connected yet."));
+        return false;
+    }
+    if (auto *cur = activeTab(); cur && isPristine(cur)) {
+        startSession(cwd());
+        return true;
+    }
+    const QString dir = cwd();
+    auto tab = createTab(dir);
+    tab->pendingOpen = 1;
+    tab->pendingCwd = dir;
+    const int idx = indexOfTab(tab.get());
+    activateTab(idx);
+    m_conn = Conn::Connecting;
+    m_connError.clear();
+    loadTabState(tab.get());
+    updateUiState();
+    startTabClient(tab);
+    return true;
+}
+
+void MainWindow::resumeInNewTab(const QString &sessionId, const QString &dir) {
+    if (m_conn != Conn::Connected) {
+        showToast(tr("Hermes isn't connected yet."));
+        return;
+    }
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        const auto &t = m_tabs.at(i);
+        if (!t || !t->alive) continue;
+        if ((t->client && t->client->sessionId() == sessionId) || t->pendingResumeId == sessionId) {
+            activateTab(i);
+            return;
+        }
+    }
+    const QString d = dir.isEmpty() ? cwd() : dir;
+    if (auto *cur = activeTab(); cur && isPristine(cur)) {
+        resumeSession(sessionId, d);
+        return;
+    }
+    auto tab = createTab(d);
+    tab->pendingOpen = 2;
+    tab->pendingResumeId = sessionId;
+    tab->pendingCwd = d;
+    const int idx = indexOfTab(tab.get());
+    activateTab(idx);
+    m_conn = Conn::Connecting;
+    m_connError.clear();
+    loadTabState(tab.get());
+    updateUiState();
+    startTabClient(tab);
+}
+
+void MainWindow::closeTabCleanup(const std::shared_ptr<Tab> &tab) {
+    if (!tab) return;
+    tab->alive = false;
+    if (tab->client) {
+        AcpClient *c = tab->client;
+        tab->client = nullptr;
+        QObject::disconnect(c, nullptr, this, nullptr);
+        c->shutdown();
+        c->deleteLater();
+    }
+    if (tab->chat) {
+        ChatPane *ch = tab->chat;
+        tab->chat = nullptr;
+        if (m_stack) m_stack->removeWidget(ch);
+        ch->deleteLater();
+    }
+    if (tab->button) {
+        QWidget *b = tab->button.data();
+        tab->button.clear();
+        if (m_tabRowLayout) m_tabRowLayout->removeWidget(b);
+        b->deleteLater();
+    }
+    tab->dot.clear();
+    tab->label.clear();
+    if (m_tabRow) m_tabRow->adjustSize();
+}
+
+bool MainWindow::closeTab(int index) {
+    if (index < 0 || index >= m_tabs.size()) return false;
+    auto tab = m_tabs.at(index);
+    if (!tab) return false;
+    const bool working = tab->busy || (tab->client && tab->client->isBusy());
+    if (working) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(tr("Close Tab"));
+        box.setText(tr("Hermes is still working in “%1”.").arg(tabTitle(index)));
+        box.setInformativeText(tr("Close this tab and stop the response? The other tabs are not affected."));
+        QPushButton *stopClose = box.addButton(tr("Stop && Close"), QMessageBox::DestructiveRole);
+        QPushButton *cancel = box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(cancel);
+        box.exec();
+        if (box.clickedButton() != stopClose) return false;
+        if (tab->client) tab->client->cancelTurn();
+    }
+    if (m_tabs.size() == 1) {
+        // The last tab closing means the window closes, as in a tabbed editor.
+        close();
+        return true;
+    }
+    const bool wasActive = index == m_activeTab;
+    if (wasActive) {
+        // Save the active members first so nothing is lost for the new tab.
+        saveActiveTabState();
+        if (auto *t = activeTab()) updateTabChrome(t);
+    }
+    closeTabCleanup(tab);
+    m_tabs.removeAt(index);
+    if (wasActive) {
+        m_activeTab = -1;
+        m_client = nullptr;
+        m_chat = nullptr;
+        const int next = qBound(0, index, m_tabs.size() - 1);
+        // loadTabState runs inside activateTab; ensure no old m_activeTab save
+        // happens by setting the index through activateTab's normal path.
+        m_activeTab = -1;
+        activateTab(next);
+    } else if (index < m_activeTab) {
+        --m_activeTab;
+    }
+    emit tabCountChanged(m_tabs.size());
+    return true;
 }
 
 // ─── Dynamic command menus ────────────────────────────────────────────────
@@ -816,7 +1879,7 @@ void MainWindow::rebuildConfigCombos() {
     for (QComboBox *c : qAsConst(m_configCombos)) c->deleteLater();
     m_configActions.clear();
     m_configCombos.clear();
-    if (!m_client.isReady()) { updateModelLabel(); return; }
+    if (!m_client->isReady()) { updateModelLabel(); return; }
 
     Theme &t = theme();
     auto addCombo = [&](const QString &key, const QString &category, const QString &name, const QString &description,
@@ -868,7 +1931,7 @@ void MainWindow::rebuildConfigCombos() {
         if (o.category == QLatin1String("mode")) return 2;
         return 3;
     };
-    QList<AcpClient::ConfigOption> options = m_client.configOptions();
+    QList<AcpClient::ConfigOption> options = m_client->configOptions();
     std::stable_sort(options.begin(), options.end(), [&](const auto &a, const auto &b) { return rank(a) < rank(b); });
     bool haveMode = false;
     for (const auto &o : options) {
@@ -878,15 +1941,15 @@ void MainWindow::rebuildConfigCombos() {
         const QString id = o.id;
         addCombo(id, o.category, o.name.isEmpty() ? id : o.name, o.description, o.choices, o.currentValue,
                  [this, id](const QString &v) {
-                     if (!m_client.setConfigOption(id, v)) showToast(tr("Couldn't change that setting right now."));
+                     if (!m_client->setConfigOption(id, v)) showToast(tr("Couldn't change that setting right now."));
                      updateModelLabel();
                  });
     }
-    if (!haveMode && !m_client.sessionModes().isEmpty()) {
+    if (!haveMode && !m_client->sessionModes().isEmpty()) {
         QList<AcpClient::ConfigChoice> modes;
-        for (const auto &m : m_client.sessionModes()) modes << AcpClient::ConfigChoice{m.id, m.name, m.description, QString()};
+        for (const auto &m : m_client->sessionModes()) modes << AcpClient::ConfigChoice{m.id, m.name, m.description, QString()};
         addCombo(QStringLiteral("__mode"), QStringLiteral("mode"), tr("Mode"), tr("How Hermes works in this session"), modes,
-                 m_client.currentModeId(), [this](const QString &v) { m_client.setMode(v); });
+                 m_client->currentModeId(), [this](const QString &v) { m_client->setMode(v); });
     }
     if (!m_configActions.isEmpty()) {
         auto *sep = new QAction(this);
@@ -916,7 +1979,7 @@ void MainWindow::rebuildPalette() {
         list << p;
     };
     const QString consiglio = tr("Consiglio");
-    for (const char *id : {"app:new-session", "app:stop", "app:end-session", "app:workspace",
+    for (const char *id : {"app:new-session", "app:new-tab", "app:close-tab", "app:stop", "app:end-session", "app:workspace",
                            "app:sidebar", "app:settings", "app:theme-light", "app:theme-dark",
                            "app:theme-system", "app:shortcuts"})
         app(id, consiglio);
@@ -964,17 +2027,17 @@ void MainWindow::rebuildPalette() {
 void MainWindow::refreshCommands() { startDiscovery(true); }
 
 void MainWindow::startDiscovery(bool force) {
-    if (!m_client.isReady()) return;
+    if (!m_client->isReady()) return;
     QList<CommandCatalog::AdvertisedCommand> adv;
-    for (const auto &c : m_client.slashCommands()) adv << CommandCatalog::AdvertisedCommand{c.name, c.description, c.hint};
+    for (const auto &c : m_client->slashCommands()) adv << CommandCatalog::AdvertisedCommand{c.name, c.description, c.hint};
     m_catalog.setAdvertised(adv);
-    const QString version = m_client.agentVersion();
+    const QString version = m_client->agentVersion();
     if (!force && m_discoveredVersion == version && m_catalog.listingComplete()) return;
     if (m_discoveryPages > 0) return;   // already running
     m_discoveredVersion = version;
     m_discoveryPages = 1;
     m_catalog.beginListing();
-    if (const int token = m_client.runQuietCommand(QStringLiteral("/commands 1")))
+    if (const int token = m_client->runQuietCommand(QStringLiteral("/commands 1")))
         m_discoveryQuietTokens.insert(token);
     else
         m_discoveryPages = 0;
@@ -1002,14 +2065,14 @@ void MainWindow::onQuietCommandFinished(const QString &command, const QString &o
         const int next = m_catalog.addListedPage(page);
         if (next > 0 && m_discoveryPages < kMaxDiscoveryPages) {
             ++m_discoveryPages;
-            if (const int tok = m_client.runQuietCommand(QStringLiteral("/commands %1").arg(next)))
+            if (const int tok = m_client->runQuietCommand(QStringLiteral("/commands %1").arg(next)))
                 m_discoveryQuietTokens.insert(tok);
             else
                 m_discoveryPages = 0;
             return;
         }
         m_discoveryPages = 0;
-        m_catalog.saveCache(m_client.agentVersion());
+        m_catalog.saveCache(m_client->agentVersion());
         return;
     }
     // A stale command-UI token after the dialog closed is ignored on purpose.
@@ -1024,7 +2087,7 @@ bool MainWindow::runCommand(const QString &line) {
         showToast(tr("Hermes isn't connected yet."));
         return false;
     }
-    if (m_busy || m_client.isBusy()) {
+    if (m_busy || m_client->isBusy()) {
         showToast(tr("Hermes is busy — wait for the response to finish, or press Esc to stop it."));
         return false;
     }
@@ -1033,15 +2096,15 @@ bool MainWindow::runCommand(const QString &line) {
 }
 
 void MainWindow::sendOrQueue(const QString &text, bool display) {
-    if (!m_client.isReady()) {
+    if (!m_client->isReady()) {
         m_pendingPrompt = text;
         m_pendingDisplay = display;
-        if (!m_opening) startNewSession();
+        if (!m_opening) startSession(cwd());
         return;
     }
     if (display) m_chat->appendUserMessage(text);
     m_lastCommand = text.startsWith(QLatin1Char('/')) ? text.section(QLatin1Char(' '), 0, 0) : QString();
-    if (!m_client.sendPrompt(text)) {
+    if (!m_client->sendPrompt(text)) {
         m_chat->appendNotice(tr("Couldn't send that to Hermes."), ChatBlock::Error);
         return;
     }
@@ -1070,7 +2133,7 @@ QDialog *MainWindow::createCommandDialog(const QString &name, const QString &pre
         return d;
     }
     auto *d = new CommandHostDialog(plan, cmd, this);
-    d->setConfigOptions(m_client.configOptions(), m_client.availableModels());
+    d->setConfigOptions(m_client->configOptions(), m_client->availableModels());
     d->setSessionTitle(m_sessionTitle);
     return d;
 }
@@ -1171,7 +2234,7 @@ void MainWindow::seedCommandHost(CommandHostDialog *dialog) {
     }
     const QStringList seeds = CommandUi::seedCommands(dialog->plan());
     if (seeds.isEmpty()) return;
-    if (!m_client.isReady()) {
+    if (!m_client->isReady()) {
         dialog->setBodyText(tr("Connect to Hermes to load this report."));
         return;
     }
@@ -1179,7 +2242,7 @@ void MainWindow::seedCommandHost(CommandHostDialog *dialog) {
     m_pendingQuietLines = seeds.mid(1);
     m_commandUiWait = CommandUiWait::Seed;
     dialog->setBusy(true);
-    if (const int token = m_client.runQuietCommand(seeds.first())) {
+    if (const int token = m_client->runQuietCommand(seeds.first())) {
         m_commandUiQuietTokens.insert(token);
     } else {
         dialog->setBusy(false);
@@ -1206,7 +2269,7 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
             return;
         }
         dialog->endApply(true);
-        resumeSession(id, dir);
+        resumeInNewTab(id, dir);
         return;
     }
     if (request.method == CommandApply::ClientQueue) {
@@ -1217,15 +2280,15 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         pumpPromptQueue();
         return;
     }
-    if (request.method == CommandApply::ForkSession && m_client.canForkSessions()) {
-        if (m_busy || m_client.isBusy()) {
+    if (request.method == CommandApply::ForkSession && m_client->canForkSessions()) {
+        if (m_busy || m_client->isBusy()) {
             dialog->endApply(false, tr("Wait for the current turn to finish, then branch."));
             return;
         }
         m_forkDialog = dialog;
         m_forkTitle = request.value.trimmed();
         m_forkStay = request.stayHere;
-        if (m_client.forkSession(m_client.sessionCwd())) return;
+        if (m_client->forkSession(m_client->sessionCwd())) return;
         m_forkDialog.clear();
         m_forkTitle.clear();
         dialog->endApply(false, tr("Couldn't branch this session right now."));
@@ -1251,7 +2314,7 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     if (request.method == CommandApply::ConfigOption) {
         QString id = request.configId;
         if (id.isEmpty()) {
-            for (const auto &o : m_client.configOptions()) {
+            for (const auto &o : m_client->configOptions()) {
                 if (o.category == dialog->plan().configCategory || o.id == dialog->plan().name) {
                     id = o.id;
                     break;
@@ -1259,14 +2322,14 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
             }
         }
         bool have = false;
-        for (const auto &o : m_client.configOptions()) if (o.id == id) have = true;
+        for (const auto &o : m_client->configOptions()) if (o.id == id) have = true;
         QString previous;
-        for (const auto &o : m_client.configOptions())
+        for (const auto &o : m_client->configOptions())
             if (o.id == id) previous = o.currentValue;
         if (have && !id.isEmpty()) {
             if (previous == request.value) {
                 if (!request.persistLine.isEmpty()) {
-                    if (const int token = m_client.runQuietCommand(request.persistLine)) {
+                    if (const int token = m_client->runQuietCommand(request.persistLine)) {
                         m_commandUiQuietTokens.insert(token);
                         m_commandUiWait = CommandUiWait::Persist;
                         return;
@@ -1275,7 +2338,7 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
                 dialog->endApply(true);
                 return;
             }
-            if (m_client.setConfigOption(id, request.value)) {
+            if (m_client->setConfigOption(id, request.value)) {
                 m_pendingConfigId = id;
                 m_pendingPersistLine = request.persistLine;
                 m_commandUiWait = CommandUiWait::Apply;
@@ -1287,7 +2350,7 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     QStringList lines = request.quietLines;
     if (lines.isEmpty() && !request.quietLine.isEmpty()) lines << request.quietLine;
     int applyToken = 0;
-    if (!m_client.isReady() || lines.isEmpty() || !(applyToken = m_client.runQuietCommand(lines.first()))) {
+    if (!m_client->isReady() || lines.isEmpty() || !(applyToken = m_client->runQuietCommand(lines.first()))) {
         dialog->endApply(false, tr("Couldn't apply that change right now."));
         m_commandUiWait = CommandUiWait::None;
         m_pendingQuietLines.clear();
@@ -1333,7 +2396,7 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     auto runNextQuiet = [&](CommandUiWait stay) -> bool {
         if (m_pendingQuietLines.isEmpty()) return false;
         const QString next = m_pendingQuietLines.takeFirst();
-        const int token = m_client.runQuietCommand(next);
+        const int token = m_client->runQuietCommand(next);
         if (!token) {
             m_pendingQuietLines.clear();
             return false;
@@ -1407,7 +2470,7 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     ingest(command, output);
     if (runNextQuiet(CommandUiWait::Apply)) return;
     if (!m_pendingPersistLine.isEmpty()) {
-        if (const int token = m_client.runQuietCommand(m_pendingPersistLine)) {
+        if (const int token = m_client->runQuietCommand(m_pendingPersistLine)) {
             m_commandUiQuietTokens.insert(token);
             m_commandUiWait = CommandUiWait::Persist;
             return;
@@ -1428,7 +2491,7 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
 
 void MainWindow::runCommandCli(CommandHostDialog *dialog, const CommandApplyRequest &request) {
     if (!dialog) return;
-    if (!HostManager::active().isLocal() || m_client.isRemote()) {
+    if (!HostManager::active().isLocal() || m_client->isRemote()) {
         dialog->endApply(false, tr("This runs the hermes command-line tool on this computer, which "
                                    "can't reach a Hermes on another machine."));
         return;
@@ -1443,7 +2506,7 @@ void MainWindow::runCommandCli(CommandHostDialog *dialog, const CommandApplyRequ
     const int timeout = kind == QLatin1String("skills-install") ? 300000 : 120000;
     // The hermes this window connected with (a chosen path, the test fake), not
     // whatever else is on PATH.
-    const QString exe = !m_client.resolvedExecutable().isEmpty() ? m_client.resolvedExecutable()
+    const QString exe = !m_client->resolvedExecutable().isEmpty() ? m_client->resolvedExecutable()
                       : (!m_executable.isEmpty() ? m_executable : HermesCli::executable());
     HermesCli::runOn(exe, args, dialog, [this, guard, kind, args](int code, const QString &rawOut) {
         CommandHostDialog *d = guard.data();
@@ -1522,7 +2585,7 @@ HermesSetupDialog *MainWindow::openHermesSetup() {
             // command line no longer applies.
             m_executable.clear();
             HermesCli::setRunExecutable(QString());
-            if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
+            if (m_conn == Conn::Failed || !m_client->isConnected()) connectToHermes();
             else onPaletteAction(QStringLiteral("app:restart"));
         }
         updateUiState();
@@ -1534,23 +2597,26 @@ HermesSetupDialog *MainWindow::openHermesSetup() {
 
 void MainWindow::pumpPromptQueue() {
     if (m_promptQueue.isEmpty() || m_conn != Conn::Connected || m_opening) return;
-    if (m_busy || m_client.isBusy()) return;   // onTurnCompleted pumps again
+    if (m_busy || m_client->isBusy()) return;   // onTurnCompleted pumps again
     sendOrQueue(m_promptQueue.takeFirst(), true);
 }
 
 SettingsDialog *MainWindow::openSettings(const QString &page) {
     if (!m_settings) {
-        auto *dlg = new SettingsDialog(&m_client, &m_fonts, this);
+        auto *dlg = new SettingsDialog(m_client, &m_fonts, this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         dlg->setShortcuts(shortcutList());
         connect(dlg, &SettingsDialog::restartRequested, this, [this]() { onPaletteAction(QStringLiteral("app:restart")); });
-        connect(dlg, &SettingsDialog::autoRestartChanged, this, [this](bool on) { m_client.setAutoRestart(on); });
+        connect(dlg, &SettingsDialog::autoRestartChanged, this, [this](bool on) {
+            for (const auto &tab : qAsConst(m_tabs))
+                if (tab && tab->client) tab->client->setAutoRestart(on);
+        });
         connect(dlg, &SettingsDialog::executableChanged, this, [this]() {
             if (m_conn == Conn::Failed) connectToHermes();
             else showToast(tr("The new Hermes executable is used the next time the agent restarts."), 6000);
         });
         connect(dlg, &SettingsDialog::connectionChanged, this, [this]() {
-            if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
+            if (m_conn == Conn::Failed || !m_client->isConnected()) connectToHermes();
             else showToast(tr("The connection setting is used the next time the agent restarts."), 6000);
         });
         connect(dlg, &SettingsDialog::providerChanged, this, &MainWindow::providerApplied);
@@ -1572,16 +2638,25 @@ QString MainWindow::cwd() const {
     return ws.isEmpty() ? QDir::homePath() : ws;
 }
 
-void MainWindow::startNewSession() { startSession(cwd()); }
+void MainWindow::startNewSession() {
+    if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
+    if (auto *t = activeTab(); t && isPristine(t)) {
+        startSession(cwd());
+        return;
+    }
+    newTab();
+}
 
 void MainWindow::startSession(const QString &dir) {
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
-    if (m_busy) m_client.cancelTurn();
+    if (!m_client || !m_chat) return;
+    if (m_busy) m_client->cancelTurn();
     m_chat->clearConversation();
     m_cwd = dir;
     m_sessionTitle.clear();
     m_opening = true;
-    if (!m_client.newSession(dir)) {
+    if (auto *t = activeTab()) { t->everOpened = true; t->title.clear(); t->cwd = dir; }
+    if (!m_client->newSession(dir)) {
         m_opening = false;
         showToast(tr("Couldn't start a session."));
     }
@@ -1590,12 +2665,14 @@ void MainWindow::startSession(const QString &dir) {
 
 void MainWindow::resumeSession(const QString &sessionId, const QString &dir) {
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
-    if (m_busy) m_client.cancelTurn();
+    if (!m_client || !m_chat) return;
+    if (m_busy) m_client->cancelTurn();
     m_chat->clearConversation();
     m_cwd = dir.isEmpty() ? cwd() : dir;
     m_sessionTitle.clear();
     m_opening = true;
-    if (!m_client.resumeSession(sessionId, m_cwd)) {
+    if (auto *t = activeTab()) { t->everOpened = true; t->title.clear(); t->cwd = m_cwd; }
+    if (!m_client->resumeSession(sessionId, m_cwd)) {
         m_opening = false;
         showToast(tr("Couldn't reopen that session."));
     }
@@ -1603,8 +2680,9 @@ void MainWindow::resumeSession(const QString &sessionId, const QString &dir) {
 }
 
 void MainWindow::stopSession() {
+    if (!m_client) return;
     if (m_busy) endTurnUi();
-    m_client.stopSession();
+    m_client->stopSession();
     setActive(false);
     rebuildConfigCombos();
     updateUiState();
@@ -1612,26 +2690,47 @@ void MainWindow::stopSession() {
 }
 
 void MainWindow::refreshSessionList() {
-    if (m_client.isConnected()) m_client.listSessions(m_cwd);
+    if (m_client && m_client->isConnected()) m_client->listSessions(m_cwd);
 }
 
 void MainWindow::setActive(bool active) {
     m_active = active;
-    m_rail->setSessionActive(active, m_sessionTitle.isEmpty() ? tr("New session") : m_sessionTitle,
-                             active ? m_client.sessionCwd() : QString(), active ? m_client.sessionId() : QString());
+    if (m_rail) {
+        m_rail->setSessionActive(active, m_sessionTitle.isEmpty() ? tr("New session") : m_sessionTitle,
+                                 active && m_client ? m_client->sessionCwd() : QString(),
+                                 active && m_client ? m_client->sessionId() : QString());
+    }
+    if (auto *t = activeTab()) {
+        t->active = active;
+        t->title = m_sessionTitle;
+        updateTabChrome(t);
+    }
 }
 
 void MainWindow::onSessionStarted(const QString &dir) {
+    const QString target = !dir.isEmpty() ? dir : cwd();
     if (!dir.isEmpty() && dir != m_cwd) {
         m_cwd = dir;
         QSettings().setValue(QStringLiteral("session/workspace"), dir);
     }
-    startSession(cwd());
+    if (auto *cur = activeTab(); cur && isPristine(cur)) startSession(target);
+    else {
+        auto tab = createTab(target);
+        tab->pendingOpen = 1;
+        tab->pendingCwd = target;
+        const int idx = indexOfTab(tab.get());
+        activateTab(idx);
+        m_conn = Conn::Connecting;
+        m_connError.clear();
+        loadTabState(tab.get());
+        updateUiState();
+        startTabClient(tab);
+    }
 }
 
 void MainWindow::onStopRequested() { stopSession(); }
 
-void MainWindow::onResumeRequested(const QString &sessionId, const QString &dir) { resumeSession(sessionId, dir); }
+void MainWindow::onResumeRequested(const QString &sessionId, const QString &dir) { resumeInNewTab(sessionId, dir); }
 
 bool MainWindow::openDialogForTypedCommand(const QString &text) {
     // Bug 013: a "/command" typed, pasted or recalled in the composer, or sent
@@ -1657,7 +2756,7 @@ void MainWindow::onPromptSubmitted(const QString &raw) {
     if (text.isEmpty()) return;
     if (m_conn != Conn::Connected) { showToast(tr("Hermes isn't connected yet.")); return; }
     if (openDialogForTypedCommand(text)) return;
-    if (m_busy || m_client.isBusy()) { showToast(tr("Hermes is still answering — press Esc to stop it.")); return; }
+    if (m_busy || m_client->isBusy()) { showToast(tr("Hermes is still answering — press Esc to stop it.")); return; }
     sendOrQueue(text, true);
 }
 
@@ -1671,13 +2770,13 @@ void MainWindow::onConnected() {
     refreshSessionList();
     updateUiState();
     rebuildPalette();
-    if (!m_pendingPrompt.isEmpty() && !m_client.isReady() && !m_opening) startNewSession();
+    if (!m_pendingPrompt.isEmpty() && !m_client->isReady() && !m_opening) startSession(cwd());
     // Just installed: the next step is a model. Open the connect-a-model dialog
     // by itself — it probes this computer and the LAN and fills the model list
     // — instead of leaving the user to find the banner.
-    if (m_offerProviderSetup && !m_client.isRemote()) {
+    if (m_offerProviderSetup && !m_client->isRemote()) {
         QTimer::singleShot(300, this, [this]() {
-            if (m_offerProviderSetup && m_conn == Conn::Connected && !m_providerDialog && !m_client.isRemote())
+            if (m_offerProviderSetup && m_conn == Conn::Connected && !m_providerDialog && !m_client->isRemote())
                 openProviderSetup();
         });
     }
@@ -1696,7 +2795,7 @@ void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
     const QDateTime now = QDateTime::currentDateTime();
     int shown = 0;
     for (const auto &s : sessions) {
-        if (s.id == m_client.sessionId()) continue;
+        if (s.id == m_client->sessionId()) continue;
         if (++shown > 12) break;
         const QString title = s.title.isEmpty() ? tr("Untitled session") : s.title;
         QString when;
@@ -1706,7 +2805,7 @@ void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
         a->setToolTip(s.cwd.isEmpty() ? title : QStringLiteral("%1 — %2").arg(title, s.cwd));
         a->setData(QStringList{s.id, s.cwd});
         const QString id = s.id, dir = s.cwd;
-        connect(a, &QAction::triggered, this, [this, id, dir]() { resumeSession(id, dir); });
+        connect(a, &QAction::triggered, this, [this, id, dir]() { resumeInNewTab(id, dir); });
     }
     if (shown == 0) {
         QAction *none = m_recentMenu->addAction(tr("No recent sessions"));
@@ -1718,25 +2817,25 @@ void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
 void MainWindow::onReady() {
     m_opening = false;
     setActive(true);
-    SessionMetrics::instance().beginSession(m_client.sessionId());
+    SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
     rebuildConfigCombos();
-    if (!m_client.isRemote()) {
+    if (!m_client->isRemote()) {
         // An unconfigured Hermes opens sessions fine but offers no model.
         bool hasModelOption = false;
-        for (const auto &o : m_client.configOptions())
+        for (const auto &o : m_client->configOptions())
             if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
         // Only ever evidence of "no provider": Hermes 1.0 advertises a model
         // option even when nothing is configured, so its presence proves
         // nothing (hermes status decides that).
-        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
+        if (!hasModelOption && m_client->availableModels().isEmpty()) setNoProvider(true);
     }
     startDiscovery(false);
     if (!m_pendingTitle.isEmpty()) {
         // A new branch: name it the way the Branch dialog asked.
         const QString title = m_pendingTitle;
         m_pendingTitle.clear();
-        m_client.runQuietCommand(QStringLiteral("/title ") + title);
+        m_client->runQuietCommand(QStringLiteral("/title ") + title);
         m_sessionTitle = title;
         setActive(true);
     }
@@ -1751,8 +2850,8 @@ void MainWindow::onReady() {
 }
 
 void MainWindow::onError(const QString &message) {
-    if (m_busy && !m_client.isBusy()) endTurnUi();
-    if (!m_client.isConnected()) {
+    if (m_busy && !m_client->isBusy()) endTurnUi();
+    if (!m_client->isConnected()) {
         m_conn = Conn::Failed;
         m_connError = message;
         m_opening = false;
@@ -1782,11 +2881,8 @@ void MainWindow::onToolCallUpdated(const QString &id, const QString &status, con
     m_chat->updateToolCall(id, status, output);
 }
 
-void MainWindow::onContextUsage(int used, int size) {
-    if (size <= 0) return;
-    SessionMetrics::instance().noteContext(used, size);
-    updateContextTrend();
-
+void MainWindow::updateContextDisplay(int used, int size) {
+    if (!m_contextBar || size <= 0) return;
     const int pct = qBound(0, int((qint64(used) * 100) / size), 100);
     m_contextBar->setValue(pct);
     const char *level = pct >= 90 ? "danger" : pct >= 70 ? "warn" : "ok";
@@ -1812,6 +2908,27 @@ void MainWindow::onContextUsage(int used, int size) {
     m_contextSpark->setVisible(!m_contextSpark->values().isEmpty());
 }
 
+void MainWindow::clearContextDisplay() {
+    if (!m_contextLabel) return;
+    m_contextLabel->clear();
+    m_contextLabel->setToolTip(QString());
+    m_contextBar->setValue(0);
+    m_contextBar->setToolTip(QString());
+    m_contextSpark->setValues({});
+    m_contextSpark->setToolTip(QString());
+    m_contextLabel->hide();
+    m_contextBar->hide();
+    m_contextSpark->hide();
+}
+
+void MainWindow::onContextUsage(int used, int size) {
+    if (size <= 0) return;
+    SessionMetrics::instance().noteContext(used, size);
+    updateContextTrend();
+    updateContextDisplay(used, size);
+    syncActiveTab();
+}
+
 // Redraw the trend from what Hermes reported for this session. The series is
 // percentages of the window, so two sessions stay comparable (fixed 0…100).
 // The files panel shows the workspace of the host the session runs on: local
@@ -1829,9 +2946,9 @@ void MainWindow::openFilesPanel() {
 }
 
 void MainWindow::updateContextTrend() {
-    if (!m_contextSpark) return;
+    if (!m_contextSpark || !m_client) return;
     auto &metrics = SessionMetrics::instance();
-    const QString id = m_client.sessionId();
+    const QString id = m_client->sessionId();
     if (id.isEmpty()) return;
     const QList<double> series = metrics.contextPercentSeries(id);
     m_contextSpark->setValues(series);
@@ -1846,7 +2963,7 @@ void MainWindow::onSessionTitle(const QString &title) {
 
 void MainWindow::onCommandsUpdated() {
     QList<CommandCatalog::AdvertisedCommand> adv;
-    for (const auto &c : m_client.slashCommands()) adv << CommandCatalog::AdvertisedCommand{c.name, c.description, c.hint};
+    for (const auto &c : m_client->slashCommands()) adv << CommandCatalog::AdvertisedCommand{c.name, c.description, c.hint};
     m_catalog.setAdvertised(adv);
 }
 
@@ -1922,7 +3039,7 @@ QString withThousands(const QString &n) {
 // Hermes reports most turn failures as a bare "Internal error" and writes the
 // real reason to its log. Read what it logged during this turn and say it.
 void MainWindow::diagnoseTurnFailure(const QString &shown) {
-    if (m_client.isRemote() || !HostManager::active().isLocal()) return;
+    if (m_client->isRemote() || !HostManager::active().isLocal()) return;
     const QString logged = logSince(hermesErrorsLog(), m_turnLogOffset);
     static const QRegularExpression small(
         QStringLiteral("Model (\\S+) has a context window of ([\\d,]+) tokens, which is below the minimum ([\\d,]+)"));
@@ -1948,7 +3065,7 @@ void MainWindow::diagnoseTurnFailure(const QString &shown) {
 
 // Ask the configured model server whether it answers at all.
 void MainWindow::checkEndpointDuringTurn() {
-    if (m_client.isRemote() || !HostManager::active().isLocal()) return;
+    if (m_client->isRemote() || !HostManager::active().isLocal()) return;
     const int seq = ++m_providerCheckSeq;
     QPointer<MainWindow> self(this);
     HermesConfig::read({QStringLiteral("model.base_url"), QStringLiteral("model.provider")}, this,
@@ -1996,29 +3113,62 @@ void MainWindow::onSessionFailed(const QString &message) {
     updateUiState();
 }
 
+QString MainWindow::permKey(AcpClient *client, const QString &requestKey) const {
+    return QString::number(reinterpret_cast<quintptr>(client), 16) + QLatin1Char('|') + requestKey;
+}
+
 void MainWindow::onPermissionRequested(const AcpClient::PermissionRequest &request) {
+    if (auto tab = activeTabShared()) onTabPermissionRequested(tab, request);
+}
+
+void MainWindow::onTabPermissionRequested(const std::shared_ptr<Tab> &tab, const AcpClient::PermissionRequest &request) {
+    if (!tab || !tab->alive || !tab->client) return;
     auto *dlg = new PermissionDialog(request, this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     const QString key = request.key;
-    connect(dlg, &QDialog::finished, this, [this, dlg, key](int result) {
-        m_permissionDialogs.remove(key);
+    const QString mapKey = permKey(tab->client, key);
+    QPointer<AcpClient> owner(tab->client);
+    tab->approvals++;
+    updateTabChrome(tab.get());
+    connect(dlg, &QDialog::finished, this, [this, dlg, key, mapKey, owner](int result) {
+        m_permissionDialogs.remove(mapKey);
         const QString choice = dlg->choice();
-        if (result != QDialog::Accepted || choice.isEmpty() || !m_client.respondPermission(key, choice))
-            m_client.cancelPermission(key);
-        updateUiState();
+        if (owner) {
+            if (result != QDialog::Accepted || choice.isEmpty() || !owner->respondPermission(key, choice))
+                owner->cancelPermission(key);
+            if (auto t = findTabByClient(owner.data())) {
+                t->approvals = qMax(0, t->approvals - 1);
+                updateTabChrome(t.get());
+            }
+        }
+        if (isActiveTab(activeTab())) updateUiState();
     });
-    m_permissionDialogs.insert(key, dlg);
-    m_stateDot->setState(QStringLiteral("warn"));
-    m_stateLabel->setText(tr("Waiting for your approval…"));
+    m_permissionDialogs.insert(mapKey, PermissionBinding{dlg, owner});
+    if (isActiveTab(tab.get())) {
+        m_stateDot->setState(QStringLiteral("warn"));
+        m_stateLabel->setText(tr("Waiting for your approval…"));
+    }
     QApplication::alert(this);
     dlg->open();
 }
 
-void MainWindow::onPermissionCancelled(const QString &key) {
-    if (auto dlg = m_permissionDialogs.take(key)) {
-        dlg->disconnect(this);
-        dlg->close();
+void MainWindow::cancelTabPermission(AcpClient *client, const QString &key) {
+    const QString mapKey = permKey(client, key);
+    if (m_permissionDialogs.contains(mapKey)) {
+        const PermissionBinding binding = m_permissionDialogs.take(mapKey);
+        if (binding.dialog) {
+            binding.dialog->disconnect(this);
+            binding.dialog->close();
+        }
+        if (auto t = findTabByClient(client)) {
+            t->approvals = qMax(0, t->approvals - 1);
+            updateTabChrome(t.get());
+        }
     }
+}
+
+void MainWindow::onPermissionCancelled(const QString &key) {
+    cancelTabPermission(m_client, key);
     updateUiState();
 }
 
@@ -2041,26 +3191,27 @@ void MainWindow::onAgentRestartFailed(const QString &message) {
 void MainWindow::onAgentVersionChanged(const QString &oldVersion, const QString &newVersion) {
     m_discoveredVersion.clear();   // re-read the command list for the new version
     m_chat->appendNotice(tr("Hermes updated %1 → %2 — refreshing commands").arg(oldVersion, newVersion), ChatBlock::Success);
-    if (m_client.isReady()) startDiscovery(true);
+    showToast(tr("Hermes updated %1 → %2").arg(oldVersion, newVersion), 5000);
+    if (m_client->isReady()) startDiscovery(true);
 }
 
 void MainWindow::onSessionRestored(const QString &sessionId) {
     Q_UNUSED(sessionId);
     m_opening = false;
     setActive(true);
-    SessionMetrics::instance().beginSession(m_client.sessionId());
+    SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
     m_chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
     rebuildConfigCombos();
-    if (!m_client.isRemote()) {
+    if (!m_client->isRemote()) {
         // An unconfigured Hermes opens sessions fine but offers no model.
         bool hasModelOption = false;
-        for (const auto &o : m_client.configOptions())
+        for (const auto &o : m_client->configOptions())
             if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
         // Only ever evidence of "no provider": Hermes 1.0 advertises a model
         // option even when nothing is configured, so its presence proves
         // nothing (hermes status decides that).
-        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
+        if (!hasModelOption && m_client->availableModels().isEmpty()) setNoProvider(true);
     }
     startDiscovery(false);
     updateUiState();
@@ -2071,8 +3222,21 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
 void MainWindow::onPaletteAction(const QString &id) {
     if (id.startsWith(QLatin1Char('/'))) { triggerCommand(id.mid(1)); return; }
     if (id == QLatin1String("app:new-session")) startNewSession();
-    else if (id == QLatin1String("app:end-session")) { if (m_client.isReady()) stopSession(); }
-    else if (id == QLatin1String("app:stop")) { if (m_busy) m_client.cancelTurn(); }
+    else if (id == QLatin1String("app:new-tab")) newTab();
+    else if (id == QLatin1String("app:close-tab")) { if (m_activeTab >= 0) closeTab(m_activeTab); }
+    else if (id == QLatin1String("app:next-tab")) {
+        if (m_tabs.size() > 1) activateTab((m_activeTab + 1) % m_tabs.size());
+    }
+    else if (id == QLatin1String("app:prev-tab")) {
+        if (m_tabs.size() > 1) activateTab((m_activeTab - 1 + m_tabs.size()) % m_tabs.size());
+    }
+    else if (id.startsWith(QLatin1String("app:tab-"))) {
+        bool ok = false;
+        const int n = id.mid(8).toInt(&ok);
+        if (ok && n >= 1 && n <= m_tabs.size()) activateTab(n - 1);
+    }
+    else if (id == QLatin1String("app:end-session")) { if (m_client && m_client->isReady()) stopSession(); }
+    else if (id == QLatin1String("app:stop")) { if (m_busy) m_client->cancelTurn(); }
     else if (id == QLatin1String("app:settings")) openSettings();
     else if (id == QLatin1String("app:agent-settings")) openSettings(QStringLiteral("agent"));
     else if (id == QLatin1String("app:quit")) close();
@@ -2097,14 +3261,14 @@ void MainWindow::onPaletteAction(const QString &id) {
         }
     }
     else if (id == QLatin1String("app:refresh-commands")) {
-        if (!m_client.isReady()) { showToast(tr("Start a session to read the command list from Hermes.")); return; }
+        if (!m_client->isReady()) { showToast(tr("Start a session to read the command list from Hermes.")); return; }
         startDiscovery(true);
         showToast(tr("Refreshing the command list from Hermes…"), 2500);
     }
     else if (id == QLatin1String("app:dismiss-provider-offer")) { m_offerProviderSetup = false; updateUiState(); }
     else if (id == QLatin1String("app:configure-provider")) {
         m_offerProviderSetup = false;
-        if (!m_client.isRemote() && HostManager::active().isLocal()) {
+        if (!m_client->isRemote() && HostManager::active().isLocal()) {
             openProviderSetup();
         } else {
             openCloudProviderSetup();
@@ -2129,11 +3293,11 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:check-updates")) openSettings(QStringLiteral("agent"));
     else if (id == QLatin1String("app:restart") || id == QLatin1String("app:retry")) {
         if (m_busy) endTurnUi();
-        if (m_conn == Conn::Failed && !m_client.isConnected()) { connectToHermes(); return; }
+        if (m_conn == Conn::Failed && !m_client->isConnected()) { connectToHermes(); return; }
         m_conn = Conn::Reconnecting;
         m_connError = tr("Restarting Hermes…");
         updateUiState();
-        m_client.restartAgent();
+        m_client->restartAgent();
     }
     else if (id == QLatin1String("app:sidebar")) {
         const bool show = m_actions.value(id)->isChecked();
@@ -2161,12 +3325,12 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:resume-last")) {
         for (QAction *a : m_recentMenu->actions()) {
             const QStringList d = a->data().toStringList();
-            if (d.size() == 2) { resumeSession(d[0], d[1]); return; }
+            if (d.size() == 2) { resumeInNewTab(d[0], d[1]); return; }
         }
     }
     else if (id == QLatin1String("app:about")) {
-        const QString agent = m_client.agentVersion().isEmpty()
-            ? tr("not connected") : QStringLiteral("%1 %2").arg(m_client.agentName(), m_client.agentVersion());
+        const QString agent = m_client->agentVersion().isEmpty()
+            ? tr("not connected") : QStringLiteral("%1 %2").arg(m_client->agentName(), m_client->agentVersion());
         QMessageBox box(this);
         box.setWindowTitle(tr("About Consiglio"));
         box.setIconPixmap(QIcon(QStringLiteral(":/logo.svg")).pixmap(theme().px(56), theme().px(56)));
@@ -2183,7 +3347,7 @@ void MainWindow::onPaletteAction(const QString &id) {
 // ─── Model provider ───────────────────────────────────────────────────────
 
 void MainWindow::checkProvider() {
-    if (m_client.isRemote() || !HostManager::active().isLocal()) {
+    if (m_client->isRemote() || !HostManager::active().isLocal()) {
         setNoProvider(false);
         return;
     }
@@ -2220,11 +3384,11 @@ LocalProviderDialog *MainWindow::openProviderSetup() {
 
 void MainWindow::openCloudProviderSetup() {
     QList<QStringList> advertised;
-    for (const auto &m : m_client.authMethods())
+    for (const auto &m : m_client->authMethods())
         if (m.type == QLatin1String("terminal") && !m.args.isEmpty()) advertised << m.args;
     const QStringList args = HermesCli::providerSetupArgs(advertised);
     const QString command = QStringLiteral("hermes ") + args.join(QLatin1Char(' '));
-    if (m_client.isRemote() || !HostManager::active().isLocal()) {
+    if (m_client->isRemote() || !HostManager::active().isLocal()) {
         QMessageBox::information(this, tr("Configure Provider"),
             tr("Hermes runs on %1. Run this there, then restart the agent:\n\n    %2")
                 .arg(HostManager::active().displayName(), command));
@@ -2318,9 +3482,9 @@ void MainWindow::configRestored() {
 QString MainWindow::stateText() const { return m_stateLabel ? m_stateLabel->text() : QString(); }
 
 void MainWindow::updateUiState() {
-    if (!m_chat) return;
+    if (!m_chat || !m_client) return;
     const bool connected = m_conn == Conn::Connected;
-    const bool session = m_client.isReady();
+    const bool session = m_client->isReady();
     QString dot, label;
     switch (m_conn) {
     case Conn::Connecting: dot = "busy"; label = tr("Connecting to Hermes…"); break;
@@ -2334,9 +3498,9 @@ void MainWindow::updateUiState() {
         else { dot = "ok"; label = tr("Connected"); }
         break;
     }
-    if (connected && !m_client.agentVersion().isEmpty() && !m_busy && !m_opening)
-        label += QStringLiteral(" · Hermes %1").arg(m_client.agentVersion());
-    if (connected && m_client.isRemote() && !m_busy && !m_opening)
+    if (connected && !m_client->agentVersion().isEmpty() && !m_busy && !m_opening)
+        label += QStringLiteral(" · Hermes %1").arg(m_client->agentVersion());
+    if (connected && m_client->isRemote() && !m_busy && !m_opening)
         label += QStringLiteral(" · %1").arg(HostManager::active().displayName());
     m_stateDot->setState(dot);
     m_stateLabel->setText(label);
@@ -2360,12 +3524,12 @@ void MainWindow::updateUiState() {
                            tr("When Hermes's setup is done, reconnect so new sessions use the provider you chose."),
                            {{QStringLiteral("app:terminal-setup-done"), tr("Done — Reconnect"), true},
                             {QStringLiteral("app:config-backups"), tr("Undo…"), false}});
-    } else if (m_conn == Conn::Connected && m_offerProviderSetup && !m_client.isRemote()) {
+    } else if (m_conn == Conn::Connected && m_offerProviderSetup && !m_client->isRemote()) {
         m_chat->showBanner(QStringLiteral("info"), tr("Hermes is installed"),
                            tr("Next, give it a model to talk to: a cloud provider or a model running on this computer."),
                            {{QStringLiteral("app:configure-provider"), tr("Configure Provider…"), true},
                             {QStringLiteral("app:dismiss-provider-offer"), tr("Later"), false}});
-    } else if (m_conn == Conn::Connected && m_noProvider && !m_client.isRemote()) {
+    } else if (m_conn == Conn::Connected && m_noProvider && !m_client->isRemote()) {
         m_chat->showBanner(QStringLiteral("warning"), tr("Hermes has no model yet"),
                            tr("Hermes is running, but it isn't connected to an AI provider, so it can't answer. "
                               "Connect a model running on this computer or your network (no key needed), or set up a cloud provider."),
@@ -2390,6 +3554,7 @@ void MainWindow::updateUiState() {
     m_rail->setConnected(connected);
     updateEmptyState();
     updateActionStates();
+    syncActiveTab();
 }
 
 void MainWindow::updateEmptyState() {
@@ -2431,7 +3596,7 @@ void MainWindow::updateEmptyState() {
         m_chat->setEmptyState(tr("Opening session…"), QDir::toNativeSeparators(cwd()), {}, true);
         return;
     }
-    if (!m_client.isReady()) {
+    if (!m_client->isReady()) {
         bool hasRecent = false;
         for (QAction *a : m_recentMenu->actions()) if (a->data().toStringList().size() == 2) { hasRecent = true; break; }
         QList<QA> actions{QA{"app:new-session", tr("New Session"), tr("Start fresh in %1").arg(QDir(cwd()).dirName().isEmpty() ? cwd() : QDir(cwd()).dirName()), "message-square-plus", sc("app:new-session")},
@@ -2458,20 +3623,20 @@ void MainWindow::updateEmptyState() {
 }
 
 void MainWindow::updateModelLabel() {
-    if (m_noProvider && m_client.isReady()) {
+    if (m_noProvider && m_client->isReady()) {
         m_modelLabel->setText(tr("No model"));
         m_modelLabel->setToolTip(tr("Hermes isn't connected to an AI provider yet. Configure Provider… gives it one."));
         m_modelLabel->setVisible(true);
         return;
     }
     QString model;
-    for (const auto &o : m_client.configOptions()) {
+    for (const auto &o : m_client->configOptions()) {
         if (o.category != QLatin1String("model") && o.id != QLatin1String("model")) continue;
         model = o.currentValue;
         for (const auto &c : o.choices) if (c.value == o.currentValue && !c.name.isEmpty()) { model = c.name; break; }
         break;
     }
-    if (model.isEmpty() && m_client.isReady() && !m_client.availableModels().isEmpty()) model = m_client.availableModels().first();
+    if (model.isEmpty() && m_client->isReady() && !m_client->availableModels().isEmpty()) model = m_client->availableModels().first();
     m_modelLabel->setText(model);
     m_modelLabel->setToolTip(model.isEmpty() ? QString() : tr("Model: %1").arg(model));
     m_modelLabel->setVisible(!model.isEmpty());
@@ -2480,7 +3645,7 @@ void MainWindow::updateModelLabel() {
 void MainWindow::updateActionStates() {
     if (m_actions.isEmpty()) return;
     const bool connected = m_conn == Conn::Connected;
-    const bool session = m_client.isReady();
+    const bool session = m_client->isReady();
     auto en = [this](const char *id, bool on) { if (QAction *a = m_actions.value(QString::fromLatin1(id))) a->setEnabled(on); };
     en("app:new-session", connected && !m_opening);
     en("app:end-session", session && !m_opening);
@@ -2574,11 +3739,19 @@ void MainWindow::restyle() {
         if (QAction *a = m_actions.value(QString::fromLatin1(id))) a->setChecked(t.mode() == mode);
     }
     rebuildConfigCombos();
+    for (const auto &tab : qAsConst(m_tabs)) {
+        if (tab && tab->button) {
+            if (auto *closeBtn = tab->button->findChild<QToolButton *>(QStringLiteral("tabClose")))
+                closeBtn->setIcon(t.icon(QStringLiteral("x")));
+        }
+    }
+    if (m_newTabBtn) m_newTabBtn->setIcon(t.icon(QStringLiteral("plus")));
+    updateAllTabChromes();
 }
 
 QList<QPair<QString, QString>> MainWindow::shortcutList() const {
     QList<QPair<QString, QString>> list;
-    const char *order[] = {"app:new-session", "app:stop", "app:end-session",
+    const char *order[] = {"app:new-session", "app:new-tab", "app:close-tab", "app:next-tab", "app:prev-tab", "app:stop", "app:end-session",
                            "app:palette", "app:workspace", "app:sidebar", "app:focus-composer", "app:settings",
                            "app:restart", "app:zoom-in", "app:zoom-out", "app:zoom-reset", "app:help",
                            "app:shortcuts", "app:quit"};
@@ -2650,7 +3823,8 @@ void MainWindow::updateResponsive() {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
-    m_client.shutdown();
+    for (const auto &tab : qAsConst(m_tabs))
+        if (tab && tab->client) tab->client->shutdown();
     event->accept();
 }
 

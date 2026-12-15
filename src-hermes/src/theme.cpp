@@ -519,6 +519,23 @@ a { color: %accent; }
 QFrame[role="card"] { background: %surface; border: 1px solid %border; border-radius: %rlpx; }
 QFrame[role="sheet"] { background: %raised; border: 1px solid %borderStrong; border-radius: %p14px; }
 QFrame#banner { border-radius: %rpx; border: 1px solid %border; background: %surface; }
+QFrame#tabStrip { background: %surface; border-bottom: 1px solid %border; }
+QScrollArea#tabScroll, QWidget#tabRow, QWidget#centerColumn { background: transparent; border: none; }
+QFrame#sessionTab { background: transparent; border: 1px solid transparent; border-radius: %rpx; }
+QFrame#sessionTab:hover { background: %hover; }
+QFrame#sessionTab[active="true"] { background: %raised; border-color: %borderStrong; }
+QFrame#sessionTab:focus { border-color: %focus; }
+QLabel#tabTitle { color: %textMuted; font-size: %p15px; font-weight: 500; background: transparent; }
+QFrame#sessionTab[active="true"] QLabel#tabTitle { color: %text; font-weight: 600; }
+QToolButton#tabClose {
+    background: transparent; border: none; border-radius: %p8px; padding: 0;
+}
+QToolButton#tabClose:hover { background: %hover; }
+QToolButton#newTabButton {
+    background: transparent; border: 1px solid transparent; border-radius: %rpx; padding: 0;
+}
+QToolButton#newTabButton:hover { background: %hover; border-color: %border; }
+QStackedWidget#tabStack { background: %window; }
 QFrame#banner[level="error"] { background: %dangerSoft; border-color: %danger; }
 QFrame#banner[level="warning"] { background: %warningSoft; border-color: %warning; }
 QFrame#banner[level="info"] { background: %accentSoft; border-color: %accent; }

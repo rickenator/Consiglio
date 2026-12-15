@@ -9,6 +9,7 @@
 #include "hermessetupdialog.h"
 #include "commanddialog.h"
 #include "commandui.h"
+#include "theme.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -21,9 +22,12 @@
 #include <QMenuBar>
 #include <QPushButton>
 #include <QStatusBar>
+#include <QAbstractButton>
+#include <QMessageBox>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTimer>
 #include <QtTest>
 
 #ifndef FAKE_ACP_SCRIPT
@@ -95,6 +99,33 @@ private:
         for (QAction *a : allActions(menu))
             if (a->property("catalogCommand").toString() == name) return a;
         return nullptr;
+    }
+
+    static QString tabChatText(MainWindow *w, int index) {
+        QString out;
+        if (auto *ch = w->tabChat(index))
+            for (auto *b : ch->findChildren<ChatBlock *>()) out += b->plainText() + QLatin1Char('\n');
+        return out;
+    }
+    static bool waitTabReady(MainWindow *w, int index) {
+        return QTest::qWaitFor([w, index]() {
+            AcpClient *c = w->tabClient(index);
+            return c && c->isReady();
+        }, 15000);
+    }
+    static void clickMessageBoxButton(const QString &needle) {
+        QTimer::singleShot(150, [needle]() {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                auto *box = qobject_cast<QMessageBox *>(t);
+                if (!box || !box->isVisible()) continue;
+                for (QAbstractButton *b : box->buttons()) {
+                    if (b->text().remove(QLatin1Char('&')).contains(needle, Qt::CaseInsensitive)) {
+                        b->click();
+                        return;
+                    }
+                }
+            }
+        });
     }
 
 private slots:
@@ -781,6 +812,190 @@ private slots:
         if (savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", savedHome);
         if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
         writeWrapper();
+    }
+
+    // ── Multi-session tabs ───────────────────────────────────────────────
+    void tabsStreamInBackgroundAndPreserveState() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QCOMPARE(w->tabCount(), 1);   // the first session reused the initial tab
+        QVERIFY(!w->tabClient(0)->sessionId().isEmpty());
+
+        QVERIFY(w->newTab());
+        QCOMPARE(w->tabCount(), 2);
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QVERIFY(w->tabClient(1) != w->tabClient(0));
+        QVERIFY(w->tabChat(1) != w->tabChat(0));
+        // Each tab owns its own hermes acp process, so its own session id.
+        QVERIFY(w->tabClient(1)->sessionId() != w->tabClient(0)->sessionId());
+
+        ChatPane *chatOne = w->tabChat(1);
+        QVERIFY(w->runCommand(QStringLiteral("slowstream")));
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("part one")), 5000);
+        chatOne->setComposerText(QStringLiteral("draft for tab two"));
+
+        // Switch away mid-turn; the hidden pane stays mounted and keeps streaming.
+        w->activateTab(0);
+        QCOMPARE(w->activeTabIndex(), 0);
+        QCOMPARE(w->chat(), w->tabChat(0));
+        QCOMPARE(w->client(), w->tabClient(0));
+        QVERIFY(chatOne->isHidden());
+        w->chat()->setComposerText(QStringLiteral("draft for tab one"));
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("part five")), 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(1), QStringLiteral("ok"), 8000);
+        QVERIFY(!w->tabClient(1)->isBusy());
+        QVERIFY(!tabChatText(w.data(), 0).contains(QStringLiteral("part one")));
+        QCOMPARE(w->tabChat(0)->composerText(), QStringLiteral("draft for tab one"));
+
+        // Coming back preserves the transcript, the draft, and the same pane.
+        w->activateTab(1);
+        QCOMPARE(w->tabChat(1), chatOne);
+        QVERIFY(!chatOne->isHidden());
+        QVERIFY(tabChatText(w.data(), 1).contains(QStringLiteral("part five")));
+        QCOMPARE(chatOne->composerText(), QStringLiteral("draft for tab two"));
+
+        // Toolbar config pickers follow the active tab (separate agent configs).
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QComboBox *combo = w->configCombo(QStringLiteral("reasoning_effort"));
+        QVERIFY(combo);
+        const int high = combo->findData(QStringLiteral("high"));
+        QVERIFY(high >= 0);
+        combo->setCurrentIndex(high);
+        emit combo->activated(high);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort"))->currentData().toString(),
+                                  QStringLiteral("high"), 5000);
+        w->activateTab(0);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QCOMPARE(w->configCombo(QStringLiteral("reasoning_effort"))->currentData().toString(),
+                 QStringLiteral("medium"));
+        w->activateTab(1);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort"))->currentData().toString(),
+                                  QStringLiteral("high"), 5000);
+    }
+
+    void resumeFromRailOpensOrReusesTab() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_SESSIONS=many FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        const int before = w->tabCount();
+        emit w->rail()->resumeRequested(QStringLiteral("S-h1"), QStringLiteral("/tmp"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabCount(), before + 1, 5000);
+        const int idx = w->activeTabIndex();
+        QVERIFY(waitTabReady(w.data(), idx));
+        QCOMPARE(w->tabClient(idx)->sessionId(), QStringLiteral("S-h1"));
+        // Resuming a session that is already open switches to its tab.
+        emit w->rail()->resumeRequested(QStringLiteral("S-h1"), QStringLiteral("/tmp"));
+        QTest::qWait(300);
+        QCOMPARE(w->tabCount(), before + 1);
+        QCOMPARE(w->activeTabIndex(), idx);
+    }
+
+    void closingBusyTabAsksAndKeepsOtherTabs() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->tabCount(), 2);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        const QString tabOneText = tabChatText(w.data(), 0);
+        QVERIFY(w->runCommand(QStringLiteral("slow")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->action(QStringLiteral("app:stop"))->isEnabled(), 8000);
+
+        // Cancel: the tab stays open and keeps its turn.
+        clickMessageBoxButton(QStringLiteral("Cancel"));
+        QCOMPARE(w->closeTab(1), false);
+        QTest::qWait(150);
+        QCOMPARE(w->tabCount(), 2);
+        QCOMPARE(w->activeTabIndex(), 1);
+        // Stop & Close: tab 2 closes, cancelling its turn; tab 1 is untouched.
+        clickMessageBoxButton(QStringLiteral("Stop"));
+        QCOMPARE(w->closeTab(1), true);
+        QCOMPARE(w->tabCount(), 1);
+        QCOMPARE(w->activeTabIndex(), 0);
+        QCOMPARE(tabChatText(w.data(), 0), tabOneText);
+        QVERIFY(w->client());
+        QVERIFY(w->chat());
+    }
+
+    void tabShortcutsAndCloseLastTab() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QCOMPARE(w->action(QStringLiteral("app:new-tab"))->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_T));
+        QCOMPARE(w->action(QStringLiteral("app:close-tab"))->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_W));
+        QCOMPARE(w->action(QStringLiteral("app:next-tab"))->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_Tab));
+        QCOMPARE(w->action(QStringLiteral("app:tab-1"))->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_1));
+        QCOMPARE(w->action(QStringLiteral("app:tab-9"))->shortcut(), QKeySequence(Qt::CTRL | Qt::Key_9));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 2));
+        QCOMPARE(w->tabCount(), 3);
+        w->action(QStringLiteral("app:tab-1"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 0);
+        w->action(QStringLiteral("app:next-tab"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 1);
+        w->action(QStringLiteral("app:prev-tab"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 0);
+        w->action(QStringLiteral("app:tab-2"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 1);
+        w->action(QStringLiteral("app:tab-9"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 1);   // no ninth tab: ignored
+        for (int i = 0; i < w->tabCount(); ++i) {
+            QWidget *btn = w->tabButton(i);
+            QVERIFY(btn);
+            QVERIFY(!btn->toolTip().isEmpty());
+            QVERIFY(!btn->accessibleName().isEmpty());
+            auto *close = btn->findChild<QToolButton *>(QStringLiteral("tabClose"));
+            QVERIFY(close);
+            QVERIFY(close->width() >= Theme::instance().px(28));
+            QVERIFY(!close->toolTip().isEmpty());
+            QVERIFY(!close->accessibleName().isEmpty());
+        }
+        // Closing the last tab closes the window gracefully.
+        while (w->tabCount() > 1) QVERIFY(w->closeTab(w->tabCount() - 1));
+        QCOMPARE(w->tabCount(), 1);
+        QVERIFY(w->closeTab(0));
+        QVERIFY(!w->isVisible());
+    }
+
+    void backgroundTabPermissionRoutesToOwningClient() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QVERIFY(w->runCommand(QStringLiteral("permission")));
+        // Switch away before the approval request arrives.
+        w->activateTab(0);
+        QDialog *perm = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((perm = [&]() -> QDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<QDialog *>(t);
+                    d && d->isVisible() && d->objectName() == QLatin1String("permissionDialog"))
+                    return d;
+            }
+            return nullptr;
+        }()) != nullptr, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(1), QStringLiteral("warn"), 5000);
+        // The active tab's status is not taken over by a background request.
+        QVERIFY(!w->stateText().contains(QStringLiteral("approval")));
+        QPushButton *allow = nullptr;
+        for (auto *b : perm->findChildren<QPushButton *>())
+            if (b->property("acpOptionId").toString() == QLatin1String("opt-yes-7f3")) allow = b;
+        QVERIFY(allow);
+        QTest::mouseClick(allow, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("permission:selected/opt-yes-7f3")), 8000);
+        QVERIFY(!tabChatText(w.data(), 0).contains(QStringLiteral("permission:selected")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(1), QStringLiteral("ok"), 8000);
     }
 };
 

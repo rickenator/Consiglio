@@ -118,7 +118,10 @@ live test against a real `hermes` runs only when one is on `PATH`.
 - `test_mainwindow` runs the window offscreen against the fake agent. It checks that every
   discovered command is in the menus and palette, that a command added by an update
   appears, that every control has a tooltip and accessible name, that `/goal` is handled
-  like any other command, the config pickers, Stop and the disconnected state.
+  like any other command, the config pickers, Stop and the disconnected state, and
+  multi-session tabs: background streaming, preserved transcripts/drafts, per-tab
+  session ids and config pickers, resuming from the rail, busy-close confirmation,
+  tab shortcuts and background permission routing.
 - `test_hermessetup` builds a fake `HOME` and checks detection order (`HERMES_BIN`, `PATH`,
   standard folders), that detection is read-only, that an existing Hermes is offered first and
   **Use as it is** leaves every file, `HERMES_HOME` and the stored path untouched, that the
@@ -135,7 +138,8 @@ live test against a real `hermes` runs only when one is on `PATH`.
 
 `uitour` is a screenshot tour, not a test:
 `QT_QPA_PLATFORM=offscreen ./uitour --out DIR [--theme light|dark] [--real]`. Without
-`--real` it uses the fake agent. With `--real` it uses the `hermes` on `PATH`, which
+`--real` it uses the fake agent; the tour includes `two-tabs` and `two-tabs-switch`
+screens. With `--real` it uses the `hermes` on `PATH`, which
 needs a configured model provider.
 
 ## The interface
@@ -144,9 +148,22 @@ needs a configured model provider.
  menu bar: File · Session · Hermes · View · Help
  toolbar:  sidebar · new · model ▾ · reasoning ▾ · approvals ▾ ……………  Commands  ⚙
  left rail: workspace, New Session, current and recent sessions (filterable)
- centre:   banner · conversation · empty state · composer ("/" completes commands)
+ centre:   session tabs (● title ×  …  +) · banner · conversation · empty state · composer ("/" completes commands)
  status:   ● state · Hermes version … model · context bar · turn timer · tokens
 ```
+
+- **Session tabs.** Each tab is its own Hermes session with its own `hermes acp`
+  process and conversation pane. Hidden tabs stay mounted: a background tab keeps
+  streaming, and switching back preserves its transcript, scroll position, composer
+  draft and any turn in flight. **New Session** (Ctrl+N), the tab strip's **+** and
+  Ctrl+T open a new tab (a fresh window's first empty tab is reused for the first
+  session); resuming a saved session from the rail or File → Recent Sessions opens
+  it in a new tab, or switches to its tab if that Hermes session id is already open.
+  Closing the last tab closes the window. A busy tab asks before closing/stopping.
+  Right-clicking a tab offers Close / Close Other Tabs / Close All Tabs; each tab
+  shows a status dot (busy, needs approval, error, ready). The toolbar's config
+  pickers and the status bar follow the active tab; approval prompts from a
+  background tab are routed to that tab's agent and mark its dot.
 
 - **Every Hermes command is reachable in three ways:** from the menus, from the
   **command palette** (Ctrl+K, fuzzy search over names, aliases and descriptions) and
@@ -174,6 +191,25 @@ needs a configured model provider.
   API keys are never displayed.
 - Light, dark and system themes, Ctrl+= / Ctrl+- zoom, and a shortcut on every common
   action. Every control has a tooltip and an accessible name.
+
+### Keyboard shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| New Session (new tab) | Ctrl+N |
+| New Tab | Ctrl+T |
+| Close Tab | Ctrl+W |
+| Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
+| Jump to tab 1…9 | Ctrl+1 … Ctrl+9 |
+| Command palette | Ctrl+K (also Ctrl+Shift+P) |
+| Stop response | Ctrl+Period or Esc |
+| End session | Ctrl+Shift+W |
+| Focus message box | Ctrl+L |
+| Toggle sidebar / files | Ctrl+B / Ctrl+Shift+E |
+| Settings | Ctrl+, |
+| Restart agent | Ctrl+Shift+R |
+| Keyboard shortcuts list | Ctrl+/ |
+| Zoom in / out / reset | Ctrl+= / Ctrl+- / Ctrl+0 |
 
 ### Commands come from Hermes, not from this repo
 
