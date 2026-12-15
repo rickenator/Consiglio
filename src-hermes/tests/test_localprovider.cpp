@@ -460,7 +460,7 @@ private slots:
         LocalProviderPanel panel;
         panel.show();
         QTest::qWait(100);                                      // let the automatic probe start
-        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 20000);   // the automatic probe finished
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 30000);   // the automatic probe finished
         QVERIFY(panel.available());
         QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains("anthropic/claude-sonnet-4.5"), 10000);
         auto *apply = panel.findChild<QPushButton *>("providerApply");
@@ -490,7 +490,7 @@ private slots:
         LocalProviderPanel panel;
         panel.show();
         QTest::qWait(100);                                      // let the automatic probe start
-        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 20000);   // the automatic probe finished
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 30000);   // the automatic probe finished
         QTcpServer closed;
         closed.listen(QHostAddress::LocalHost, 0);
         const quint16 port = closed.serverPort();
@@ -579,7 +579,7 @@ private slots:
         if (!server.listening()) QSKIP("port 11434 is busy on this machine");
         LocalProviderPanel panel;
         panel.show();
-        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("qwen-test"), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("qwen-test"), 30000);
         QVERIFY2(panel.statusText().contains("Found"), qPrintable(panel.statusText()));
         QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
     }

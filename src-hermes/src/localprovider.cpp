@@ -395,8 +395,18 @@ void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)>
         QTimer::singleShot(0, context, [finish]() { finish(); });
         return;
     }
-    probeHosts(hosts, candidatePorts(), context, [lan, finish](const QList<ProbeResult> &r) { *lan = r; finish(); },
+    // Bound the LAN part: a slow or odd subnet must not hold the whole probe
+    // (and the model list) hostage; whatever loopback results exist still land.
+    auto lanDone = QSharedPointer<bool>::create(false);
+    auto deliverLan = [lan, lanDone, finish](const QList<ProbeResult> &r) {
+        if (*lanDone) return;
+        *lanDone = true;
+        *lan = r;
+        finish();
+    };
+    probeHosts(hosts, candidatePorts(), context, [deliverLan](const QList<ProbeResult> &r) { deliverLan(r); },
                lanTimeoutMs);
+    QTimer::singleShot(qMax(4000, lanTimeoutMs * 16), context, [deliverLan]() { deliverLan(QList<ProbeResult>()); });
 }
 
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model) {
