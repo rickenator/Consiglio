@@ -45,13 +45,39 @@ The packages themselves (the `.deb` has no maintainer scripts) never install or 
 `QT_QPA_PLATFORM=offscreen ./setuptour --out DIR [--theme light|dark] [--real]`
 (`--real` adds the two screens for the Hermes really installed on this machine, detected read-only).
 
+### API keys and provider: shown, then asked about
+
+When an existing environment has API keys or provider settings, the setup dialog shows the
+key variable **names** from `.env` and the process environment (values are never read into the
+result, shown or logged) together with `model.provider`, `model.default` and `model.base_url`
+from `config.yaml`. It then asks whether to include them:
+
+- **Use this Hermes as it is**: its keys and provider stay in place; nothing is copied or changed.
+- **Install a separate copy**: off by default; when ticked, `.env` is copied into the copy's
+  `HERMES_HOME` (mode 0600) and the three `model.*` keys are written with the copy's own
+  `hermes config set` after the install.
+- **Fresh install with API-key variables exported**: ticked = inherited; unticked = those
+  variable names are removed from every Hermes process Consiglio starts.
+
+### Connecting a model: the probe runs by itself and scans the LAN
+
+After an install the connect-a-model dialog opens by itself (and the "Hermes has no model
+yet" banner opens it too). The probe runs on open with no click: it checks Ollama, LM Studio,
+llama.cpp and the common 8000/8081/8084 ports on this computer **and sweeps the attached LAN
+subnets** (one /24 per interface; a TCP connect sweep first, then `GET /v1/models`), and fills
+the model list from the best answer. Probing does not need Hermes installed — only applying
+the setting does. When the server is Ollama, `GET /api/ps` supplies the model that is actually
+loaded (and the context it runs with): loaded models are listed first and selected by default,
+so a fresh session uses the warm model instead of waiting on a cold load.
+
 ## Testing safely
 
 `ConsiglioHermes --sandbox` (or `CONSIGLIO_SANDBOX=1`, or `--sandbox=DIR`) runs the client
 against a throwaway folder for both Consiglio settings and `HERMES_HOME`. It does not read
-or write `~/.hermes`. A **Sandbox** badge is shown in the status bar. `HERMES_BIN` /
-`HERMES_HOME` and `--hermes` also work for a lighter override. See the top-level
-[README](../README.md#testing-safely).
+or write `~/.hermes`; Hermes child processes get `HOME` inside the sandbox too, so launcher
+shims Hermes writes stay there instead of the real `~/.local/bin`. A **Sandbox** badge is
+shown in the status bar. `HERMES_BIN` / `HERMES_HOME` and `--hermes` also work for a lighter
+override. See the top-level [README](../README.md#testing-safely).
 
 The session sidebar lists **current** Hermes sessions from `$HERMES_HOME/state.db` (and
 from `session/list`), newest first, read-only. It is not a separate Consiglio transcript
