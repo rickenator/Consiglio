@@ -18,6 +18,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -261,18 +262,22 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     connect(m_backups, &QPushButton::clicked, this, &LocalProviderPanel::openBackups);
     selectPreset(QStringLiteral("ollama"));
 
-    // Where Hermes runs decides whether this applies at all.
+    // Where Hermes runs decides whether this applies at all. Finding a local
+    // model server needs no Hermes install, so probing stays available; only
+    // writing the setting does.
     const HostProfile host = HostManager::active();
     if (!host.isLocal()) {
         m_available = false;
+        m_hermesReady = false;
         m_unavailable->setText(tr("Hermes runs on %1. Set its model there (hermes model), or switch the connection "
                                   "back to This Machine.").arg(host.displayName()));
     } else if (!HermesSetup::executableResolves(HermesSetup::Environment::current())) {
-        m_available = false;
-        m_unavailable->setText(tr("Hermes isn't installed on this machine yet. Set it up first, then connect a model."));
+        m_hermesReady = false;
+        m_unavailable->setText(tr("Hermes isn't installed on this machine yet. You can still find a model server on this "
+                                  "computer or your network below; set up Hermes to use it."));
         m_setup->setVisible(true);
     }
-    m_unavailable->setVisible(!m_available);
+    m_unavailable->setVisible(!m_available || !m_hermesReady);
     m_current->setVisible(m_available);
     updateButtons();
 }
@@ -280,6 +285,12 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
 void LocalProviderPanel::showEvent(QShowEvent *e) {
     QWidget::showEvent(e);
     if (!m_currentLoaded && m_available) refreshCurrent();
+    // The environment probe runs by itself: a model list that is already
+    // filled in when the page opens, instead of one waiting for a click.
+    if (!m_autoDetected && m_available) {
+        m_autoDetected = true;
+        QTimer::singleShot(0, this, &LocalProviderPanel::detect);
+    }
 }
 
 QString LocalProviderPanel::url() const { return m_url->text().trimmed(); }
@@ -325,8 +336,8 @@ void LocalProviderPanel::updateButtons() {
                        static_cast<QWidget *>(m_detect), static_cast<QWidget *>(m_model)})
         w->setEnabled(on);
     for (auto *b : m_presets->buttons()) b->setEnabled(on);
-    m_apply->setEnabled(on && !m_checkedUrl.isEmpty() && m_model->count() > 0);
-    m_backups->setEnabled(m_available);
+    m_apply->setEnabled(on && m_hermesReady && !m_checkedUrl.isEmpty() && m_model->count() > 0);
+    m_backups->setEnabled(m_available && m_hermesReady);
 }
 
 void LocalProviderPanel::check() {
@@ -366,41 +377,64 @@ void LocalProviderPanel::check() {
 void LocalProviderPanel::detect() {
     if (!m_available || m_busy) return;
     setBusy(true);
-    setStatus(tr("Looking for Ollama, LM Studio and llama.cpp on this machine…"), QStringLiteral("faint"));
+    setStatus(tr("Looking for model servers on this computer and your network…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
-    LocalProvider::detect(this, [self](const QList<LocalProvider::ProbeResult> &results) {
+    LocalProvider::detectAll(this, [self](const QList<LocalProvider::ProbeResult> &results) {
         if (!self) return;
         self->setBusy(false);
-        const auto presets = LocalProvider::presets();
-        QStringList found;
-        int first = -1;
-        for (int i = 0; i < results.size(); ++i) {
-            if (results[i].ok() || results[i].error == LocalProvider::ProbeError::NoModels) {
-                found << presets.value(i).name;
-                if (first < 0 && results[i].ok()) first = i;
-            }
-        }
-        if (first < 0) {
-            self->setStatus(found.isEmpty()
-                ? tr("No local server found on the usual ports (11434, 1234, 8080). Start one, or enter its address.")
-                : tr("Found %1, but no model is loaded. Load or pull one, then Detect again.").arg(found.join(", ")),
-                QStringLiteral("error"));
+        if (results.isEmpty()) {
+            self->setStatus(tr("No model server found on this computer or the local network (Ollama 11434, LM Studio 1234, "
+                               "llama.cpp / vLLM 8080 / 8000…). Start one, or enter its address."),
+                            QStringLiteral("error"));
+            self->updateButtons();
             return;
         }
-        self->selectPreset(presets.value(first).id);
-        self->m_checkedUrl = results[first].baseUrl;
-        self->m_contexts = results[first].contextLengths;
-        self->m_model->addItems(results[first].models);
+        const int firstOk = [&results]() {
+            for (int i = 0; i < results.size(); ++i) if (results[i].ok()) return i;
+            return 0;
+        }();
+        const LocalProvider::ProbeResult &best = results.at(firstOk);
+        const auto presets = LocalProvider::presets();
+        int presetIdx = -1;
+        for (int i = 0; i < presets.size(); ++i) {
+            if (!presets[i].baseUrl.isEmpty()
+                && LocalProvider::normalizeBaseUrl(presets[i].baseUrl) == best.baseUrl) {
+                presetIdx = i;
+                break;
+            }
+        }
+        if (presetIdx >= 0) {
+            self->selectPreset(presets[presetIdx].id);
+        } else {
+            if (auto *custom = self->findChild<QRadioButton *>(QStringLiteral("preset_custom")))
+                custom->setChecked(true);
+            self->m_url->setText(best.baseUrl);
+            self->m_checkedUrl.clear();
+        }
+        self->m_checkedUrl = best.baseUrl;
+        self->m_contexts = best.contextLengths;
+        self->m_model->clear();
+        self->m_model->addItems(best.models);
         self->updateContextWarning();
-        self->setStatus(tr("✓ Found %1 with %n model(s).", nullptr, results[first].models.size())
-                            .arg(found.join(QStringLiteral(", "))),
-                        QStringLiteral("faint"));
+        QStringList names;
+        for (const auto &r : results) {
+            if (r.ok()) names << QStringLiteral("%1 (%2)").arg(r.baseUrl).arg(r.models.size());
+            else names << tr("%1 (no models loaded)").arg(r.baseUrl);
+        }
+        if (best.ok()) {
+            self->setStatus(tr("✓ Found: %1. Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", "))),
+                            QStringLiteral("faint"));
+        } else {
+            self->setStatus(tr("Found %1, but no model is loaded. Load or pull one, then Detect again.")
+                                .arg(names.join(QStringLiteral(", "))),
+                            QStringLiteral("error"));
+        }
         self->updateButtons();
     });
 }
 
 void LocalProviderPanel::apply() {
-    if (!m_available || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    if (!m_available || !m_hermesReady || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
     const QString base = m_checkedUrl, model = m_model->currentText();
     setBusy(true);
     setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));

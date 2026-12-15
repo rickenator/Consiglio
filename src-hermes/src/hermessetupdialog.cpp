@@ -325,6 +325,38 @@ void HermesSetupDialog::build() {
     // point Consiglio at a hermes, or install a separate copy elsewhere.
     l->addWidget(choices);
 
+    // API keys and provider settings found in this environment (names only —
+    // values are never read into the dialog). Ask before including them in a
+    // new copy, or in the Hermes processes Consiglio starts.
+    const QStringList allKeys = d.allKeyNames();
+    const bool existingHasEnv = d.dataExists && (d.hasKeys || d.hasProviderSettings());
+    if (!allKeys.isEmpty() || existingHasEnv) {
+        QVBoxLayout *kl = nullptr;
+        auto *keysCard = card(this, &kl);
+        kl->addWidget(text(tr("API KEYS AND PROVIDER"), "section", keysCard));
+        QStringList found;
+        if (d.hasProviderSettings()) {
+            QString line = tr("Provider: %1").arg(d.provider.isEmpty() ? tr("(default)") : d.provider);
+            if (!d.modelDefault.isEmpty()) line += QStringLiteral(" · ") + d.modelDefault;
+            if (!d.modelBaseUrl.isEmpty()) line += QStringLiteral(" · ") + d.modelBaseUrl;
+            found << line;
+        }
+        if (!allKeys.isEmpty())
+            found << tr("API keys: %1  (names only — values are never shown)").arg(allKeys.join(QStringLiteral(", ")));
+        kl->addWidget(text(found.join(QLatin1Char('\n')), "muted", keysCard));
+        m_includeKeys = new QCheckBox(tr("Include the existing API keys and provider settings"), keysCard);
+        m_includeKeys->setObjectName(QStringLiteral("setupIncludeExisting"));
+        m_includeKeys->setChecked(!d.dataExists);
+        kl->addWidget(m_includeKeys);
+        m_keysNote = text(QString(), "faint", keysCard);
+        m_keysNote->setObjectName(QStringLiteral("setupIncludeNote"));
+        m_keysNote->setWordWrap(true);
+        kl->addWidget(m_keysNote);
+        connect(m_includeKeys, &QCheckBox::clicked, this, [this](bool) { m_includeTouched = true; });
+        connect(m_includeKeys, &QCheckBox::toggled, this, [this](bool) { updateState(); });
+        l->addWidget(keysCard);
+    }
+
     // What will happen.
     QVBoxLayout *pl = nullptr;
     auto *previewCard = card(this, &pl);
@@ -457,6 +489,13 @@ QString HermesSetupDialog::executablePath() const { return m_exePath->text().tri
 void HermesSetupDialog::setExecutablePath(const QString &p) { m_exePath->setText(p); }
 QString HermesSetupDialog::separateRoot() const { return m_rootPath ? m_rootPath->text().trimmed() : QString(); }
 void HermesSetupDialog::setSeparateRoot(const QString &p) { if (m_rootPath) m_rootPath->setText(p); }
+bool HermesSetupDialog::includeExistingChecked() const { return m_includeKeys && m_includeKeys->isChecked(); }
+void HermesSetupDialog::setIncludeExisting(bool on) {
+    if (m_includeKeys) {
+        m_includeTouched = true;
+        m_includeKeys->setChecked(on);
+    }
+}
 
 void HermesSetupDialog::updateState() {
     if (!m_group || m_group->checkedId() < 0 || !m_preview) return;
@@ -496,6 +535,27 @@ void HermesSetupDialog::updateState() {
     }
     m_preview->setText(preview);
     m_continue->setEnabled(ok);
+    if (m_includeKeys) {
+        const bool existingHasEnv = m_detection.dataExists && (m_detection.hasKeys || m_detection.hasProviderSettings());
+        if (o == Option::UseExisting) {
+            m_includeKeys->setEnabled(false);
+            if (!m_includeTouched) m_includeKeys->setChecked(true);
+            m_keysNote->setText(tr("This Hermes keeps using its own API keys and provider settings; nothing is copied or changed."));
+        } else if (o == Option::InstallSeparate && existingHasEnv) {
+            m_includeKeys->setEnabled(true);
+            if (!m_includeTouched) m_includeKeys->setChecked(false);
+            m_includeKeys->setText(tr("Include the existing API keys and provider settings in the new copy"));
+            m_keysNote->setText(tr("Copies .env and sets model.provider, model.base_url and model.default in the new copy's "
+                                   "HERMES_HOME after the install. Leave unchecked for a completely fresh environment."));
+        } else {
+            m_includeKeys->setEnabled(true);
+            if (!m_includeTouched) m_includeKeys->setChecked(!existingHasEnv);
+            m_includeKeys->setText(tr("Include the API keys found in the environment"));
+            m_keysNote->setText(m_includeKeys->isChecked()
+                ? tr("Hermes runs with these environment variables as they are.")
+                : tr("Hermes will be started without these API-key variables, so it starts with no provider."));
+        }
+    }
     if (!m_installerStarted) {
         const bool install = o == Option::InstallOfficial || o == Option::InstallSeparate || o == Option::InstallIntoExistingData;
         m_continue->setText(!install ? tr("Continue") : m_terminalAvailable() ? tr("Open installer") : tr("Install"));
@@ -602,6 +662,12 @@ bool HermesSetupDialog::hermesAppeared() {
     if (m_pendingInstall == Option::InstallSeparate) {
         for (const QString &p : HermesSetup::separateExecutableCandidates(separateRoot(), m_env.windows)) {
             if (isExecutable(p)) {
+                if (m_includeKeys && m_includeKeys->isChecked() && m_detection.dataExists
+                    && (m_detection.hasKeys || m_detection.hasProviderSettings())) {
+                    QString err;
+                    if (!HermesSetup::includeExistingInSeparate(m_env, m_detection, separateRoot(), &err))
+                        m_includeError = err;
+                }
                 HermesSetup::saveChoice(HermesSetup::Choice::Separate, QString(), separateRoot());
                 succeed(HermesSetup::Choice::Separate);
                 return true;
@@ -636,12 +702,14 @@ void HermesSetupDialog::onContinue() {
     if (m_installerStarted) { recheck(); return; }
     switch (o) {
     case Option::UseExisting:
+        HermesSetup::saveIncludeExistingKeys(true);
         HermesSetup::saveChoice(HermesSetup::Choice::UseExisting);
         m_saved = HermesSetup::Choice::UseExisting;
         accept();
         return;
     case Option::ChooseExecutable:
         if (!isExecutable(executablePath())) return;
+        HermesSetup::saveIncludeExistingKeys(true);
         HermesSetup::saveChoice(HermesSetup::Choice::Custom, executablePath());
         m_saved = HermesSetup::Choice::Custom;
         accept();
@@ -662,6 +730,11 @@ void HermesSetupDialog::onContinue() {
         }
         const auto cmd = o == Option::InstallSeparate ? HermesSetup::separateInstall(m_env, separateRoot())
                                                       : HermesSetup::officialInstall(m_env);
+        // Remember the answer to "include the existing API keys and provider
+        // settings?". Checked = include them; unchecked = a clean start (the
+        // named variables are kept out of the Hermes processes Consiglio starts).
+        const bool include = !m_includeKeys || m_includeKeys->isChecked();
+        HermesSetup::saveIncludeExistingKeys(include, include ? QStringList() : m_detection.allKeyNames());
         if (!confirmInstall(cmd, o == Option::InstallSeparate)) {
             setStatus(tr("Nothing was installed."));
             return;

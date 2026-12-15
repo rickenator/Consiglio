@@ -52,7 +52,10 @@ public:
     QString statusText() const;
     QString currentText() const;
     bool busy() const { return m_busy; }
+    // True when Consiglio can read/write Hermes config on this machine (Hermes
+    // is installed and the host is local). Probing still works without it.
     bool available() const { return m_available; }
+    bool hermesReady() const { return m_hermesReady; }
 
 public slots:
     void check();          // GET <url>/models
@@ -92,7 +95,9 @@ private:
     QString m_checkedUrl;
     bool m_busy = false;
     bool m_available = true;
+    bool m_hermesReady = true;
     bool m_currentLoaded = false;
+    bool m_autoDetected = false;
 };
 
 class LocalProviderDialog : public QDialog {

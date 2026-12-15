@@ -8,10 +8,14 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QNetworkInterface>
 #include <QPointer>
 #include <QSharedPointer>
+#include <QTcpSocket>
 #include <QTimer>
 #include <QUrl>
+
+#include <algorithm>
 
 namespace LocalProvider {
 
@@ -181,12 +185,170 @@ void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> do
     auto pending = QSharedPointer<int>::create(urls.size());
     results->reserve(urls.size());
     for (int i = 0; i < urls.size(); ++i) results->append(ProbeResult());
+    if (urls.isEmpty()) {
+        QTimer::singleShot(0, context, [done, results]() { done(*results); });
+        return;
+    }
     for (int i = 0; i < urls.size(); ++i) {
         probe(urls[i], context, [results, pending, i, done](const ProbeResult &r) {
             (*results)[i] = r;
             if (--*pending == 0) done(*results);
         }, timeoutMs);
     }
+}
+
+QList<quint16> candidatePorts() {
+    return {11434, 1234, 8080, 8000, 8081, 8084};
+}
+
+QStringList lanHosts() {
+    QStringList own, out;
+    QList<QPair<quint32, int>> nets;
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        const auto f = iface.flags();
+        if (!(f & QNetworkInterface::IsUp) || !(f & QNetworkInterface::IsRunning)) continue;
+        if (f & QNetworkInterface::IsLoopBack) continue;
+        if (f & QNetworkInterface::IsPointToPoint) continue;
+        for (const QNetworkAddressEntry &e : iface.addressEntries()) {
+            if (e.ip().protocol() != QAbstractSocket::IPv4Protocol) continue;
+            if (e.ip().isLoopback() || e.ip().isLinkLocal()) continue;
+            own << e.ip().toString();
+            int prefix = e.prefixLength();
+            if (prefix <= 0 || prefix > 32) prefix = 24;
+            const quint32 ip = e.ip().toIPv4Address();
+            if (prefix < 24) {
+                // a big subnet (a /16 docker bridge, say): sweep only the /24
+                // this computer sits in, never 65,000 addresses.
+                nets.append({ip & 0xFFFFFF00u, 24});
+            } else {
+                const quint32 mask = prefix == 32 ? 0xFFFFFFFFu : ~((1u << (32 - prefix)) - 1);
+                nets.append({ip & mask, prefix});
+            }
+        }
+    }
+    for (const auto &net : nets) {
+        const int prefix = net.second;
+        const quint32 mask = prefix == 32 ? 0xFFFFFFFFu : ~((1u << (32 - prefix)) - 1);
+        const quint32 first = net.first;
+        const quint32 last = first | ~mask;
+        for (quint32 h = first + 1; h < last; ++h) {
+            const QString s = QHostAddress(h).toString();
+            if (own.contains(s) || out.contains(s)) continue;
+            out << s;
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// TCP connect sweep: only hosts that accept a connection on one of the ports
+// are worth an HTTP request, so a silent host costs one failed SYN, not a
+// full HTTP timeout.
+class PortScan : public QObject {
+public:
+    PortScan(const QStringList &hosts, const QList<quint16> &ports, int timeoutMs, QObject *parent)
+        : QObject(parent), m_timeout(timeoutMs) {
+        for (const QString &h : hosts)
+            for (quint16 p : ports) m_todo.append({h, p});
+    }
+    void start() { pump(); }
+    std::function<void(const QList<QPair<QString, quint16>> &)> finished;
+
+private:
+    void pump() {
+        while (m_active < 128 && !m_todo.isEmpty()) {
+            const auto target = m_todo.takeFirst();
+            auto *sock = new QTcpSocket(this);
+            auto settled = QSharedPointer<bool>::create(false);
+            ++m_active;
+            auto settle = [this, sock, settled](bool connected, const QString &host, quint16 port) {
+                if (*settled) return;
+                *settled = true;
+                if (connected) m_open.append({host, port});
+                sock->abort();
+                sock->deleteLater();
+                --m_active;
+                pump();
+            };
+            connect(sock, &QTcpSocket::connected, this, [settle, target]() { settle(true, target.first, target.second); });
+            connect(sock, &QAbstractSocket::errorOccurred, this, [settle, target](QAbstractSocket::SocketError) { settle(false, target.first, target.second); });
+            auto *timer = new QTimer(sock);
+            timer->setSingleShot(true);
+            connect(timer, &QTimer::timeout, this, [settle, target]() { settle(false, target.first, target.second); });
+            timer->start(m_timeout);
+            sock->connectToHost(QHostAddress(target.first), target.second);
+        }
+        if (m_todo.isEmpty() && m_active == 0 && !m_done) {
+            m_done = true;
+            if (finished) finished(m_open);
+        }
+    }
+
+    int m_timeout = 500;
+    int m_active = 0;
+    bool m_done = false;
+    QList<QPair<QString, quint16>> m_todo;
+    QList<QPair<QString, quint16>> m_open;
+};
+
+// GET /v1/models from each open port; keep the OpenAI-compatible answers.
+void probeOpen(const QList<QPair<QString, quint16>> &open, QObject *context,
+               std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
+    auto results = QSharedPointer<QList<ProbeResult>>::create();
+    auto pending = QSharedPointer<int>::create(open.size());
+    if (open.isEmpty()) {
+        QTimer::singleShot(0, context, [done, results]() { done(*results); });
+        return;
+    }
+    for (const auto &o : open) {
+        const QString base = QStringLiteral("http://%1:%2/v1").arg(o.first).arg(o.second);
+        probe(base, context, [results, pending, done](const ProbeResult &r) {
+            if (r.ok() || r.error == ProbeError::NoModels) results->append(r);
+            if (--*pending == 0) done(*results);
+        }, timeoutMs);
+    }
+}
+
+} // namespace
+
+void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
+    auto *scan = new PortScan(hosts, ports, timeoutMs, context);
+    scan->finished = [scan, context, done, timeoutMs](const QList<QPair<QString, quint16>> &open) {
+        scan->deleteLater();
+        probeOpen(open, context, done, timeoutMs * 6);
+    };
+    scan->start();
+}
+
+void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
+               int localTimeoutMs, int lanTimeoutMs) {
+    auto local = QSharedPointer<QList<ProbeResult>>::create();
+    auto lan = QSharedPointer<QList<ProbeResult>>::create();
+    auto pending = QSharedPointer<int>::create(2);
+    auto finish = [local, lan, pending, done]() {
+        if (--*pending != 0) return;
+        QList<ProbeResult> out;
+        for (const ProbeResult &r : *local)
+            if (r.ok() || r.error == ProbeError::NoModels) out.append(r);
+        for (const ProbeResult &r : *lan) {
+            bool dup = false;
+            for (const ProbeResult &x : out) if (x.baseUrl == r.baseUrl) { dup = true; break; }
+            if (!dup) out.append(r);
+        }
+        // Servers that listed models first, then servers with none loaded.
+        std::stable_partition(out.begin(), out.end(), [](const ProbeResult &r) { return r.ok(); });
+        done(out);
+    };
+    detect(context, [local, finish](const QList<ProbeResult> &r) { *local = r; finish(); }, localTimeoutMs);
+    const QStringList hosts = lanHosts();
+    if (hosts.isEmpty()) {
+        QTimer::singleShot(0, context, [finish]() { finish(); });
+        return;
+    }
+    probeHosts(hosts, candidatePorts(), context, [lan, finish](const QList<ProbeResult> &r) { *lan = r; finish(); },
+               lanTimeoutMs);
 }
 
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model) {

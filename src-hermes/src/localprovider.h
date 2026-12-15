@@ -48,6 +48,22 @@ void probe(const QString &baseUrl, QObject *context, std::function<void(const Pr
 // Probe every preset at once; results in preset order (custom omitted).
 void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 2500);
 
+// Ports local OpenAI-compatible servers commonly listen on (Ollama, LM
+// Studio, llama.cpp, vLLM, and the usual 8081/8084 ports on a LAN box).
+QList<quint16> candidatePorts();
+// IPv4 hosts on the subnets this computer is directly attached to, one /24
+// per interface at most, never this computer itself and never loopback.
+QStringList lanHosts();
+// TCP-connect each host on each port, then GET /v1/models from whatever
+// answered. `done` gets the servers that answered as OpenAI-compatible (ok)
+// or with no models loaded; nothing for a closed port or a plain web server.
+void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 500);
+// detect() on this computer plus probeHosts() on the LAN, joined (servers
+// with models first, then ones with no models; never duplicates).
+void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
+               int localTimeoutMs = 2500, int lanTimeoutMs = 500);
+
 // The settings that point Hermes at it (key, value), in write order.
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model);
 

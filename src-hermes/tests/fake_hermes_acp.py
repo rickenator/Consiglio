@@ -64,6 +64,7 @@ def configured_model():
 
 def cli(args):
     """The parts of the hermes CLI Consiglio runs outside ACP."""
+    log({"cli": args})
     if args[:1] == ["--version"]:
         print("Hermes Agent v%s (fake)" % VERSION)
         return 0
@@ -102,6 +103,36 @@ def cli(args):
         print("  Model:        %s" % values.get("model.default", "(not set)"))
         print("  Provider:     %s" % values.get("model.provider", "Auto"))
         print("  Providers:    %s" % ("Custom endpoint" if values.get("model.provider") else "none connected"))
+        return 0
+    if args[:2] == ["skills", "search"]:
+        q = args[2] if len(args) > 2 else ""
+        if "nothing" in q:
+            print("[]")
+            return 0
+        print(json.dumps([{"name": "parallel-cli", "identifier": "official/research/parallel-cli",
+                           "source": "official", "trust_level": "builtin",
+                           "description": "Agent-native web search, deep research, and enrichment."}], indent=2))
+        return 0
+    if args[:2] == ["skills", "inspect"]:
+        print("Skill: parallel-cli\nIdentifier: %s\nAgent-native web search." % args[2])
+        return 0
+    if args[:2] == ["skills", "install"]:
+        print("Installed %s" % args[2])
+        return 0
+    if args[:2] == ["skills", "browse"]:
+        print("Skills Hub: parallel-cli")
+        return 0
+    if args[:2] == ["profile", "export"]:
+        out = args[args.index("-o") + 1] if "-o" in args else args[2] + ".tar.gz"
+        with open(out, "wb") as fh:
+            fh.write(b"fake archive")
+        print("Exported profile '%s' to %s" % (args[2], out))
+        return 0
+    if args[:2] == ["profile", "import"]:
+        if not os.path.exists(args[2]):
+            print("Error: archive not found: %s" % args[2])
+            return 1
+        print("Imported profile")
         return 0
     print("fake hermes: unsupported command %s" % " ".join(args), file=sys.stderr)
     return 2
@@ -730,50 +761,13 @@ def handle_prompt(rid, sid, text):
     current_prompt = None
 
 
-def cli(args):
-    """The hermes CLI bits Consiglio uses: skills hub and profile archives."""
-    log({"cli": args})
-    if args[:2] == ["skills", "search"]:
-        q = args[2] if len(args) > 2 else ""
-        if "nothing" in q:
-            print("[]")
-            return 0
-        print(json.dumps([{"name": "parallel-cli", "identifier": "official/research/parallel-cli",
-                           "source": "official", "trust_level": "builtin",
-                           "description": "Agent-native web search, deep research, and enrichment."}], indent=2))
-        return 0
-    if args[:2] == ["skills", "inspect"]:
-        print("Skill: parallel-cli\nIdentifier: %s\nAgent-native web search." % args[2])
-        return 0
-    if args[:2] == ["skills", "install"]:
-        print("Installed %s" % args[2])
-        return 0
-    if args[:2] == ["skills", "browse"]:
-        print("Skills Hub: parallel-cli")
-        return 0
-    if args[:2] == ["profile", "export"]:
-        out = args[args.index("-o") + 1] if "-o" in args else args[2] + ".tar.gz"
-        with open(out, "wb") as fh:
-            fh.write(b"fake archive")
-        print("Exported profile '%s' to %s" % (args[2], out))
-        return 0
-    if args[:2] == ["profile", "import"]:
-        if not os.path.exists(args[2]):
-            print("Error: archive not found: %s" % args[2])
-            return 1
-        print("Imported profile")
-        return 0
-    print("fake hermes: unsupported %s" % " ".join(args), file=sys.stderr)
-    return 2
-
-
 def main():
     global session_counter, current_prompt
-    if sys.argv[1:3] == ["acp", "--setup"] or (len(sys.argv) >= 2 and sys.argv[1] in ("skills", "profile")):
-        return cli(sys.argv[1:])
-    if len(sys.argv) < 2 or sys.argv[1] != "acp":
-        if CONFIG_FILE or sys.argv[1:2] == ["--version"]:
-            return cli(sys.argv[1:])
+    args = sys.argv[1:]
+    cli_verbs = ("skills", "profile", "--version", "model", "status", "--setup")
+    if args[:2] == ["acp", "--setup"] or (args[:1] and args[0] in cli_verbs) or (CONFIG_FILE and args[:1] != ["acp"]):
+        return cli(args)
+    if not args or args[0] != "acp":
         print("fake hermes: only `acp` is supported", file=sys.stderr)
         return 2
     for line in sys.stdin:

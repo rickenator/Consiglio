@@ -842,6 +842,96 @@ private slots:
         QVERIFY(dlg.rect().contains(QRect(cont->mapTo(&dlg, QPoint(0, 0)), cont->size())));
     }
 
+    // API keys + provider in an existing environment: read-only detection
+    // (names only, never values), the dialog's include question, the copy
+    // into a separate install, and the env-key exclusion.
+    void detectsKeysAndProviderReadOnly() {
+        makeExistingInstall();
+        // A key in the process environment, too (a shell export).
+        qputenv("CONSIGLIO_TEST_PROV_API_KEY", "sk-test-process-value");
+        writeFile(QDir(m_home).filePath(".hermes/.env"),
+                  "OPENROUTER_API_KEY=sk-or-secret-value\nPLAIN_SETTING=not-a-key\n");
+        writeFile(QDir(m_home).filePath(".hermes/config.yaml"),
+                  "# cfg\nmodel:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4.5\n"
+                  "  base_url: https://openrouter.ai/api/v1\n");
+        const auto d = HermesSetup::detect(env(), 0);
+        QCOMPARE(d.envKeyNames, QStringList{QStringLiteral("OPENROUTER_API_KEY")});
+        QVERIFY(!d.envKeyNames.contains(QStringLiteral("PLAIN_SETTING")));
+        QVERIFY(d.processKeyNames.contains(QStringLiteral("CONSIGLIO_TEST_PROV_API_KEY")));
+        QCOMPARE(d.provider, QStringLiteral("openrouter"));
+        QCOMPARE(d.modelDefault, QStringLiteral("anthropic/claude-sonnet-4.5"));
+        QCOMPARE(d.modelBaseUrl, QStringLiteral("https://openrouter.ai/api/v1"));
+        QCOMPARE(HermesSetup::providerForKeyName(QStringLiteral("OPENROUTER_API_KEY")), QStringLiteral("openrouter"));
+        QCOMPARE(HermesSetup::providerForKeyName(QStringLiteral("MYPROV_API_KEY")), QStringLiteral("myprov"));
+        qunsetenv("CONSIGLIO_TEST_PROV_API_KEY");
+    }
+
+    void dialogShowsKeysAndAsksBeforeIncluding() {
+        makeExistingInstall();
+        writeFile(QDir(m_home).filePath(".hermes/.env"), "OPENROUTER_API_KEY=sk-or-secret-value\n");
+        writeFile(QDir(m_home).filePath(".hermes/config.yaml"),
+                  "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4.5\n");
+        HermesSetupDialog dlg(env(), HermesSetup::detect(env(), 0));
+        dlg.show();
+        auto *box = dlg.findChild<QCheckBox *>(QStringLiteral("setupIncludeExisting"));
+        QVERIFY(box && box->isVisible());
+        QVERIFY(dialogShows(dlg, QStringLiteral("OPENROUTER_API_KEY")));
+        QVERIFY(dialogShows(dlg, QStringLiteral("openrouter")));
+        QVERIFY(dialogShows(dlg, QStringLiteral("anthropic/claude-sonnet-4.5")));
+        QVERIFY2(!dialogShows(dlg, QStringLiteral("sk-or-secret-value")), "key values must never be shown");
+        // Use-existing: keys/provider belong to that Hermes; the box says so
+        // and cannot be unticked (nothing would change either way).
+        QVERIFY(box->isChecked());
+        QVERIFY(!box->isEnabled());
+        // A separate, fresh copy: the user is asked; default is not to copy keys.
+        dlg.selectOption(HermesSetupDialog::Option::InstallSeparate);
+        QVERIFY(box->isEnabled());
+        QVERIFY(!box->isChecked());
+        QVERIFY(box->text().contains(QStringLiteral("new copy")));
+        dlg.setIncludeExisting(true);
+        QVERIFY(dlg.includeExistingChecked());
+        QCOMPARE(dlg.detectedKeyNames(), QStringList{QStringLiteral("OPENROUTER_API_KEY")});
+        QCOMPARE(dlg.detectedProvider(), QStringLiteral("openrouter"));
+    }
+
+    void includeKeysAndProviderInSeparateCopy() {
+        if (isWindows()) QSKIP("separate copies are POSIX only");
+        makeExistingInstall();
+        writeFile(QDir(m_home).filePath(".hermes/.env"), "OPENROUTER_API_KEY=sk-or-secret-value\n");
+        writeFile(QDir(m_home).filePath(".hermes/config.yaml"),
+                  "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4.5\n"
+                  "  base_url: https://openrouter.ai/api/v1\n");
+        const auto d = HermesSetup::detect(env(), 0);
+        const QString root = QDir(m_root->path()).filePath("separate-include");
+        // The separate copy's fake hermes records `config set` calls.
+        const QString exe = HermesSetup::separateExecutableCandidates(root, false).first();
+        writeFile(exe, QStringLiteral("#!/bin/sh\necho \"$*\" >> '%1/.hermes/set.log'\nexit 0\n").arg(root).toUtf8(), true);
+        QDir().mkpath(root + "/.hermes");
+        QString err;
+        QVERIFY2(HermesSetup::includeExistingInSeparate(env(), d, root, &err), qPrintable(err));
+        QFile envCopy(root + "/.hermes/.env");
+        QVERIFY(envCopy.open(QIODevice::ReadOnly));
+        QCOMPARE(envCopy.readAll(), QByteArray("OPENROUTER_API_KEY=sk-or-secret-value\n"));
+        QCOMPARE(envCopy.permissions() & (QFileDevice::ReadOther | QFileDevice::WriteOther), QFileDevice::Permission(0));
+        QFile log(root + "/.hermes/set.log");
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const QString calls = QString::fromUtf8(log.readAll());
+        QVERIFY2(calls.contains("config set model.provider openrouter"), qPrintable(calls));
+        QVERIFY2(calls.contains("config set model.default anthropic/claude-sonnet-4.5"), qPrintable(calls));
+        QVERIFY2(calls.contains("config set model.base_url https://openrouter.ai/api/v1"), qPrintable(calls));
+    }
+
+    void excludedKeysAreStrippedFromHermesEnvironment() {
+        qputenv("CONSIGLIO_TEST_STRIP_API_KEY", "sk-secret");
+        HermesSetup::saveIncludeExistingKeys(false, QStringList{QStringLiteral("CONSIGLIO_TEST_STRIP_API_KEY")});
+        QVERIFY(!HermesSetup::processEnvironment().contains(QStringLiteral("CONSIGLIO_TEST_STRIP_API_KEY")));
+        QVERIFY(HermesSetup::processEnvironment().contains(QStringLiteral("PATH")));
+        HermesSetup::saveIncludeExistingKeys(true);
+        QVERIFY(HermesSetup::processEnvironment().contains(QStringLiteral("CONSIGLIO_TEST_STRIP_API_KEY")));
+        QVERIFY(HermesSetup::includeExistingKeys());
+        qunsetenv("CONSIGLIO_TEST_STRIP_API_KEY");
+    }
+
     void separateCopyTerminalLaunchKeepsItsHermesHome() {
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
         QSKIP("Uses $TERMINAL (Linux terminal discovery)");

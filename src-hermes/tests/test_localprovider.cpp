@@ -37,15 +37,16 @@ public:
     QStringList models{QStringLiteral("qwen-test"), QStringLiteral("llama-mini")};
     int maxModelLen = 65536;
     QStringList paths;
-    explicit FakeOpenAi(QObject *parent = nullptr) : QObject(parent) {
+    explicit FakeOpenAi(quint16 port = 0, QObject *parent = nullptr) : QObject(parent) {
         connect(&m_server, &QTcpServer::newConnection, this, [this]() {
             while (QTcpSocket *s = m_server.nextPendingConnection()) {
                 connect(s, &QTcpSocket::readyRead, s, [this, s]() { answer(s); });
                 connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
             }
         });
-        m_server.listen(QHostAddress::AnyIPv4, 0);
+        m_server.listen(QHostAddress::AnyIPv4, port);
     }
+    bool listening() const { return m_server.isListening(); }
     quint16 port() const { return m_server.serverPort(); }
     QString base(const QString &path = QStringLiteral("/v1")) const {
         return QStringLiteral("http://127.0.0.1:%1%2").arg(port()).arg(path);
@@ -448,10 +449,13 @@ private slots:
         FakeOpenAi server;
         LocalProviderPanel panel;
         panel.show();
+        QTest::qWait(100);                                      // let the automatic probe start
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 20000);   // the automatic probe finished
         QVERIFY(panel.available());
         QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains("anthropic/claude-sonnet-4.5"), 10000);
         auto *apply = panel.findChild<QPushButton *>("providerApply");
-        QVERIFY(!apply->isEnabled());   // nothing checked yet
+        // If the automatic probe found nothing, Apply stays off until a check.
+        if (panel.models().isEmpty()) QVERIFY(!apply->isEnabled());
         panel.setUrl(server.base());
         panel.check();
         QTRY_COMPARE_WITH_TIMEOUT(panel.models(), QStringList({"qwen-test", "llama-mini"}), 5000);
@@ -475,6 +479,8 @@ private slots:
         const auto before = snapshot();
         LocalProviderPanel panel;
         panel.show();
+        QTest::qWait(100);                                      // let the automatic probe start
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 20000);   // the automatic probe finished
         QTcpServer closed;
         closed.listen(QHostAddress::LocalHost, 0);
         const quint16 port = closed.serverPort();
@@ -502,10 +508,14 @@ private slots:
         qputenv("HOME", m_dir->filePath("empty-home").toUtf8());
         {
             LocalProviderPanel panel;
-            QVERIFY(!panel.available());
+            QVERIFY(panel.available());
+            QVERIFY(!panel.hermesReady());
             auto *setup = panel.findChild<QPushButton *>("providerSetupHermes");
             QVERIFY(setup && !setup->isHidden());
-            QVERIFY(!panel.findChild<QPushButton *>("providerCheck")->isEnabled());
+            // Probing needs no Hermes install: the probe controls stay usable,
+            // only writing Hermes's config is disabled.
+            QVERIFY(panel.findChild<QPushButton *>("providerCheck")->isEnabled());
+            QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
             QSignalSpy wanted(&panel, &LocalProviderPanel::setupRequested);
             QTest::mouseClick(setup, Qt::LeftButton);
             QCOMPARE(wanted.count(), 1);
@@ -513,6 +523,33 @@ private slots:
         qputenv("PATH", savedPath);
         qputenv("HOME", savedUserHome);
         qputenv("HERMES_BIN", m_wrapper.toUtf8());
+    }
+
+    // The environment probe also scans the LAN: a server on a host address
+    // (not loopback) on one of the candidate ports is found by TCP + HTTP.
+    void probeHostsFindsOpenAiServer() {
+        FakeOpenAi server;
+        QList<LocalProvider::ProbeResult> got;
+        bool done = false;
+        LocalProvider::probeHosts(QStringList{QStringLiteral("127.0.0.1")}, QList<quint16>{server.port()},
+                                  this, [&](const QList<LocalProvider::ProbeResult> &r) { got = r; done = true; },
+                                  500);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 8000);
+        QCOMPARE(got.size(), 1);
+        QVERIFY(got.first().ok());
+        QVERIFY(got.first().models.contains("qwen-test"));
+    }
+
+    // "If there isn't an environment the probe populates the models list
+    // automatically": opening the panel is enough — no click needed.
+    void panelAutoDetectsAndFillsModels() {
+        FakeOpenAi server(11434);   // Ollama's usual port
+        if (!server.listening()) QSKIP("port 11434 is busy on this machine");
+        LocalProviderPanel panel;
+        panel.show();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("qwen-test"), 20000);
+        QVERIFY2(panel.statusText().contains("Found"), qPrintable(panel.statusText()));
+        QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
     }
 };
 

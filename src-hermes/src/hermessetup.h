@@ -51,6 +51,16 @@ public:
         qint64 sessionsBytes = 0;
         int skillCount = 0;         // entries in skills/
         bool hasCheckout = false;   // hermes-agent/ (the install itself)
+        // What an existing environment is set up with, read-only. API-key
+        // NAMES only: the values in .env (or the process environment) are
+        // never read into Detection, shown or logged.
+        QStringList envKeyNames;      // API-key-like variables in <dataDir>/.env
+        QStringList processKeyNames;  // API-key-like variables in this process's environment
+        QString provider;             // model.provider in config.yaml ("" = not set)
+        QString modelDefault;         // model.default in config.yaml
+        QString modelBaseUrl;         // model.base_url in config.yaml
+        QStringList allKeyNames() const { return envKeyNames + processKeyNames; }
+        bool hasProviderSettings() const { return !provider.isEmpty() || !modelDefault.isEmpty() || !modelBaseUrl.isEmpty(); }
         // A Hermes folder with none of the user's data in it (no config,
         // keys, sessions, skills or login): what a failed or interrupted
         // install leaves behind. Not an existing Hermes; a fresh install may
@@ -70,6 +80,23 @@ public:
 
     // versionTimeoutMs = 0 skips the version probe.
     static Detection detect(const Environment &env, int versionTimeoutMs = 5000);
+    // The provider an API-key variable belongs to ("OPENROUTER_API_KEY" →
+    // "openrouter"); "" when the name isn't recognised. Used only to tell the
+    // user which provider a key in their environment is for.
+    static QString providerForKeyName(const QString &name);
+    // API-key-like variable names in `env` (names only; values never kept).
+    static QStringList apiKeyNamesIn(const QProcessEnvironment &env);
+
+    // The user's answer to "include the existing API keys and provider
+    // settings?": persisted so Consiglio asks once and remembers. Default:
+    // include (use the environment as it is).
+    static bool includeExistingKeys();
+    static void saveIncludeExistingKeys(bool include, const QStringList &excludedKeyNames = QStringList());
+    // After a separate copy finished installing: copy the existing .env and
+    // apply the existing model.provider/base_url/default to the copy (with
+    // the copy's own `hermes config set`). Only call when the user said yes.
+    static bool includeExistingInSeparate(const Environment &env, const Detection &existing,
+                                          const QString &separateRoot, QString *error);
     static QStringList standardExecutableDirs(const Environment &env);
     static QStringList dataDirCandidates(const Environment &env);
 

@@ -51,6 +51,14 @@ public:
     bool installRunning() const;
     QString statusText() const;
     QString logText() const;
+    // "Include the existing API keys and provider settings?" — shown when the
+    // environment (or config.yaml) carries keys/provider settings. Checkbox
+    // state + a test seam to set it.
+    bool includeExistingChecked() const;
+    void setIncludeExisting(bool on);
+    QStringList detectedKeyNames() const { return m_detection.allKeyNames(); }
+    QString detectedProvider() const { return m_detection.provider; }
+    QString includeError() const { return m_includeError; }
 
     // Re-run detection (after the installer finishes).
     void recheck();
@@ -121,6 +129,10 @@ private:
     QLineEdit *m_exePath = nullptr;
     QLineEdit *m_rootPath = nullptr;
     QCheckBox *m_consent = nullptr;
+    QCheckBox *m_includeKeys = nullptr;
+    QLabel *m_keysNote = nullptr;
+    bool m_includeTouched = false;
+    QString m_includeError;
     QLabel *m_preview = nullptr;
     QLabel *m_status = nullptr;
     QPlainTextEdit *m_log = nullptr;

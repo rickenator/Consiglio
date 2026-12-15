@@ -1,7 +1,9 @@
 #include "hermessetup.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
@@ -11,6 +13,78 @@ namespace {
 const char *kChoiceKey = "hermes/setupChoice";
 const char *kSeparateKey = "hermes/separateRoot";
 const char *kExecutableKey = "hermes/executable";   // shared with HermesCli's override
+const char *kIncludeKeysKey = "hermes/includeExistingKeys";   // absent = true
+const char *kExcludedKeysKey = "hermes/excludedKeyNames";     // only when false
+
+// An API-key-like variable name. Names only — values are never collected.
+bool looksLikeApiKeyName(const QString &name) {
+    static const QRegularExpression re(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$"));
+    if (!re.match(name).hasMatch()) return false;
+    return name.endsWith(QLatin1String("_KEY")) || name.endsWith(QLatin1String("_TOKEN"))
+        || name.endsWith(QLatin1String("_SECRET")) || name.contains(QLatin1String("API_KEY"));
+}
+
+// Variable names in a .env file that look like API keys. The values are
+// skipped on the line itself and never copied out of this function.
+QStringList keyNamesFromDotEnv(const QString &path) {
+    QStringList names;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return names;
+    while (!f.atEnd()) {
+        QByteArray line = f.readLine();
+        line = line.trimmed();
+        if (line.isEmpty() || line.startsWith('#')) continue;
+        if (line.startsWith("export ")) line = line.mid(7).trimmed();
+        const int eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const QString name = QString::fromUtf8(line.left(eq)).trimmed();
+        if (looksLikeApiKeyName(name) && !names.contains(name)) names << name;
+    }
+    return names;
+}
+
+QString unquote(const QString &v) {
+    QString s = v.trimmed();
+    if (s.size() >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith('\'') && s.endsWith('\''))))
+        s = s.mid(1, s.size() - 2);
+    return s;
+}
+
+// model.provider / model.default / model.base_url from config.yaml, read-only.
+// Handles both the flat dotted keys ("model.provider: x") and a nested
+// "model:" block. A full YAML parser would be overkill for three scalars.
+void readModelSettings(const QString &path, QString *provider, QString *model, QString *baseUrl) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+    bool inModel = false;
+    while (!f.atEnd()) {
+        QString line = QString::fromUtf8(f.readLine());
+        if (line.endsWith(QLatin1Char('\n'))) line.chop(1);
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty() || trimmed.startsWith('#')) continue;
+        const int indent = line.size() - line.trimmed().size();
+        const int colon = trimmed.indexOf(':');
+        if (colon <= 0) continue;
+        const QString key = trimmed.left(colon).trimmed();
+        QString value = trimmed.mid(colon + 1).trimmed();
+        const int hash = value.indexOf(QLatin1String(" #"));
+        if (hash >= 0) value = value.left(hash).trimmed();
+        value = unquote(value);
+        if (indent == 0) {
+            if (key == QLatin1String("model") && value.isEmpty()) { inModel = true; continue; }
+            inModel = false;
+            if (key == QLatin1String("model.provider") && !value.isEmpty()) *provider = value;
+            else if (key == QLatin1String("model.default") && !value.isEmpty()) *model = value;
+            else if (key == QLatin1String("model.base_url") && !value.isEmpty()) *baseUrl = value;
+            continue;
+        }
+        if (!inModel) continue;
+        if (key == QLatin1String("provider") && !value.isEmpty()) *provider = value;
+        else if (key == QLatin1String("default") && !value.isEmpty()) *model = value;
+        else if (key == QLatin1String("base_url") && !value.isEmpty()) *baseUrl = value;
+    }
+}
 
 bool isExecutableFile(const QString &path) {
     const QFileInfo fi(path);
@@ -141,11 +215,15 @@ HermesSetup::Detection HermesSetup::detect(const Environment &env, int versionTi
         d.skillCount = skills.exists()
             ? skills.entryList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot).size() : 0;
         d.hasCheckout = QDir(qd.filePath("hermes-agent")).exists();
+        if (d.hasKeys) d.envKeyNames = keyNamesFromDotEnv(qd.filePath(".env"));
+        if (d.hasConfig) readModelSettings(qd.filePath("config.yaml"), &d.provider, &d.modelDefault, &d.modelBaseUrl);
         d.leftoverDir.clear();
         break;
     }
     if (!d.dataExists && !candidates.isEmpty())
         d.dataDir = QDir::toNativeSeparators(candidates.first());
+    d.processKeyNames = apiKeyNamesIn(QProcessEnvironment::systemEnvironment());
+    d.processKeyNames.removeAll(QString());
 
     // Version: ask the executable itself (read-only for Consiglio).
     if (!d.executable.isEmpty() && versionTimeoutMs > 0) {
@@ -283,7 +361,112 @@ QProcessEnvironment HermesSetup::processEnvironment(QProcessEnvironment base) {
     if (savedChoice() == Choice::Separate && !root.isEmpty()
         && QSettings().value(kExecutableKey).toString().trimmed().isEmpty())
         base.insert(QStringLiteral("HERMES_HOME"), separateHermesHome(root));
+    // If the user chose not to include the API keys found in their
+    // environment, keep those names out of every Hermes process we start.
+    if (!includeExistingKeys()) {
+        for (const QString &name : QSettings().value(kExcludedKeysKey).toStringList())
+            if (!name.isEmpty()) base.remove(name);
+    }
     return base;
+}
+
+QStringList HermesSetup::apiKeyNamesIn(const QProcessEnvironment &env) {
+    QStringList names;
+    for (const QString &name : env.keys())
+        if (looksLikeApiKeyName(name)) names << name;
+    names.sort();
+    return names;
+}
+
+QString HermesSetup::providerForKeyName(const QString &name) {
+    static const QHash<QString, QString> known = {
+        {QStringLiteral("OPENAI_API_KEY"), QStringLiteral("openai")},
+        {QStringLiteral("OPENROUTER_API_KEY"), QStringLiteral("openrouter")},
+        {QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("anthropic")},
+        {QStringLiteral("GEMINI_API_KEY"), QStringLiteral("gemini")},
+        {QStringLiteral("GOOGLE_API_KEY"), QStringLiteral("gemini")},
+        {QStringLiteral("DEEPSEEK_API_KEY"), QStringLiteral("deepseek")},
+        {QStringLiteral("XAI_API_KEY"), QStringLiteral("xai")},
+        {QStringLiteral("MISTRAL_API_KEY"), QStringLiteral("mistral")},
+        {QStringLiteral("GROQ_API_KEY"), QStringLiteral("groq")},
+        {QStringLiteral("TOGETHER_API_KEY"), QStringLiteral("together")},
+        {QStringLiteral("FIREWORKS_API_KEY"), QStringLiteral("fireworks")},
+        {QStringLiteral("PERPLEXITY_API_KEY"), QStringLiteral("perplexity")},
+        {QStringLiteral("COHERE_API_KEY"), QStringLiteral("cohere")},
+        {QStringLiteral("AZURE_OPENAI_API_KEY"), QStringLiteral("azure")},
+        {QStringLiteral("HF_TOKEN"), QStringLiteral("huggingface")},
+        {QStringLiteral("HUGGINGFACE_API_KEY"), QStringLiteral("huggingface")},
+        {QStringLiteral("NOUS_API_KEY"), QStringLiteral("nous")},
+    };
+    const QString key = name.trimmed().toUpper();
+    if (known.contains(key)) return known.value(key);
+    // A provider we don't know by name: MYPROV_API_KEY → "myprov".
+    QString base = key;
+    for (const char *suffix : {"_API_KEY", "_KEY", "_TOKEN", "_SECRET"}) {
+        const QString s = QLatin1String(suffix);
+        if (base.endsWith(s)) { base.chop(s.size()); break; }
+    }
+    return base.toLower();
+}
+
+bool HermesSetup::includeExistingKeys() {
+    const QVariant v = QSettings().value(kIncludeKeysKey);
+    return v.isValid() ? v.toBool() : true;
+}
+
+void HermesSetup::saveIncludeExistingKeys(bool include, const QStringList &excludedKeyNames) {
+    QSettings s;
+    s.setValue(kIncludeKeysKey, include);
+    if (include) s.remove(kExcludedKeysKey);
+    else s.setValue(kExcludedKeysKey, excludedKeyNames);
+}
+
+bool HermesSetup::includeExistingInSeparate(const Environment &env, const Detection &existing,
+                                            const QString &separateRoot, QString *error) {
+    const QString dstHome = separateHermesHome(separateRoot);
+    if (!QDir().mkpath(dstHome)) {
+        if (error) *error = QObject::tr("Couldn't create %1.").arg(dstHome);
+        return false;
+    }
+    const QString srcEnv = QDir(existing.dataDir).filePath(QStringLiteral(".env"));
+    if (QFileInfo::exists(srcEnv)) {
+        QFile in(srcEnv);
+        QFile out(QDir(dstHome).filePath(QStringLiteral(".env")));
+        if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (error) *error = QObject::tr("Couldn't copy the API keys file (.env) into the new copy.");
+            return false;
+        }
+        out.write(in.readAll());
+        out.close();
+        QFile::setPermissions(out.fileName(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    }
+    QList<QPair<QString, QString>> settings;
+    if (!existing.provider.isEmpty()) settings.append({QStringLiteral("model.provider"), existing.provider});
+    if (!existing.modelBaseUrl.isEmpty()) settings.append({QStringLiteral("model.base_url"), existing.modelBaseUrl});
+    if (!existing.modelDefault.isEmpty()) settings.append({QStringLiteral("model.default"), existing.modelDefault});
+    if (settings.isEmpty()) return true;
+    QString exe;
+    for (const QString &p : separateExecutableCandidates(separateRoot, env.windows))
+        if (QFileInfo::exists(p)) { exe = p; break; }
+    if (exe.isEmpty()) {
+        if (error) *error = QObject::tr("The new copy's hermes executable wasn't found, so its provider settings "
+                                        "were not written.");
+        return false;
+    }
+    QProcessEnvironment pe = processEnvironment();
+    pe.insert(QStringLiteral("HERMES_HOME"), dstHome);
+    for (const auto &kv : settings) {
+        QProcess p;
+        p.setProcessEnvironment(pe);
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start(exe, {QStringLiteral("config"), QStringLiteral("set"), kv.first, kv.second});
+        if (!p.waitForFinished(15000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            if (error) *error = QObject::tr("Couldn't set %1 on the new copy: %2")
+                                    .arg(kv.first, QString::fromUtf8(p.readAll()).trimmed());
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace {
