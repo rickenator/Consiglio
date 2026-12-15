@@ -30,6 +30,7 @@ CAPS = os.environ.get("FAKE_ACP_CAPS", "full")
 NEW_COMMAND = os.environ.get("FAKE_ACP_NEW_COMMAND", "")
 REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
 HAS_HISTORY = bool(os.environ.get("FAKE_ACP_HAS_HISTORY"))
+REPLAY_FILE = os.environ.get("FAKE_ACP_REPLAY_FILE")
 history = []  # (user_text, reply) for /undo and /retry when HAS_HISTORY is set
 session_counter = 0
 config = {"edit_approval_policy": "ask", "model": "fake/model", "reasoning_effort": "medium"}
@@ -266,6 +267,54 @@ def chunk(session_id, text):
 
 def respond(rid, result):
     send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+
+def remember(sid, user_text, reply):
+    """Keep the exchange for /undo and (optionally) replay on resume."""
+    if HAS_HISTORY:
+        history.append((user_text, reply))
+    if REPLAY_FILE:
+        try:
+            with open(REPLAY_FILE, "a") as f:
+                f.write(json.dumps({"sessionId": sid, "user": user_text, "reply": reply}) + "\n")
+        except OSError:
+            pass
+
+
+def replay_history(sid):
+    entries = []
+    if not REPLAY_FILE:
+        return entries
+    try:
+        with open(REPLAY_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("sessionId") == sid:
+                    entries.append(o)
+    except OSError:
+        pass
+    return entries
+
+
+def replay_updates(sid):
+    # Replay the session like Hermes session/resume: user echoes followed by
+    # the assistant answers (split into two chunks to exercise streaming).
+    for o in replay_history(sid):
+        update(sid, {"sessionUpdate": "user_message_chunk",
+                     "content": {"type": "text", "text": o.get("user", "")}})
+        reply = o.get("reply", "")
+        mid = len(reply) // 2
+        if mid > 0:
+            chunk(sid, reply[:mid])
+            chunk(sid, reply[mid:])
+        else:
+            chunk(sid, reply)
 
 
 def end_turn(rid, reason="end_turn", **extra):
@@ -746,8 +795,7 @@ def handle_prompt(rid, sid, text):
                      "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}})
         reply = "Hello, world! 👋 I'm Hermes. How can I help you today?"
         chunk(sid, reply)
-        if HAS_HISTORY:
-            history.append((text, reply))
+        remember(sid, text, reply)
         update(sid, {"sessionUpdate": "usage_update", "used": 10840, "size": 65536})
         end_turn(rid)
         current_prompt = None
@@ -767,8 +815,7 @@ def handle_prompt(rid, sid, text):
                  "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
                  "Run the tests with **ctest** once it builds.")
         chunk(sid, reply)
-        if HAS_HISTORY:
-            history.append((text, reply))
+        remember(sid, text, reply)
         update(sid, {"sessionUpdate": "usage_update", "used": 21840, "size": 65536})
         end_turn(rid)
         current_prompt = None
@@ -818,8 +865,7 @@ def handle_prompt(rid, sid, text):
         return
     reply = "echo:" + text + "@" + VERSION
     chunk(sid, reply)
-    if HAS_HISTORY:
-        history.append((text, reply))
+    remember(sid, text, reply)
     end_turn(rid)
     current_prompt = None
 
@@ -902,9 +948,12 @@ def main():
                 send({"jsonrpc": "2.0", "id": rid, "error": {
                     "code": -32602, "message": "unknown session: %s" % params.get("sessionId")}})
             else:
+                replay_updates(params.get("sessionId"))
                 respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
         elif method == "session/load":
-            chunk(params.get("sessionId"), "replayed")
+            replay_updates(params.get("sessionId"))
+            if not replay_history(params.get("sessionId")):
+                chunk(params.get("sessionId"), "replayed")
             respond(rid, {})
         elif method == "session/list":
             mode = os.environ.get("FAKE_ACP_SESSIONS", "")

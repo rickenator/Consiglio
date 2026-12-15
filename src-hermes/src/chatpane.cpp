@@ -1274,6 +1274,93 @@ void ChatPane::clearConversation() {
     updateEmptyVisibility();
 }
 
+void ChatPane::beginRestoreReplay() {
+    m_replayActive = true;
+    m_replayAgent.clear();
+    m_replayMessages.clear();
+}
+
+void ChatPane::appendRestoreReplayAgentChunk(const QString &text) {
+    if (!m_replayActive) return;
+    m_replayAgent += text;
+}
+
+void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
+    if (!m_replayActive) return;
+    if (!m_replayAgent.isEmpty()) {
+        m_replayMessages.append(ReplayMessage{false, m_replayAgent});
+        m_replayAgent.clear();
+    }
+    if (!m_replayMessages.isEmpty() && m_replayMessages.last().user)
+        m_replayMessages.last().text += text;
+    else
+        m_replayMessages.append(ReplayMessage{true, text});
+}
+
+void ChatPane::cancelRestoreReplay() {
+    m_replayActive = false;
+    m_replayAgent.clear();
+    m_replayMessages.clear();
+}
+
+void ChatPane::finishRestoreReplay() {
+    if (!m_replayActive) return;
+    if (!m_replayAgent.isEmpty()) {
+        m_replayMessages.append(ReplayMessage{false, m_replayAgent});
+        m_replayAgent.clear();
+    }
+    m_replayActive = false;
+    if (m_replayMessages.isEmpty()) return;
+
+    bool hasUser = false;
+    for (const ReplayMessage &m : qAsConst(m_replayMessages))
+        if (m.user) { hasUser = true; break; }
+
+    if (hasUser) {
+        // A full history replay is authoritative: rebuild the visible
+        // transcript from it instead of appending a second copy.
+        const bool followedBottom = m_followingBottom;
+        const int scrollValue = m_scroll && m_scroll->verticalScrollBar()
+            ? m_scroll->verticalScrollBar()->value() : 0;
+        clearConversation();
+        for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
+            auto *block = new ChatBlock(m.user ? ChatBlock::User : ChatBlock::Agent,
+                                        m_chatPx, m_thinkingPx, m_toolPx, m_column);
+            block->appendText(m.text);
+            if (!m.user) block->finalize();
+            addBlock(block);
+        }
+        m_replayMessages.clear();
+        m_followingBottom = followedBottom;
+        if (followedBottom) scrollToBottom();
+        else if (m_scroll && m_scroll->verticalScrollBar()) {
+            QTimer::singleShot(0, this, [this, scrollValue]() {
+                if (!m_scroll || !m_scroll->verticalScrollBar()) return;
+                m_scroll->verticalScrollBar()->setValue(
+                    qMin(scrollValue, m_scroll->verticalScrollBar()->maximum()));
+            });
+        }
+        return;
+    }
+
+    // An assistant-only replay (Hermes session/resume often replays just the
+    // last answer): drop messages already present in the transcript, keep any
+    // genuinely new ones, and never append a second copy of an existing reply.
+    QHash<QString, int> existing;
+    for (ChatBlock *b : blocks())
+        if (b->kind() == ChatBlock::Agent) existing[b->plainText()]++;
+    for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
+        if (m.user) continue;
+        auto it = existing.find(m.text);
+        if (it != existing.end() && it.value() > 0) {
+            --it.value();
+            continue;
+        }
+        appendAgentReply(m.text);
+    }
+    m_replayMessages.clear();
+}
+
 void ChatPane::applyFontSizes(int chatPx, int thinkingPx, int toolPx) {
     m_chatPx = chatPx;
     m_thinkingPx = thinkingPx;

@@ -5,6 +5,7 @@
 #include "localproviderpanel.h"
 #include "localprovider.h"
 #include "hermesconfig.h"
+#include "hermescli.h"
 #include "hermessetup.h"
 #include "hermessetupdialog.h"
 #include "commanddialog.h"
@@ -69,6 +70,11 @@ private:
         QString out;
         for (auto *b : w->chat()->findChildren<ChatBlock *>()) out += b->plainText() + QLatin1Char('\n');
         return out;
+    }
+    static int countOf(const QString &haystack, const QString &needle) {
+        int n = 0;
+        for (int pos = 0; (pos = haystack.indexOf(needle, pos)) >= 0; pos += needle.size()) ++n;
+        return n;
     }
     MainWindow *makeWindow() {
         MainWindow::Options o;
@@ -1915,6 +1921,144 @@ private slots:
         QVERIFY2(sentSteer, "busy steer did not reach the active turn");
         w->client()->cancelTurn();
         QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+    }
+
+    // #139: Restart Agent uses the latest saved executable override; a bogus
+    // override surfaces a clear error instead of falling back to the old path.
+    void restartAgentUsesSavedExecutableOverrideAndReportsBadPath() {
+        const QString savedOverride = QSettings().value("hermes/executable").toString();
+        struct RestoreOverride {
+            QString saved;
+            ~RestoreOverride() {
+                if (saved.isEmpty()) QSettings().remove("hermes/executable");
+                else QSettings().setValue("hermes/executable", saved);
+            }
+        } restore{savedOverride};
+
+        writeWrapper();
+        const QString pathA = m_wrapper;
+        const QString pathB = m_dir.filePath("alt-hermes");
+        QFile alt(pathB);
+        QVERIFY(alt.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        alt.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=9.0.0 FAKE_ACP_LOG='%1'\n"
+                                 "exec python3 '%2' \"$@\"\n")
+                      .arg(m_log, QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
+        alt.close();
+        alt.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+        QSettings().setValue("hermes/executable", pathA);
+        MainWindow::Options o;
+        o.centerOnScreen = false;
+        QScopedPointer<MainWindow> w(new MainWindow(o));
+        w->resize(1280, 820);
+        w->show();
+        QVERIFY(waitDiscovered(w.data()));
+        QCOMPARE(w->client()->resolvedExecutable(), pathA);
+        QCOMPARE(w->client()->agentVersion(), QStringLiteral("0.23.3"));
+
+        // Change the override in Settings storage, then Restart Agent.
+        QSettings().setValue("hermes/executable", pathB);
+        QSignalSpy restored(w->client(), &AcpClient::sessionRestored);
+        w->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(restored.count(), 1, 15000);
+        QCOMPARE(w->client()->resolvedExecutable(), pathB);
+        QCOMPARE(w->client()->agentVersion(), QStringLiteral("9.0.0"));
+
+        // Bogus override: clear error, no fallback to the previous executable.
+        const QString bogus = m_dir.filePath("missing/hermes-bogus");
+        QSettings().setValue("hermes/executable", bogus);
+        QSignalSpy errors(w->client(), &AcpClient::errorOccurred);
+        w->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(errors.count() >= 1, 5000);
+        QVERIFY2(errors.first().at(0).toString().contains(bogus),
+                 qPrintable(errors.first().at(0).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText() == QStringLiteral("Not connected"), 5000);
+        bool bannerShowsPath = false;
+        if (auto *banner = w->chat()->findChild<QFrame *>(QStringLiteral("banner"))) {
+            for (QLabel *l : banner->findChildren<QLabel *>())
+                if (l->text().contains(bogus) && l->text().contains(QStringLiteral("can't be used")))
+                    bannerShowsPath = true;
+        }
+        QVERIFY2(bannerShowsPath, "invalid override error not surfaced in the banner");
+        QCOMPARE(w->client()->resolvedExecutable(), bogus);
+
+        // Fix the override and retry: recovers and restores the session.
+        QSettings().setValue("hermes/executable", pathB);
+        QSignalSpy recovered(w->client(), &AcpClient::sessionRestored);
+        w->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(recovered.count(), 1, 15000);
+        QCOMPARE(w->client()->resolvedExecutable(), pathB);
+        QVERIFY(w->client()->isReady());
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+    }
+
+    // #140: session/resume replay on Restart Agent rebuilds the transcript
+    // without duplicating the assistant messages already shown.
+    void reconnectReplayDoesNotDuplicateTranscript() {
+        const QString replay = m_dir.filePath("replay-active.jsonl");
+        QFile::remove(replay);
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint' "
+                                    "FAKE_ACP_REPLAY_FILE='%1'").arg(replay));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Hello, world!")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        emit w->chat()->promptSubmitted(QStringLiteral("second message"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("echo:second message@")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        QCOMPARE(countOf(chatText(w.data()), QStringLiteral("Hello, world!")), 1);
+        QCOMPARE(countOf(chatText(w.data()), QStringLiteral("echo:second message@")), 1);
+        w->chat()->setComposerText(QStringLiteral("draft survives replay"));
+
+        w->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady() && !w->client()->isBusy(), 5000);
+        QString after = chatText(w.data());
+        QCOMPARE(countOf(after, QStringLiteral("Hello, world!")), 1);
+        QCOMPARE(countOf(after, QStringLiteral("echo:second message@")), 1);
+        QVERIFY(after.contains(QStringLiteral("second message")));
+        QCOMPARE(w->chat()->composerText(), QStringLiteral("draft survives replay"));
+
+        // A second restart still leaves one copy of each message.
+        w->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(countOf(chatText(w.data()), QStringLiteral("Reconnected — session restored")) >= 1
+                                 && !w->client()->isBusy(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        after = chatText(w.data());
+        QCOMPARE(countOf(after, QStringLiteral("Hello, world!")), 1);
+        QCOMPARE(countOf(after, QStringLiteral("echo:second message@")), 1);
+    }
+
+    // #140 (background tab): reconnect replay in a hidden tab is deduped there
+    // too, without touching the active tab's transcript.
+    void backgroundReconnectReplayDoesNotDuplicateTranscript() {
+        const QString replay = m_dir.filePath("replay-background.jsonl");
+        QFile::remove(replay);
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint' "
+                                    "FAKE_ACP_REPLAY_FILE='%1'").arg(replay));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(QStringLiteral("Hello, world!")), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+        const QString tabZeroBefore = tabChatText(w.data(), 0);
+        QCOMPARE(countOf(tabZeroBefore, QStringLiteral("Hello, world!")), 1);
+
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        const QString tabOneBefore = tabChatText(w.data(), 1);
+
+        auto *proc = w->tabClient(0)->findChild<QProcess *>();
+        QVERIFY2(proc, "background agent has no child process");
+        proc->kill();
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabClient(0)->isReady(), 10000);
+        const QString after = tabChatText(w.data(), 0);
+        QCOMPARE(countOf(after, QStringLiteral("Hello, world!")), 1);
+        QCOMPARE(tabChatText(w.data(), 1), tabOneBefore);
     }
 
     // #135: /undo removes the undone exchange from the visible transcript and

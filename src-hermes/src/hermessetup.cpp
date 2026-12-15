@@ -249,6 +249,18 @@ HermesSetup::Detection HermesSetup::detect(const Environment &env, int versionTi
     }
     if (d.executableFound() && !d.dataExists && d.versionChecked && d.versionFailed)
         d.brokenExecutable = QDir::toNativeSeparators(d.executable);
+
+    // A path pinned in Settings (or "use a different hermes") is what
+    // Consiglio will actually launch, so an invalid one is reported explicitly
+    // instead of looking like a healthy automatic discovery.
+    const QString pinned = launchExecutable();
+    if (!pinned.isEmpty()) {
+        d.pinnedExecutable = pinned;
+        const QString problem = executableProblem(pinned);
+        if (!problem.isEmpty())
+            d.executableProblem = QObject::tr("The Hermes executable set in Settings, “%1”, can't be used: %2")
+                                      .arg(pinned, problem);
+    }
     return d;
 }
 
@@ -283,12 +295,7 @@ QString HermesSetup::runExecutable() { return g_runExecutable; }
 
 bool HermesSetup::executableResolves(const Environment &env) {
     auto resolves = [](const QString &exe) {
-        if (exe.isEmpty()) return false;
-        if (isExecutableFile(exe)) return true;
-        // A bare name ("hermes") is looked up on PATH.
-        if (!exe.contains(QLatin1Char('/')) && !exe.contains(QLatin1Char('\\')))
-            return !QStandardPaths::findExecutable(exe).isEmpty();
-        return false;
+        return !exe.isEmpty() && executableProblem(exe).isEmpty();
     };
     // --hermes PATH wins for this run: every Hermes process Consiglio starts
     // (agent, CLI, config writes) uses it, so readiness checks must see it too.
@@ -297,6 +304,22 @@ bool HermesSetup::executableResolves(const Environment &env) {
     const QString explicitExe = launchExecutable();
     if (!explicitExe.isEmpty()) return resolves(explicitExe);
     return detect(env, 0).executableFound();
+}
+
+QString HermesSetup::executableProblem(const QString &exe) {
+    const QString t = exe.trimmed();
+    if (t.isEmpty()) return QObject::tr("no executable path was given.");
+    if (t.contains(QLatin1Char('/')) || t.contains(QLatin1Char('\\'))) {
+        const QFileInfo fi(t);
+        if (!fi.exists()) return QObject::tr("“%1” does not exist.").arg(t);
+        if (!fi.isFile()) return QObject::tr("“%1” is not a file.").arg(t);
+        if (!fi.isExecutable()) return QObject::tr("“%1” isn't executable.").arg(t);
+        return {};
+    }
+    // A bare name ("hermes") is looked up on PATH.
+    if (QStandardPaths::findExecutable(t).isEmpty())
+        return QObject::tr("No executable named “%1” was found on PATH.").arg(t);
+    return {};
 }
 
 bool HermesSetup::shouldPrompt(const Environment &env) {

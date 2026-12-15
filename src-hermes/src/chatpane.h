@@ -180,6 +180,16 @@ public slots:
     void finalizeTurn();
     void setBusy(bool busy, const QString &label = QString());
     void clearConversation();
+    // Reconnect/session-restore replay. A resumed agent replays the session's
+    // history before it answers session/resume; those updates are collected
+    // here instead of being appended onto the already-rendered transcript, then
+    // merged in finishRestoreReplay() without duplicating messages.
+    bool isRestoringReplay() const { return m_replayActive; }
+    void beginRestoreReplay();
+    void appendRestoreReplayAgentChunk(const QString &text);
+    void appendRestoreReplayUserChunk(const QString &text);
+    void finishRestoreReplay();
+    void cancelRestoreReplay();
     // Remove the last `count` user/assistant exchanges from the transcript
     // (what Hermes /undo drops server-side). Returns how many were removed.
     int undoExchanges(int count);
@@ -245,7 +255,12 @@ private:
 
     ChatBlock *m_activeThinking = nullptr;
     ChatBlock *m_activeAgent = nullptr;
-    QHash<QString, ChatBlock *> m_toolBlocks;
+    QHash<QString, ChatBlock *> m_toolBlocks = {};
+
+    struct ReplayMessage { bool user; QString text; };
+    bool m_replayActive = false;
+    QString m_replayAgent;
+    QList<ReplayMessage> m_replayMessages;
 
     // Sticky auto-scroll: while a turn is streaming we pin the viewport to the
     // bottom so new text appears at the bottom of the panel. If the user scrolls

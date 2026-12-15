@@ -98,10 +98,14 @@ QString AcpClient::transportDescription() const {
 // ─── Process lifecycle ────────────────────────────────────────────────────
 
 bool AcpClient::launch(const QString &executable) {
-    m_requestedExecutable = executable;
+    setRequestedExecutable(executable);
     m_restartAttempt = 0;
     if (m_restartTimer) m_restartTimer->stop();
     return launchInternal();
+}
+
+void AcpClient::setRequestedExecutable(const QString &executable) {
+    m_requestedExecutable = executable;
 }
 
 bool AcpClient::launchInternal() {
@@ -129,6 +133,16 @@ bool AcpClient::launchInternal() {
         m_transport = new SshProcessTransport(m_remoteHost, m_sshOptions, m_remoteExe, this);
     } else {
         m_resolvedExecutable = resolveExecutable(m_requestedExecutable);
+        const QString problem = HermesSetup::executableProblem(m_resolvedExecutable);
+        if (!problem.isEmpty()) {
+            const QString msg = !m_requestedExecutable.trimmed().isEmpty()
+                ? tr("The Hermes executable override “%1” can't be used: %2 "
+                     "Check Settings → Hermes Agent, or clear the override.")
+                      .arg(m_resolvedExecutable, problem)
+                : tr("Hermes isn't installed: %1").arg(problem);
+            emit errorOccurred(msg);
+            return false;
+        }
         m_transport = new LocalProcessTransport(m_resolvedExecutable, this);
     }
 
@@ -212,7 +226,14 @@ void AcpClient::restartAgent() {
     stopProcess();
     resetSessionState();
     m_restartAttempt = 0;
-    if (!launchInternal()) scheduleRestart();
+    if (!launchInternal()) {
+        // A missing/bad executable emits a specific error in launchInternal();
+        // retrying the same path cannot fix it. A process that started and then
+        // died is handled by onTransportExited(), which schedules its own retry.
+        if (!isRemote() && !HermesSetup::executableProblem(resolveExecutable(m_requestedExecutable)).isEmpty())
+            return;
+        scheduleRestart();
+    }
 }
 
 void AcpClient::setAutoRestart(bool enabled) {
@@ -239,7 +260,11 @@ void AcpClient::scheduleRestart() {
         m_restartTimer->setSingleShot(true);
         connect(m_restartTimer, &QTimer::timeout, this, [this]() {
             if (m_stopping || (m_transport && m_transport->isRunning())) return;
-            if (!launchInternal()) scheduleRestart();
+            if (!launchInternal()) {
+                if (isRemote()
+                    || HermesSetup::executableProblem(resolveExecutable(m_requestedExecutable)).isEmpty())
+                    scheduleRestart();
+            }
         });
     }
     emit agentRestarting(m_restartAttempt, delay);
@@ -357,6 +382,7 @@ bool AcpClient::openSession(const QString &sessionId, const QString &cwd, bool r
     m_openingRestore = restoring;
     m_openedExisting = true;
     m_sessionCwd = cwd;
+    if (restoring) emit sessionRestoreStarted(sessionId);
     return sendRequest(m_nextReqId++, method, params, kind);
 }
 
@@ -1238,7 +1264,9 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
         if (!quiet || m_promptReqId >= 0) emit messageChunk(text);
     } else if (kind == "agent_thought_chunk") {
         if (!quiet) emit thoughtChunk(update.value("content").toObject().value("text").toString());
-    } else if (quiet && (kind == "tool_call" || kind == "tool_call_update" || kind == "user_message_chunk")) {
+    } else if (kind == "user_message_chunk") {
+        if (!quiet) emit userMessageChunk(update.value("content").toObject().value("text").toString());
+    } else if (quiet && (kind == "tool_call" || kind == "tool_call_update")) {
         return;
     } else if (kind == "config_option_update" || kind == "config_options_update") {
         if (update.value("configOptions").isArray()) parseConfigOptions(update.value("configOptions").toArray());
