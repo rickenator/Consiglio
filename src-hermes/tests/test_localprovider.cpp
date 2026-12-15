@@ -35,6 +35,7 @@ class FakeOpenAi : public QObject {
 public:
     QString mode = QStringLiteral("ok");   // ok, 401, html, empty, hang
     QStringList models{QStringLiteral("qwen-test"), QStringLiteral("llama-mini")};
+    QStringList runningModels;   // answered on /api/ps (Ollama's loaded list)
     int maxModelLen = 65536;
     QStringList paths;
     explicit FakeOpenAi(quint16 port = 0, QObject *parent = nullptr) : QObject(parent) {
@@ -60,7 +61,12 @@ private:
         paths << path;
         if (mode == QLatin1String("hang")) return;
         QByteArray status = "200 OK", body;
-        if (path != QLatin1String("/v1/models")) {
+        if (path == QLatin1String("/api/ps")) {
+            QStringList items;
+            for (const QString &m : runningModels)
+                items << QStringLiteral("{\"name\":\"%1\",\"model\":\"%1\",\"context_length\":%2}").arg(m).arg(maxModelLen);
+            body = QStringLiteral("{\"models\":[%1]}").arg(items.join(',')).toUtf8();
+        } else if (path != QLatin1String("/v1/models")) {
             status = "404 Not Found";
             body = "not found";
         } else if (mode == QLatin1String("401")) {
@@ -541,6 +547,23 @@ private slots:
         QCOMPARE(got.size(), 1);
         QVERIFY(got.first().ok());
         QVERIFY(got.first().models.contains("qwen-test"));
+    }
+
+    // Rick's Ollama box: /v1/models lists every installed model, but only one
+    // is loaded (/api/ps). That one becomes the default selection.
+    void probeReportsRunningOllamaModelFirst() {
+        FakeOpenAi server;
+        server.models = QStringList{QStringLiteral("cold-model"), QStringLiteral("warm-model")};
+        server.runningModels = QStringList{QStringLiteral("warm-model:latest")};
+        server.maxModelLen = 262144;
+        LocalProviderPanel panel;
+        panel.setUrl(server.base());
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 8000);
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("warm-model"), QStringLiteral("cold-model")}));
+        QCOMPARE(panel.selectedModel(), QStringLiteral("warm-model"));
+        QVERIFY2(panel.statusText().contains(QStringLiteral("Loaded now: warm-model")), qPrintable(panel.statusText()));
+        QVERIFY(panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"))->isHidden());
     }
 
     // "If there isn't an environment the probe populates the models list

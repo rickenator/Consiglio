@@ -365,7 +365,7 @@ void LocalProviderPanel::check() {
         }
         self->m_checkedUrl = r.baseUrl;
         self->m_contexts = r.contextLengths;
-        self->m_model->addItems(r.models);
+        self->m_model->addItems(r.orderedModels());
         self->updateContextWarning();
         self->setStatus(tr("✓ %1 answered with %n model(s). Pick one and click Use This Model.", nullptr,
                            r.models.size()).arg(r.baseUrl),
@@ -415,15 +415,21 @@ void LocalProviderPanel::detect() {
         self->m_checkedUrl = best.baseUrl;
         self->m_contexts = best.contextLengths;
         self->m_model->clear();
-        self->m_model->addItems(best.models);
+        self->m_model->addItems(best.orderedModels());
         self->updateContextWarning();
         QStringList names;
         for (const auto &r : results) {
-            if (r.ok()) names << QStringLiteral("%1 (%2)").arg(r.baseUrl).arg(r.models.size());
-            else names << tr("%1 (no models loaded)").arg(r.baseUrl);
+            if (r.ok()) {
+                names << QStringLiteral("%1 (%2)").arg(r.baseUrl).arg(r.models.size());
+            } else {
+                names << tr("%1 (no models loaded)").arg(r.baseUrl);
+            }
         }
         if (best.ok()) {
-            self->setStatus(tr("✓ Found: %1. Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", "))),
+            QString note;
+            if (!best.runningModels.isEmpty())
+                note = tr(" Loaded now: %1.").arg(best.runningModels.join(QStringLiteral(", ")));
+            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note),
                             QStringLiteral("faint"));
         } else {
             self->setStatus(tr("Found %1, but no model is loaded. Load or pull one, then Detect again.")

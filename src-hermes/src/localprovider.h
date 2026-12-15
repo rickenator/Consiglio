@@ -32,10 +32,21 @@ enum class ProbeError { None, BadUrl, Refused, Timeout, NotFound, Unauthorized, 
 struct ProbeResult {
     QString baseUrl;
     QStringList models;
+    // Models the server reports as loaded right now (Ollama /api/ps). Empty
+    // when the server has no such concept. Picking one of these as the
+    // default avoids waiting for a cold model load.
+    QStringList runningModels;
     // Context window each model is served with, when the server says
-    // (vLLM: max_model_len; llama.cpp: meta.n_ctx). 0 = unknown.
+    // (vLLM: max_model_len; llama.cpp: meta.n_ctx; Ollama /api/ps:
+    // context_length). 0 = unknown.
     QMap<QString, qint64> contextLengths;
     qint64 contextLength(const QString &model) const { return contextLengths.value(model, 0); }
+    // Running models first, then the rest, order otherwise preserved.
+    QStringList orderedModels() const {
+        QStringList out = runningModels;
+        for (const QString &m : models) if (!out.contains(m)) out << m;
+        return out;
+    }
     ProbeError error = ProbeError::None;
     int httpStatus = 0;
     QString message;    // human, specific; "" on success

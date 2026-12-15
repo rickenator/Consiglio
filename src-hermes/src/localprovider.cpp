@@ -170,11 +170,59 @@ void probe(const QString &baseUrl, QObject *context, std::function<void(const Pr
         reply->abort();
     });
     timer->start(timeoutMs);
-    QObject::connect(reply, &QNetworkReply::finished, context, [reply, nam, base, timedOut, done]() {
-        const ProbeResult r = interpret(base, reply, *timedOut);
+    QObject::connect(reply, &QNetworkReply::finished, context, [reply, nam, base, timedOut, done, context]() {
+        ProbeResult r = interpret(base, reply, *timedOut);
         reply->deleteLater();
-        nam->deleteLater();
-        done(r);
+        if (!r.ok()) {
+            nam->deleteLater();
+            done(r);
+            return;
+        }
+        // Ollama-only: /api/ps names the models that are loaded (and the
+        // context each runs with). Other servers answer 404 and that is fine.
+        // This runs after /v1/models so a non-server never gets a second probe.
+        QUrl psUrl(base);
+        psUrl.setPath(QStringLiteral("/api/ps"));
+        psUrl.setQuery(QString());
+        QNetworkRequest psReq(psUrl);
+        psReq.setRawHeader("Accept", "application/json");
+        QNetworkReply *ps = nam->get(psReq);
+        auto psTimedOut = QSharedPointer<bool>::create(false);
+        auto *psTimer = new QTimer(ps);
+        psTimer->setSingleShot(true);
+        QObject::connect(psTimer, &QTimer::timeout, ps, [ps, psTimedOut]() {
+            *psTimedOut = true;
+            ps->abort();
+        });
+        psTimer->start(1500);
+        QObject::connect(ps, &QNetworkReply::finished, context, [ps, nam, r, psTimedOut, done]() mutable {
+            if (!*psTimedOut && ps->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200) {
+                QJsonParseError pe;
+                const QJsonDocument doc = QJsonDocument::fromJson(ps->readAll(), &pe);
+                if (pe.error == QJsonParseError::NoError && doc.isObject()) {
+                    auto norm = [](const QString &n) {
+                        QString s = n;
+                        if (s.endsWith(QLatin1String(":latest"))) s.chop(7);
+                        return s;
+                    };
+                    for (const QJsonValue &v : doc.object().value(QStringLiteral("models")).toArray()) {
+                        const QJsonObject o = v.toObject();
+                        QString name = o.value(QStringLiteral("name")).toString();
+                        if (name.isEmpty()) name = o.value(QStringLiteral("model")).toString();
+                        if (name.isEmpty()) continue;
+                        for (const QString &m : r.models) {
+                            if (m != name && norm(m) != norm(name)) continue;
+                            if (!r.runningModels.contains(m)) r.runningModels << m;
+                            const qint64 ctx = qint64(o.value(QStringLiteral("context_length")).toDouble(0));
+                            if (ctx > 0 && !r.contextLengths.contains(m)) r.contextLengths.insert(m, ctx);
+                        }
+                    }
+                }
+            }
+            ps->deleteLater();
+            nam->deleteLater();
+            done(r);
+        });
     });
 }
 
