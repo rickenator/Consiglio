@@ -1345,49 +1345,109 @@ void ChatPane::clearConversation() {
 void ChatPane::beginRestoreReplay() {
     m_replayActive = true;
     m_replayAgent.clear();
+    m_replayThought.clear();
     m_replayMessages.clear();
+}
+
+void ChatPane::flushReplayAgent() {
+    if (m_replayAgent.isEmpty()) return;
+    ReplayMessage m;
+    m.kind = ReplayMessage::Agent;
+    m.text = m_replayAgent;
+    m_replayMessages.append(m);
+    m_replayAgent.clear();
+}
+
+void ChatPane::flushReplayThought() {
+    if (m_replayThought.isEmpty()) return;
+    ReplayMessage m;
+    m.kind = ReplayMessage::Thinking;
+    m.text = m_replayThought;
+    m_replayMessages.append(m);
+    m_replayThought.clear();
 }
 
 void ChatPane::appendRestoreReplayAgentChunk(const QString &text) {
     if (!m_replayActive) return;
+    // An answer following reasoning starts a new block, not a continuation of
+    // the thought.
+    flushReplayThought();
     m_replayAgent += text;
 }
 
-void ChatPane::appendRestoreReplayBoundary() {
+void ChatPane::appendRestoreReplayThoughtChunk(const QString &text) {
     if (!m_replayActive) return;
-    if (!m_replayAgent.isEmpty()) {
-        m_replayMessages.append(ReplayMessage{false, m_replayAgent});
-        m_replayAgent.clear();
+    // Reasoning after an answer is a separate collapsed block.
+    flushReplayAgent();
+    m_replayThought += text;
+}
+
+void ChatPane::appendRestoreReplayToolCallStarted(const QString &id, const QString &title,
+                                                  const QString &kind) {
+    if (!m_replayActive) return;
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.text = title;
+    m.toolId = id;
+    m.toolKind = kind;
+    m.toolStatus = QStringLiteral("in_progress");
+    m_replayMessages.append(m);
+}
+
+void ChatPane::appendRestoreReplayToolCallUpdated(const QString &id, const QString &status,
+                                                  const QString &output) {
+    if (!m_replayActive) return;
+    for (int i = m_replayMessages.size() - 1; i >= 0; --i) {
+        ReplayMessage &m = m_replayMessages[i];
+        if (m.kind != ReplayMessage::Tool || m.toolId != id) continue;
+        if (!status.isEmpty()) m.toolStatus = status;
+        if (!output.isEmpty()) m.toolOutput = output;
+        return;
     }
+    // A resume that replays only the result update still deserves a card.
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.toolId = id;
+    m.toolStatus = status.isEmpty() ? QStringLiteral("completed") : status;
+    m.toolOutput = output;
+    m_replayMessages.append(m);
 }
 
 void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
     if (!m_replayActive) return;
-    appendRestoreReplayBoundary();
-    if (!m_replayMessages.isEmpty() && m_replayMessages.last().user)
+    flushReplayAgent();
+    flushReplayThought();
+    if (!m_replayMessages.isEmpty() && m_replayMessages.last().kind == ReplayMessage::User)
         m_replayMessages.last().text += text;
-    else
-        m_replayMessages.append(ReplayMessage{true, text});
+    else {
+        ReplayMessage m;
+        m.kind = ReplayMessage::User;
+        m.text = text;
+        m_replayMessages.append(m);
+    }
 }
 
 void ChatPane::cancelRestoreReplay() {
     m_replayActive = false;
     m_replayAgent.clear();
+    m_replayThought.clear();
     m_replayMessages.clear();
 }
 
 void ChatPane::finishRestoreReplay() {
     if (!m_replayActive) return;
-    if (!m_replayAgent.isEmpty()) {
-        m_replayMessages.append(ReplayMessage{false, m_replayAgent});
-        m_replayAgent.clear();
-    }
+    flushReplayAgent();
+    flushReplayThought();
     m_replayActive = false;
     if (m_replayMessages.isEmpty()) return;
 
     bool hasUser = false;
     for (const ReplayMessage &m : qAsConst(m_replayMessages))
-        if (m.user) { hasUser = true; break; }
+        if (m.kind == ReplayMessage::User) { hasUser = true; break; }
 
     if (hasUser) {
         // A full history replay is authoritative: rebuild the visible
@@ -1397,10 +1457,26 @@ void ChatPane::finishRestoreReplay() {
             ? m_scroll->verticalScrollBar()->value() : 0;
         clearConversation();
         for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
-            auto *block = new ChatBlock(m.user ? ChatBlock::User : ChatBlock::Agent,
-                                        m_chatPx, m_thinkingPx, m_toolPx, m_column);
+            if (m.kind == ReplayMessage::Tool) {
+                auto *block = new ChatBlock(ChatBlock::Tool, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+                block->m_toolId = m.toolId;
+                block->setToolInfo(m.text, m.toolKind);
+                // The turn is over: a tool that never reported back finished
+                // with the turn instead of staying "Running" forever.
+                QString status = m.toolStatus;
+                if (status.isEmpty() || status == QLatin1String("in_progress")
+                    || status == QLatin1String("pending"))
+                    status = QStringLiteral("completed");
+                block->setToolStatus(status, m.toolOutput);
+                addBlock(block);
+                continue;
+            }
+            ChatBlock::Kind kind = ChatBlock::Agent;
+            if (m.kind == ReplayMessage::User) kind = ChatBlock::User;
+            else if (m.kind == ReplayMessage::Thinking) kind = ChatBlock::Thinking;
+            auto *block = new ChatBlock(kind, m_chatPx, m_thinkingPx, m_toolPx, m_column);
             block->appendText(m.text);
-            if (!m.user) block->finalize();
+            if (kind != ChatBlock::User) block->finalize();
             addBlock(block);
         }
         m_replayMessages.clear();
@@ -1423,7 +1499,7 @@ void ChatPane::finishRestoreReplay() {
     for (ChatBlock *b : blocks())
         if (b->kind() == ChatBlock::Agent) existing[b->plainText()]++;
     for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
-        if (m.user) continue;
+        if (m.kind != ReplayMessage::Agent) continue;
         auto it = existing.find(m.text);
         if (it != existing.end() && it.value() > 0) {
             --it.value();

@@ -189,9 +189,9 @@ public slots:
     bool isRestoringReplay() const { return m_replayActive; }
     void beginRestoreReplay();
     void appendRestoreReplayAgentChunk(const QString &text);
-    // End the current replayed assistant message without starting a user turn
-    // (e.g. a thought or tool call separates two assistant history rows).
-    void appendRestoreReplayBoundary();
+    void appendRestoreReplayThoughtChunk(const QString &text);
+    void appendRestoreReplayToolCallStarted(const QString &id, const QString &title, const QString &kind);
+    void appendRestoreReplayToolCallUpdated(const QString &id, const QString &status, const QString &output);
     void appendRestoreReplayUserChunk(const QString &text);
     void finishRestoreReplay();
     void cancelRestoreReplay();
@@ -275,10 +275,23 @@ private:
     ChatBlock *m_activeAgent = nullptr;
     QHash<QString, ChatBlock *> m_toolBlocks = {};
 
-    struct ReplayMessage { bool user; QString text; };
+    // One replayed transcript item: a user bubble, assistant answer, collapsed
+    // reasoning block, or tool-call card. Tool fields carry the card's state.
+    struct ReplayMessage {
+        enum Kind { User, Agent, Thinking, Tool };
+        Kind kind = User;
+        QString text;
+        QString toolId;
+        QString toolKind;
+        QString toolStatus;
+        QString toolOutput;
+    };
     bool m_replayActive = false;
     QString m_replayAgent;
+    QString m_replayThought;
     QList<ReplayMessage> m_replayMessages;
+    void flushReplayAgent();
+    void flushReplayThought();
 
     // Sticky auto-scroll: while a turn is streaming we pin the viewport to the
     // bottom so new text appears at the bottom of the panel. If the user scrolls

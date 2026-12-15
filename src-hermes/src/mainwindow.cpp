@@ -1508,8 +1508,7 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     connect(c, &AcpClient::thoughtChunk, this, [this, tab, alive, active](const QString &text) {
         if (!alive()) return;
         if (tab->chat && tab->chat->isRestoringReplay()) {
-            // A fresh thought starts a new replayed assistant message.
-            tab->chat->appendRestoreReplayBoundary();
+            tab->chat->appendRestoreReplayThoughtChunk(text);
             return;
         }
         if (active()) onThoughtChunk(text);
@@ -1518,7 +1517,7 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     connect(c, &AcpClient::toolCallStarted, this, [this, tab, alive, active](const QString &id, const QString &title, const QString &kind) {
         if (!alive()) return;
         if (tab->chat && tab->chat->isRestoringReplay()) {
-            tab->chat->appendRestoreReplayBoundary();
+            tab->chat->appendRestoreReplayToolCallStarted(id, title, kind);
             return;
         }
         if (active()) onToolCallStarted(id, title, kind);
@@ -1527,7 +1526,7 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     connect(c, &AcpClient::toolCallUpdated, this, [this, tab, alive, active](const QString &id, const QString &status, const QString &output) {
         if (!alive()) return;
         if (tab->chat && tab->chat->isRestoringReplay()) {
-            tab->chat->appendRestoreReplayBoundary();
+            tab->chat->appendRestoreReplayToolCallUpdated(id, status, output);
             return;
         }
         if (active()) onToolCallUpdated(id, status, output);

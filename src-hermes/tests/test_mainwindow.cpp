@@ -2385,6 +2385,118 @@ private slots:
         QVERIFY(!tab1.at(1).contains(b2));
     }
 
+    // #154: session restore after #152 must also preserve Thoughts blocks and
+    // tool cards (completed and failed), grouped in turn order alongside the
+    // separate user/assistant bubbles, across active and background tabs.
+    void restoredTabsKeepThoughtsAndToolCards() {
+        const QString replay = m_dir.filePath("replay-restore-154.jsonl");
+        QFile::remove(replay);
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint' "
+                                    "FAKE_ACP_REPLAY_FILE='%1'").arg(replay));
+        QSettings().remove(QStringLiteral("tabs"));
+        const QString p1 = QStringLiteral("think alpha one");
+        const QString p2 = QStringLiteral("think alpha two");
+        const QString p3 = QStringLiteral("think alpha three");
+        const QString r1 = QStringLiteral("echo:think alpha one@0.23.3");
+        const QString r2 = QStringLiteral("echo:think alpha two@0.23.3");
+        const QString r3 = QStringLiteral("echo:think alpha three@0.23.3");
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QVERIFY(waitDiscovered(w.data()));
+            for (const auto &pair : {qMakePair(p1, r1), qMakePair(p2, r2), qMakePair(p3, r3)}) {
+                emit w->chat()->promptSubmitted(pair.first);
+                QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(pair.second), 10000);
+                QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+            }
+
+            QVERIFY(w->newTab());
+            QVERIFY(waitTabReady(w.data(), 1));
+            emit w->tabChat(1)->promptSubmitted(QStringLiteral("demo"));
+            QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("The client lives in")), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->tabClient(1)->isBusy(), 5000);
+            emit w->tabChat(1)->promptSubmitted(QStringLiteral("toolfail"));
+            QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("The read failed: no such file.")), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->tabClient(1)->isBusy(), 5000);
+            w->activateTab(0);
+            w->close();
+        }
+
+        auto blocksOf = [](ChatPane *ch) {
+            QStringList out;
+            for (auto *b : ch->findChildren<ChatBlock *>()) {
+                switch (b->kind()) {
+                    case ChatBlock::User: out << QStringLiteral("user:") + b->plainText(); break;
+                    case ChatBlock::Agent: out << QStringLiteral("agent:") + b->plainText(); break;
+                    case ChatBlock::Thinking: out << QStringLiteral("think:") + b->plainText(); break;
+                    case ChatBlock::Tool:
+                        out << QStringLiteral("tool:") + b->plainText() + QStringLiteral("|")
+                                   + b->toolStatus() + QStringLiteral("|") + b->toolOutput();
+                        break;
+                    case ChatBlock::Notice: break;  // reconnect/system notes are not replay content
+                }
+            }
+            return out;
+        };
+        auto allThinkingHaveToggle = [](ChatPane *ch) {
+            for (auto *b : ch->findChildren<ChatBlock *>()) {
+                if (b->kind() != ChatBlock::Thinking) continue;
+                bool found = false;
+                for (auto *btn : b->findChildren<QToolButton *>())
+                    if (btn->objectName() == QStringLiteral("blockToggle")
+                        && btn->text() == QStringLiteral("Thoughts"))
+                        found = true;
+                if (!found) return false;
+            }
+            return true;
+        };
+
+        QScopedPointer<MainWindow> w2(makeWindow());
+        QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(1)
+                                 && w2->tabClient(0)->isReady() && w2->tabClient(1)->isReady(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(0)).size(), 9, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 9, 10000);
+
+        const QStringList want0 = {
+            QStringLiteral("user:") + p1,
+            QStringLiteral("think:Thinking about alpha one."),
+            QStringLiteral("agent:") + r1,
+            QStringLiteral("user:") + p2,
+            QStringLiteral("think:Thinking about alpha two."),
+            QStringLiteral("agent:") + r2,
+            QStringLiteral("user:") + p3,
+            QStringLiteral("think:Thinking about alpha three."),
+            QStringLiteral("agent:") + r3,
+        };
+        QCOMPARE(blocksOf(w2->tabChat(0)), want0);
+        QVERIFY(allThinkingHaveToggle(w2->tabChat(0)));
+
+        const QStringList tab1 = blocksOf(w2->tabChat(1));
+        QVERIFY(tab1.size() == 9);
+        QCOMPARE(tab1.at(0), QStringLiteral("user:demo"));
+        QCOMPARE(tab1.at(1), QStringLiteral("think:I should look at the repository layout first, then summarise the build steps."));
+        QCOMPARE(tab1.at(2), QStringLiteral("tool:ls -la src/|completed|acpclient.cpp\nchatpane.cpp\n"
+                                            "commandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"));
+        QCOMPARE(tab1.at(3), QStringLiteral("think:The listing confirms the main files. I'll explain how to build and run the tests."));
+        QVERIFY(tab1.at(4).startsWith(QStringLiteral("agent:The client lives in")));
+        QCOMPARE(tab1.at(5), QStringLiteral("user:toolfail"));
+        QCOMPARE(tab1.at(6), QStringLiteral("think:I should inspect /nonexistent before answering."));
+        QCOMPARE(tab1.at(7), QStringLiteral("tool:cat /nonexistent|failed|"
+                                            "cat: /nonexistent: No such file or directory"));
+        QCOMPARE(tab1.at(8), QStringLiteral("agent:The read failed: no such file."));
+        QVERIFY(allThinkingHaveToggle(w2->tabChat(1)));
+
+        // Reconnect replay on the restored tool tab must not duplicate any
+        // thought, tool card, or reply (#140).
+        w2->activateTab(1);
+        QVERIFY(waitTabReady(w2.data(), 1));
+        const QStringList beforeRestart = blocksOf(w2->tabChat(1));
+        w2->action(QStringLiteral("app:restart"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w2.data(), 1).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(1)->isReady() && !w2->tabClient(1)->isBusy(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)), beforeRestart, 10000);
+    }
+
     // #135: /undo removes the undone exchange from the visible transcript and
     // a following /retry matches the server state; cancel changes nothing.
     void undoUpdatesTranscriptAndRetryMatchesServer() {
