@@ -18,6 +18,7 @@
 #include <QListWidget>
 #include <QListView>
 #include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QPushButton>
 #include <QtTest>
 
@@ -267,6 +268,47 @@ private slots:
         QVERIFY(d.saveButton()->isEnabled());
         d.endApply(true);
         QCOMPARE(d.result(), int(QDialog::Accepted));
+    }
+
+    // #130: /status (and /tools) render Markdown instead of showing raw markers.
+    void infoPanelsRenderMarkdown() {
+        CommandCatalog::Command status;
+        status.name = QStringLiteral("status");
+        status.label = QStringLiteral("Status");
+        CommandHostDialog d(CommandUi::planFor(QStringLiteral("status")), status);
+        const QString raw = QString::fromUtf8(
+            "▯ **Hermes Gateway Status**\n"
+            "**Session ID:** `local-abc123`\n"
+            "**Model:** `Qwen4-35B-A3B-ablate2way` (custom)\n"
+            "**Lifetime tokens billed:** 0 _(not your current context size; use `/context`)_\n"
+            "- item **one**\n"
+            "- item `two`\n");
+        d.setBodyText(raw);
+        const QString shown = d.bodyText();
+        QVERIFY2(!shown.contains(QStringLiteral("**")), qPrintable(shown));
+        QVERIFY2(!shown.contains(QLatin1Char('`')), qPrintable(shown));
+        QVERIFY2(!shown.contains(QStringLiteral("_(")), qPrintable(shown));
+        QVERIFY(shown.contains(QStringLiteral("Hermes Gateway Status")));
+        QVERIFY(shown.contains(QStringLiteral("Session ID:")));
+        QVERIFY(shown.contains(QStringLiteral("local-abc123")));
+        QVERIFY(shown.contains(QStringLiteral("one")));
+        QVERIFY(shown.contains(QStringLiteral("not your current context size")));
+        auto *edit = d.findChild<QTextEdit *>(QStringLiteral("commandInfoBodyText"));
+        QVERIFY(edit);
+        QVERIFY(edit->isReadOnly());
+        const QString html = edit->toHtml();
+        QVERIFY2(html.contains(QStringLiteral("font-weight")) || html.contains(QStringLiteral("<b")),
+                 qPrintable(html.left(400)));
+        QVERIFY(html.contains(QStringLiteral("font-style:italic")) || html.contains(QStringLiteral("<i")));
+
+        CommandCatalog::Command tools;
+        tools.name = QStringLiteral("tools");
+        tools.label = QStringLiteral("Tools");
+        CommandHostDialog t(CommandUi::planFor(QStringLiteral("tools")), tools);
+        t.setBodyText(QStringLiteral("**Available tools**\n- `run` — execute"));
+        QVERIFY2(!t.bodyText().contains(QStringLiteral("**")), qPrintable(t.bodyText()));
+        QVERIFY(t.bodyText().contains(QStringLiteral("Available tools")));
+        QVERIFY(!t.bodyText().contains(QLatin1Char('`')));
     }
 
     void infoAndConfirmAndForms() {
@@ -939,8 +981,8 @@ private slots:
                     continue;
                 bool interactive = false;
                 if (qobject_cast<QAbstractButton *>(w) || qobject_cast<QComboBox *>(w)
-                    || qobject_cast<QPlainTextEdit *>(w) || qobject_cast<QListWidget *>(w)
-                    || qobject_cast<QAbstractSpinBox *>(w)) {
+                    || qobject_cast<QPlainTextEdit *>(w) || qobject_cast<QTextEdit *>(w)
+                    || qobject_cast<QListWidget *>(w) || qobject_cast<QAbstractSpinBox *>(w)) {
                     interactive = true;
                 } else if (auto *le = qobject_cast<QLineEdit *>(w)) {
                     if (!qobject_cast<QAbstractSpinBox *>(le->parentWidget())

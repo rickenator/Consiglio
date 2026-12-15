@@ -70,6 +70,9 @@ def cli(args):
     if args[:1] == ["--version"]:
         print("Hermes Agent v%s (fake)" % VERSION)
         return 0
+    if args[:2] == ["update", "--check"]:
+        print("Up to date with the latest release (stable v%s (fake))" % VERSION)
+        return 0
     if args[:2] == ["config", "path"]:
         print(CONFIG_FILE or "(no config file)")
         return 0
@@ -788,7 +791,7 @@ def handle_prompt(rid, sid, text):
 def main():
     global session_counter, current_prompt
     args = sys.argv[1:]
-    cli_verbs = ("skills", "profile", "--version", "model", "status", "--setup")
+    cli_verbs = ("skills", "profile", "--version", "model", "status", "update", "--setup")
     if args[:2] == ["acp", "--setup"] or (args[:1] and args[0] in cli_verbs) or (CONFIG_FILE and args[:1] != ["acp"]):
         return cli(args)
     if not args or args[0] != "acp":

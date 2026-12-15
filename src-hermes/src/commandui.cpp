@@ -18,6 +18,7 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTextEdit>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QShortcut>
@@ -810,11 +811,10 @@ void CommandHostDialog::buildInfoBody() {
     auto *body = findChild<QWidget *>(QStringLiteral("commandBody"));
     auto *layout = qobject_cast<QVBoxLayout *>(body->layout());
     auto &t = Theme::instance();
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setMinimumHeight(t.px(240));
-    m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     ui::describe(m_body, defaultTitle(), tr("Report from Hermes"));
     layout->addWidget(m_body, 1);
     m_body->setPlainText(tr("Loading…"));
@@ -915,7 +915,7 @@ void CommandHostDialog::buildCompressForm() {
     note->setWordWrap(true);
     note->setProperty("role", "muted");
     layout->addWidget(note);
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setVisible(false);
@@ -1069,11 +1069,10 @@ void CommandHostDialog::buildToolsForm() {
     auto *body = findChild<QWidget *>(QStringLiteral("commandBody"));
     auto *layout = qobject_cast<QVBoxLayout *>(body->layout());
     auto &t = Theme::instance();
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setMinimumHeight(t.px(180));
-    m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     m_body->setPlainText(tr("Loading…"));
     ui::describe(m_body, tr("Tools report"), tr("Current tool list from Hermes"));
     layout->addWidget(m_body, 1);
@@ -1298,7 +1297,10 @@ void CommandHostDialog::setSessionTitle(const QString &title) {
 
 void CommandHostDialog::setBodyText(const QString &text) {
     if (!m_body) return;
-    m_body->setPlainText(text);
+    if (m_plan.archetype == CommandArchetype::Info || m_plan.name == QLatin1String("tools"))
+        ui::renderMarkdown(m_body, text);
+    else
+        m_body->setPlainText(text);
     m_body->setVisible(true);
 }
 

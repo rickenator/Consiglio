@@ -309,6 +309,8 @@ private:
     bool handleCommandAppLink(const CommandPlan &plan);
     void seedCommandHost(class CommandHostDialog *dialog);
     void applyCommandHost(class CommandHostDialog *dialog, const CommandApplyRequest &request);
+    bool exportConversation(const QString &format, const QString &filename, bool redact,
+                            QString *path, QString *error) const;
     void finishCommandHostQuiet(const QString &command, const QString &output, bool ok);
     // Consiglio's own prompt queue (the Queue dialog): one prompt goes out,
     // visibly, each time a turn finishes normally.

@@ -17,6 +17,8 @@
 #include <QPainter>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QTextDocument>
+#include <QTextEdit>
 #include <QTimerEvent>
 
 namespace ui {
@@ -280,6 +282,34 @@ int FlowLayout::doLayout(const QRect &rect, bool testOnly) const {
 }
 
 // ─── Text helpers ─────────────────────────────────────────────────────────
+
+QString markdownForDisplay(const QString &md) {
+    const QStringList lines = md.split(QLatin1Char('\n'));
+    QStringList out;
+    bool fence = false;
+    for (int i = 0; i < lines.size(); ++i) {
+        QString line = lines[i];
+        const QString t = line.trimmed();
+        if (t.startsWith(QLatin1String("```")) || t.startsWith(QLatin1String("~~~"))) {
+            fence = !fence;
+            out << line;
+            continue;
+        }
+        const QString next = i + 1 < lines.size() ? lines[i + 1].trimmed() : QString();
+        if (!fence && !t.isEmpty() && !next.isEmpty()
+            && !t.startsWith(QLatin1Char('|')) && !next.startsWith(QLatin1Char('|'))
+            && !t.startsWith(QLatin1Char('#')) && !next.startsWith(QLatin1String("```"))
+            && !line.endsWith(QLatin1String("  ")) && !line.endsWith(QLatin1Char('\\')))
+            line += QStringLiteral("  ");
+        out << line;
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
+void renderMarkdown(QTextEdit *edit, const QString &text) {
+    if (!edit) return;
+    edit->document()->setMarkdown(markdownForDisplay(text), QTextDocument::MarkdownDialectGitHub);
+}
 
 QString maskSecrets(const QString &text) {
     QString out = text;
