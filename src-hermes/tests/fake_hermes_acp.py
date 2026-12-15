@@ -29,6 +29,8 @@ VERSION = os.environ.get("FAKE_ACP_VERSION", "1.0.0")
 CAPS = os.environ.get("FAKE_ACP_CAPS", "full")
 NEW_COMMAND = os.environ.get("FAKE_ACP_NEW_COMMAND", "")
 REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
+HAS_HISTORY = bool(os.environ.get("FAKE_ACP_HAS_HISTORY"))
+history = []  # (user_text, reply) for /undo and /retry when HAS_HISTORY is set
 session_counter = 0
 config = {"edit_approval_policy": "ask", "model": "fake/model", "reasoning_effort": "medium"}
 
@@ -349,8 +351,32 @@ def slash(sid, text):
                 "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity" % name)
     if name == "branch":
         return "/branch: use your editor's fork session action (ACP session/fork)"
-    if name in ("undo", "retry") and not os.environ.get("FAKE_ACP_HAS_HISTORY"):
+    if name in ("undo", "retry") and not HAS_HISTORY:
         return "(._.) No user message found to %s." % name
+    if name == "undo":
+        if not history:
+            return "(._.) No user message found to undo."
+        try:
+            n = max(1, int(arg or "1"))
+        except ValueError:
+            n = 1
+        n = min(n, len(history))
+        del history[-n:]
+        return "Undid %d turn(s)." % n
+    if name == "retry":
+        if not history:
+            return "(._.) No user message found to retry."
+        user_text, _old = history[-1]
+        if user_text.lower().strip() == "hello world":
+            reply = "Hello again! 👋 (retried reply)"
+        else:
+            reply = "retry:" + user_text + "@" + VERSION
+        history[-1] = (user_text, reply)
+        return reply
+    if name == "compress":
+        if "--preview" in arg:
+            return "Compression preview: 12 -> 4 messages (~1,204 -> ~410 tokens)"
+        return "Context compressed: 12 -> 4 messages\n~1,204 -> ~410 tokens"
     if name == "commands":
         try:
             return commands_page(int(arg or "1"))
@@ -702,22 +728,26 @@ def handle_prompt(rid, sid, text):
         send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",
                                                      "data": {"details": "admitted_turn_failed"}}})
         return
-    current_prompt = (rid, sid, text)
     if text.startswith("/title "):
         update(sid, {"sessionUpdate": "session_info_update", "title": text[7:].strip()})
     if text.startswith("/"):
         reply = slash(sid, text)
         if reply is not None:
+            # Slash commands answer without claiming the active turn, so a
+            # /steer can run beside a waiting prompt.
             chunk(sid, reply)
             end_turn(rid)
-            current_prompt = None
             return
+    current_prompt = (rid, sid, text)
     if text.lower().strip() == "hello world":
         if REPLY_DELAY:
             time.sleep(REPLY_DELAY)
         update(sid, {"sessionUpdate": "agent_thought_chunk",
                      "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}})
-        chunk(sid, "Hello, world! 👋 I'm Hermes. How can I help you today?")
+        reply = "Hello, world! 👋 I'm Hermes. How can I help you today?"
+        chunk(sid, reply)
+        if HAS_HISTORY:
+            history.append((text, reply))
         update(sid, {"sessionUpdate": "usage_update", "used": 10840, "size": 65536})
         end_turn(rid)
         current_prompt = None
@@ -731,11 +761,14 @@ def handle_prompt(rid, sid, text):
         update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "tc-demo", "status": "completed",
                      "content": [{"type": "content", "content": {"type": "text",
                                  "text": "acpclient.cpp\nchatpane.cpp\ncommandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"}}]})
-        chunk(sid, "The client lives in `src/`. To build it:\n\n"
-                   "```bash\ncmake -S . -B build\ncmake --build build -j\n```\n\n"
-                   "| File | Role |\n|---|---|\n| `acpclient.cpp` | ACP transport |\n"
-                   "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
-                   "Run the tests with **ctest** once it builds.")
+        reply = ("The client lives in `src/`. To build it:\n\n"
+                 "```bash\ncmake -S . -B build\ncmake --build build -j\n```\n\n"
+                 "| File | Role |\n|---|---|\n| `acpclient.cpp` | ACP transport |\n"
+                 "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
+                 "Run the tests with **ctest** once it builds.")
+        chunk(sid, reply)
+        if HAS_HISTORY:
+            history.append((text, reply))
         update(sid, {"sessionUpdate": "usage_update", "used": 21840, "size": 65536})
         end_turn(rid)
         current_prompt = None
@@ -783,7 +816,10 @@ def handle_prompt(rid, sid, text):
         end_turn(rid, "end_turn", newResultField={"a": 1})
         current_prompt = None
         return
-    chunk(sid, "echo:" + text + "@" + VERSION)
+    reply = "echo:" + text + "@" + VERSION
+    chunk(sid, reply)
+    if HAS_HISTORY:
+        history.append((text, reply))
     end_turn(rid)
     current_prompt = None
 

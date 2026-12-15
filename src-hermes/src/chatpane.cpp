@@ -1174,6 +1174,41 @@ void ChatPane::appendAgentChunk(const QString &text) {
     scrollToBottom();
 }
 
+void ChatPane::appendAgentReply(const QString &text) {
+    closeActiveBlocks();
+    auto *block = new ChatBlock(ChatBlock::Agent, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+    block->appendText(text);
+    block->finalize();
+    addBlock(block);
+    m_followingBottom = true;
+    scrollToBottom();
+}
+
+int ChatPane::undoExchanges(int count) {
+    if (count < 1) return 0;
+    int removed = 0;
+    while (removed < count) {
+        const QList<ChatBlock *> all = blocks();
+        int lastUser = -1;
+        for (int i = all.size() - 1; i >= 0; --i) {
+            if (all.at(i)->kind() == ChatBlock::User) { lastUser = i; break; }
+        }
+        if (lastUser < 0) break;
+        for (int i = all.size() - 1; i >= lastUser; --i) {
+            ChatBlock *b = all.at(i);
+            m_layout->removeWidget(b);
+            if (m_activeAgent == b) m_activeAgent = nullptr;
+            if (m_activeThinking == b) m_activeThinking = nullptr;
+            if (b->kind() == ChatBlock::Tool) m_toolBlocks.remove(b->toolId());
+            b->deleteLater();
+        }
+        ++removed;
+    }
+    updateEmptyVisibility();
+    if (removed > 0) scrollToBottom();
+    return removed;
+}
+
 void ChatPane::appendThoughtChunk(const QString &text) {
     auto *block = activeBlock(ChatBlock::Thinking);
     block->appendText(text);

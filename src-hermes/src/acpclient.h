@@ -206,6 +206,10 @@ public:
     // quietCommandFinished() so each response can be routed to its requester.
     // Returns 0 if no session is live or the line is empty.
     int runQuietCommand(const QString &text);
+    // Steering is only meaningful while a turn is running, and must reach the
+    // agent while it is still running (not queued behind the turn). The caller
+    // checks isBusy() first; this dispatches ahead of the quiet queue.
+    int runSteerCommand(const QString &text);
     bool hasQuietWork() const;
 
     // Session configuration (ACP session/set_config_option, session/set_mode).
@@ -355,8 +359,9 @@ private:
     QMap<QString, ConfigChange> m_configChanges;
 
     // Quiet (hidden) slash commands.
-    struct QuietJob { QString text; int token = 0; };
+    struct QuietJob { QString text; int token = 0; bool urgent = false; };
     QList<QuietJob> m_quietQueue;
+    bool m_quietUrgent = false;
     QString m_quietCommand;
     QString m_quietOutput;
     int m_quietReqId = -1;

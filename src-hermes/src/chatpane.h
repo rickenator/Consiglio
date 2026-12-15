@@ -171,12 +171,18 @@ public slots:
     // replaced (the whole "./" becomes the chosen path).
     void insertPathAt(int column, const QString &path, bool replaceDot = false);
     void appendAgentChunk(const QString &text);
+    // Append a complete agent reply as its own visible block (e.g. the result
+    // of /retry), finalized immediately.
+    void appendAgentReply(const QString &text);
     void appendThoughtChunk(const QString &text);
     void addToolCall(const QString &id, const QString &title, const QString &kind);
     void updateToolCall(const QString &id, const QString &status, const QString &output);
     void finalizeTurn();
     void setBusy(bool busy, const QString &label = QString());
     void clearConversation();
+    // Remove the last `count` user/assistant exchanges from the transcript
+    // (what Hermes /undo drops server-side). Returns how many were removed.
+    int undoExchanges(int count);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
