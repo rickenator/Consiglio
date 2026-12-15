@@ -80,7 +80,9 @@ Hermes is powerful, but serious work rarely fits into one terminal session. Cons
 | **Commands** | Every Hermes slash command appears in the **Hermes** and **Session** menus, the palette and `/` completion. Commands with fixed choices get submenus; commands that take text open a small form that shows the exact command line. |
 | **Session settings** | Model, reasoning effort, approval mode and any other option Hermes reports become toolbar pickers and appear under Settings → Session. |
 | **Approvals** | Hermes's permission requests open a dialog. Closing it, stopping, or the agent exiting all answer "cancelled". |
-| **Setup and health** | Settings → Hermes Agent finds the executable, runs `hermes doctor`, `hermes status` and `hermes update`, and opens `hermes setup` / `hermes model` in a terminal. Settings → Configuration shows `hermes config show` (API keys are never displayed) and runs `hermes config set`. |
+| **Setup and health** | Settings → Hermes Agent finds the executable, runs `hermes doctor`, `hermes status` and `hermes update`, and opens `hermes setup` / `hermes model` in a terminal. Settings → Configuration shows `hermes config show` (API keys are never displayed) and changes a setting with `hermes config set`. |
+| **Local models** | Settings → Model Provider (also offered right after an install, and when Hermes has no provider) finds Ollama, LM Studio, a llama.cpp server or any OpenAI-compatible URL, checks that it lists models, and points Hermes at the one you pick: no account, no key. |
+| **Config changes you can undo** | Every Hermes setting Consiglio changes is shown first as setting / current value / new value, and nothing is written until you confirm. Before writing, `config.yaml` is copied to `config.yaml.consiglio-bak-YYYYMMDD-HHMMSS`. **Config Backups…** (Hermes menu, Settings → Configuration) lists those copies and restores one byte for byte, after its own confirm, saving the current file first. Hermes's own wizards (`hermes setup`, `hermes model`) are backed up the same way before they open. |
 | **Appearance** | Light, dark and system themes, interface zoom, adjustable text sizes, and a keyboard shortcut for every common action. |
 
 ## Start Here
@@ -120,7 +122,9 @@ On first launch Consiglio looks for Hermes without changing anything: `$HERMES_B
 - **Use a different hermes executable.** Only the path you pick is stored.
 - **Install a separate, fresh copy** (Linux and macOS). The official installer runs in its own folder with its own home, so your existing Hermes, its launcher in `~/.local/bin` and your shell profile are left alone. Consiglio then runs that copy with its own `HERMES_HOME`. (Not offered on Windows, where the official installer always edits the user `PATH`.)
 
-If no Hermes is found, Consiglio offers to open the official installer in a terminal, or to skip. If there is Hermes data but no executable, running the installer against that data needs an explicit tick-box first. Nothing is installed until you press the button, and **Settings → Hermes Agent → Detect Hermes again…** brings the dialog back.
+If no Hermes is found, Consiglio offers to install it with the official installer, or to skip for now (it asks again on the next launch while no Hermes is found). Before anything runs it shows the command and asks you to confirm. It checks for `curl` and `git` first and, if one is missing, says which command installs it on your system. With a terminal emulator available, the installer opens in it so you can answer its setup questions, and Consiglio continues once the installer has finished successfully. Without one, it runs inside Consiglio with its output shown live, `--non-interactive`, with a Cancel button. A failed install is reported with the reason and a **Try again** button.
+
+Consiglio never installs over an existing Hermes. If it finds your Hermes data (config, keys, sessions, skills or login) but no executable, it offers to point at an executable or to install a separate copy, never to rerun the installer on that data. Leftovers of an unfinished install (a `~/.hermes` folder with none of those in it) don't count, so a retry can finish the job. **Settings → Hermes Agent → Detect Hermes again…** brings the dialog back.
 
 ### 3. Install Hermes Agent yourself (optional)
 
@@ -143,7 +147,7 @@ hermes setup      # full setup wizard (or: hermes model)
 hermes doctor
 ```
 
-Consiglio uses whatever provider and model Hermes is configured with. It was developed and tested against Hermes v0.23.3, and it works out what each newer version supports when it connects.
+Consiglio uses whatever provider and model Hermes is configured with. It doesn't pin a Hermes version: it was developed against Hermes v0.23.3, is tested with v1.0.4 (what the official installer shipped in December 2026), and works out what each version supports when it connects.
 
 #### Build from source
 
@@ -168,7 +172,7 @@ The executable is looked up every time the agent starts, in this order:
 2. a separate copy you installed from first-run setup;
 3. `$HERMES_BIN`;
 4. `PATH`;
-5. the standard install locations: `~/.local/bin`, `~/.hermes/hermes-agent/venv/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `~/bin` (on Windows, `%LOCALAPPDATA%\hermes\bin`).
+5. the standard install locations: `~/.local/bin`, the official installer's own launcher in `~/.hermes/hermes-agent/.hermes/bin` (or under `$HERMES_HOME`), `/usr/local/bin`, `/opt/homebrew/bin`, `~/bin`, and the older `~/.hermes/hermes-agent/venv/bin` (on Windows, `%LOCALAPPDATA%\hermes\bin`).
 
 So an app opened from a desktop launcher still finds a Hermes installed in `~/.local/bin`, even when its `PATH` is shorter than a terminal's.
 

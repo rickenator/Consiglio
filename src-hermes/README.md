@@ -26,8 +26,13 @@ data folder (`$HERMES_HOME`, `%LOCALAPPDATA%\hermes`, `~/.hermes`) for `config.y
 | Found | Default | Other choices |
 | --- | --- | --- |
 | an executable | **Use this Hermes as it is**: nothing stored, pinned or changed | a different executable; a separate copy |
-| data but no executable | a different executable | a separate copy; the official installer *with* the existing data, only after ticking a consent box |
-| nothing | open the official installer in a terminal | a different executable; **Skip for now** |
+| data but no executable | a different executable | a separate copy (never the installer over that data) |
+| nothing, or only leftovers of an unfinished install | the official installer, after a confirm: in a terminal when there is one, else in-app (`--non-interactive`, live output, Cancel) | a different executable; **Skip for now** (asks again next launch) |
+
+"Data" means `config.yaml`, `.env`, `state.db`, `sessions/`, `skills/` or `auth.json`. The install
+scripts check for `curl` and `git` first and refuse to run if any Hermes is already there (exit 3).
+A terminal run writes its exit status to a file the dialog watches, so a failure shows its reason
+and **Try again**, and Hermes is only taken once the installer has finished.
 
 A separate copy (Linux and macOS) runs the official `install.sh` with `HOME` and
 `HERMES_HOME` pointed into its own folder, so it can't touch `~/.hermes`, `~/.local/bin/hermes`
@@ -58,7 +63,7 @@ store.
   (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash` on Linux, macOS and WSL2;
   `iex (irm https://hermes-agent.nousresearch.com/install.ps1)` on Windows). Then configure a
   provider with `hermes setup` or `hermes model`, and check it with `hermes doctor`.
-- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
+- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Network, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
   On macOS: `brew install cmake qt@5`, then pass `-DCMAKE_PREFIX_PATH="$(brew --prefix qt@5)"`
   to CMake. On Windows: Qt 5.15 for MSVC and Visual Studio 2019+. CI builds and tests it on
   Linux, Windows, macOS Intel and Apple Silicon.
@@ -169,8 +174,8 @@ code until it exits, and work interrupted by a restart is not replayed. Saved se
 
 - **No pinned path or version.** The executable is resolved on every launch: an explicit
   path, else `$HERMES_BIN`, else `PATH`, else the standard install locations
-  (`~/.local/bin`, `~/.hermes/hermes-agent/venv/bin`, `/usr/local/bin`, `/opt/homebrew/bin`,
-  `~/bin`). Nothing about a particular version is stored.
+  (`~/.local/bin`, `~/.hermes/hermes-agent/.hermes/bin`, `/usr/local/bin`, `/opt/homebrew/bin`,
+  `~/bin`, and the older `~/.hermes/hermes-agent/venv/bin`). Nothing about a particular version is stored.
 - **Negotiated, not assumed.** `initialize` offers ACP v1, `clientInfo` and no client-side
   `fs`/`terminal` methods. The client records whatever `protocolVersion`, `agentInfo` and
   `agentCapabilities` the agent returns. It lists sessions only when

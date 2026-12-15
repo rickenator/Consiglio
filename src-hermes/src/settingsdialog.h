@@ -28,7 +28,10 @@ namespace ui { class Spinner; class StatusDot; }
 //   Hermes Agent   connection, version, executable, restart, updates,
 //                  provider setup, doctor
 //   Connection     which host runs Hermes: this machine, or a saved SSH host
+//   Model provider connect Ollama / LM Studio / llama.cpp / any OpenAI-
+//                  compatible server (confirm, backup, rollback)
 //   Local model    a small llama.cpp model, so the chain works with no LLM
+//                  (Linux x86_64 with systemd only)
 //   Configuration  `hermes config show`, rendered; set a value; open the file
 //   Shortcuts      every keyboard shortcut
 class SettingsDialog : public QDialog {
@@ -49,12 +52,17 @@ signals:
     void autoRestartChanged(bool enabled);
     // The remote (SSH) target changed; the next connection uses it.
     void connectionChanged();
+    // Hermes's model settings were changed from here (after the user
+    // confirmed), or a config backup was restored. New sessions use them.
+    void providerChanged(const QString &model, const QString &baseUrl);
+    void configRestored();
 
 private:
     QWidget *buildAppearance();
     QWidget *buildSession();
     QWidget *buildAgent();
     QWidget *buildConnection();
+    QWidget *buildProvider();
     QWidget *buildLocalModel();
     QWidget *buildConfig();
     QWidget *buildShortcuts();
@@ -68,6 +76,8 @@ private:
                      std::function<void(int)> after = {});
     void renderConfig(const QString &output);
     void openTerminal(const QStringList &args);
+    // Hermes's own wizard in a terminal: confirm + back up config.yaml first.
+    void openHermesWizard(const QStringList &args);
 
     AcpClient *m_client;
     FontSettings *m_fonts;
