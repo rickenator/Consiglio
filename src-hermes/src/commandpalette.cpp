@@ -13,6 +13,7 @@
 #include <QPainterPath>
 #include <QStyledItemDelegate>
 #include <QVBoxLayout>
+#include <QRegularExpression>
 #include <algorithm>
 
 namespace {
@@ -254,12 +255,46 @@ void CommandPalette::setActions(const QList<PaletteAction> &actions) {
 }
 
 void CommandPalette::rebuild() {
-    QString query = m_filter->text().trimmed();
-    if (query.startsWith('/')) query = query.mid(1);
-    const QStringList terms = query.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const QString raw = m_filter->text().trimmed();
+    const bool slashLine = raw.startsWith('/');
+    const QString query = slashLine ? raw.mid(1) : raw;
+    static const QRegularExpression ws(QStringLiteral("\\s+"));
+    const QString firstToken = slashLine ? query.section(ws, 0, 0).toLower() : QString();
+    const QString args = slashLine ? query.section(ws, 1).trimmed() : QString();
+    // A "/command args" line filters by the command name (so the command is
+    // still discoverable) and adds a first entry that runs the exact line.
+    const QStringList terms = (slashLine && !args.isEmpty())
+        ? (firstToken.isEmpty() ? QStringList() : QStringList{firstToken})
+        : query.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
 
     m_model->clear();
     int shown = 0;
+    auto appendAction = [&](const PaletteAction &a, bool preferGroup) {
+        auto *it = new QStandardItem(a.label);
+        it->setData(a.id, IdRole);
+        it->setData(a.description, DescriptionRole);
+        it->setData(a.icon, IconRole);
+        it->setData(a.shortcut, ShortcutRole);
+        it->setData(preferGroup || a.detail.isEmpty() ? a.group : a.detail, DetailRole);
+        it->setData(a.badge, BadgeRole);
+        it->setData(a.enabled, EnabledRole);
+        it->setData(a.description.isEmpty() ? a.label : a.label + ". " + a.description, Qt::AccessibleTextRole);
+        it->setFlags(a.enabled ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable) : Qt::ItemIsEnabled);
+        m_model->appendRow(it);
+        ++shown;
+    };
+    if (slashLine && !args.isEmpty() && !firstToken.isEmpty()) {
+        PaletteAction run;
+        run.id = QStringLiteral("run:") + raw;
+        run.label = tr("Run %1").arg(raw);
+        run.description = tr("Run this slash command with its arguments");
+        run.group = tr("Run command");
+        run.icon = QStringLiteral("command");
+        run.detail = QLatin1Char('/') + firstToken;
+        run.badge = tr("Run");
+        run.enabled = true;
+        appendAction(run, true);
+    }
     if (terms.isEmpty()) {
         // Grouped, in the order given.
         QString lastGroup;
@@ -271,18 +306,7 @@ void CommandPalette::rebuild() {
                 m_model->appendRow(h);
                 lastGroup = a.group;
             }
-            auto *it = new QStandardItem(a.label);
-            it->setData(a.id, IdRole);
-            it->setData(a.description, DescriptionRole);
-            it->setData(a.icon, IconRole);
-            it->setData(a.shortcut, ShortcutRole);
-            it->setData(a.detail, DetailRole);
-            it->setData(a.badge, BadgeRole);
-            it->setData(a.enabled, EnabledRole);
-            it->setData(a.description.isEmpty() ? a.label : a.label + ". " + a.description, Qt::AccessibleTextRole);
-            it->setFlags(a.enabled ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable) : Qt::ItemIsEnabled);
-            m_model->appendRow(it);
-            ++shown;
+            appendAction(a, false);
         }
     } else {
         QList<QPair<int, int>> ranked;  // score, index
@@ -292,22 +316,8 @@ void CommandPalette::rebuild() {
         }
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const QPair<int, int> &a, const QPair<int, int> &b) { return a.first > b.first; });
-        for (const auto &pair : ranked) {
-            const auto &a = m_actions[pair.second];
-            auto *it = new QStandardItem(a.label);
-            it->setData(a.id, IdRole);
-            it->setData(a.description, DescriptionRole);
-            it->setData(a.icon, IconRole);
-            it->setData(a.shortcut, ShortcutRole);
-            it->setData(a.detail.isEmpty() ? a.group : a.detail, DetailRole);
-            it->setData(a.badge, BadgeRole);
-            it->setData(a.enabled, EnabledRole);
-            it->setData(a.description.isEmpty() ? a.label : a.label + ". " + a.description, Qt::AccessibleTextRole);
-            it->setFlags(a.enabled ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable) : Qt::ItemIsEnabled);
-            m_model->appendRow(it);
-            ++shown;
-        }
-        if (ranked.isEmpty()) {
+        for (const auto &pair : ranked) appendAction(m_actions[pair.second], false);
+        if (ranked.isEmpty() && shown == 0) {
             auto *h = new QStandardItem(tr("No matching commands"));
             h->setData(true, HeaderRole);
             h->setFlags(Qt::NoItemFlags);
@@ -412,13 +422,18 @@ void CommandPalette::resizeEvent(QResizeEvent *event) {
 
 void CommandPalette::mousePressEvent(QMouseEvent *event) {
     // Click on the dimmed area closes.
-    if (!m_sheet->geometry().contains(event->pos())) closeOverlay();
-    else QWidget::mousePressEvent(event);
+    if (!m_sheet->geometry().contains(event->pos())) {
+        const QString q = m_filter->text().trimmed();
+        closeOverlay();
+        if (q.startsWith('/')) emit cancelled(q);
+    } else QWidget::mousePressEvent(event);
 }
 
 void CommandPalette::keyPressEvent(QKeyEvent *event) {
     if (event->key() == Qt::Key_Escape) {
+        const QString q = m_filter->text().trimmed();
         closeOverlay();
+        if (q.startsWith('/')) emit cancelled(q);
         return;
     }
     QWidget::keyPressEvent(event);
@@ -431,10 +446,17 @@ bool CommandPalette::eventFilter(QObject *obj, QEvent *event) {
     if (obj == m_filter && event->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(event);
         switch (key->key()) {
-            case Qt::Key_Escape:
+            case Qt::Key_Escape: {
+                const QString q = m_filter->text().trimmed();
+                if (q.startsWith('/')) {
+                    closeOverlay();
+                    emit cancelled(q);
+                    return true;
+                }
                 if (!m_filter->text().isEmpty()) m_filter->clear();
                 else closeOverlay();
                 return true;
+            }
             case Qt::Key_Down: moveSelection(1); return true;
             case Qt::Key_Up: moveSelection(-1); return true;
             case Qt::Key_PageDown: moveSelection(8); return true;

@@ -163,7 +163,10 @@ needs a configured model provider.
   updates the tab when Hermes reports the new title. Tab tooltips and accessible
   descriptions say what the tab is (`Open session: <title> · <cwd> — click to
   switch, × to close`), and the status dot names its state (Working / Needs
-  approval / Idle). Hidden tabs stay mounted: a background tab keeps streaming,
+  approval / Error / Idle, with the failure detail on the tooltip). A turn that
+  fails marks its tab's dot and the status bar as an error until the next turn
+  starts or the error is dismissed; a failure in a background tab also shows a
+  toast and keeps its error dot. Hidden tabs stay mounted: a background tab keeps streaming,
   and switching back preserves its transcript, scroll position, composer draft
   and any turn in flight. **New Session** (Ctrl+N), the tab strip's **+** and
   Ctrl+T open a new tab (a fresh window's first empty tab is reused for the first
@@ -191,6 +194,10 @@ needs a configured model provider.
   - A command with fixed choices (`[on|off|status]`) gets a submenu with those choices.
   - A command that takes text opens a small form that shows the exact command line
     before it runs.
+  - Typing `/` in the composer opens the palette with the slash kept, so a full
+    command line with arguments (for example `/title Design review`) filters to
+    that command and offers a **Run /title Design review** entry on Enter. Esc
+    puts the typed line back in the composer.
 - **Session settings** that Hermes reports as ACP `configOptions` (model, reasoning
   effort, approval policy, plus anything a future Hermes adds) become toolbar pickers.
   They are also listed under Settings → Session. When the window is narrow, the
