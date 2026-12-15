@@ -2305,6 +2305,86 @@ private slots:
         QCOMPARE(tabChatText(w.data(), 1), tabOneBefore);
     }
 
+    // #152: relaunching with saved tabs restores the replayed multi-turn
+    // conversation with separate user bubbles and assistant replies — no
+    // dropped user turns and no replies concatenated across turns. Covers the
+    // active restored tab and a background restored tab.
+    void restoredTabsRebuildSeparateUserAndAssistantTurns() {
+        const QString replay = m_dir.filePath("replay-restore-152.jsonl");
+        QFile::remove(replay);
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint' "
+                                    "FAKE_ACP_REPLAY_FILE='%1'").arg(replay));
+        QSettings().remove(QStringLiteral("tabs"));
+        const QString r1 = QStringLiteral("echo:alpha one@0.23.3");
+        const QString r2 = QStringLiteral("echo:alpha two@0.23.3");
+        const QString r3 = QStringLiteral("echo:alpha three@0.23.3");
+        const QString b1 = QStringLiteral("echo:beta one@0.23.3");
+        const QString b2 = QStringLiteral("echo:beta two@0.23.3");
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QVERIFY(waitDiscovered(w.data()));
+            emit w->chat()->promptSubmitted(QStringLiteral("alpha one"));
+            QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(r1), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+            emit w->chat()->promptSubmitted(QStringLiteral("alpha two"));
+            QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(r2), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+            emit w->chat()->promptSubmitted(QStringLiteral("alpha three"));
+            QTRY_VERIFY_WITH_TIMEOUT(chatText(w.data()).contains(r3), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
+
+            QVERIFY(w->newTab());
+            QVERIFY(waitTabReady(w.data(), 1));
+            emit w->tabChat(1)->promptSubmitted(QStringLiteral("beta one"));
+            QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(b1), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->tabClient(1)->isBusy(), 5000);
+            emit w->tabChat(1)->promptSubmitted(QStringLiteral("beta two"));
+            QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(b2), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(!w->tabClient(1)->isBusy(), 5000);
+            w->activateTab(0);
+            w->close();
+        }
+
+        auto blocksOf = [](ChatPane *ch) {
+            QStringList out;
+            for (auto *b : ch->findChildren<ChatBlock *>())
+                out << (b->kind() == ChatBlock::User ? QStringLiteral("user:") : QStringLiteral("other:"))
+                           + b->plainText();
+            return out;
+        };
+        QScopedPointer<MainWindow> w2(makeWindow());
+        QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(1)
+                                 && w2->tabClient(0)->isReady() && w2->tabClient(1)->isReady(), 15000);
+        // Wait until both replayed transcripts have the full conversation.
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(0)).size(), 6, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 4, 10000);
+
+        const QStringList tab0 = blocksOf(w2->tabChat(0));
+        const QStringList want0 = {
+            QStringLiteral("user:alpha one"),
+            QStringLiteral("other:") + r1,
+            QStringLiteral("user:alpha two"),
+            QStringLiteral("other:") + r2,
+            QStringLiteral("user:alpha three"),
+            QStringLiteral("other:") + r3,
+        };
+        QCOMPARE(tab0, want0);
+        QVERIFY(!tab0.at(1).contains(QStringLiteral("alpha two")));
+        QVERIFY(!tab0.at(1).contains(r2));
+        QVERIFY(!tab0.at(3).contains(r3));
+
+        const QStringList tab1 = blocksOf(w2->tabChat(1));
+        const QStringList want1 = {
+            QStringLiteral("user:beta one"),
+            QStringLiteral("other:") + b1,
+            QStringLiteral("user:beta two"),
+            QStringLiteral("other:") + b2,
+        };
+        QCOMPARE(tab1, want1);
+        QVERIFY(!tab1.at(1).contains(b2));
+    }
+
     // #135: /undo removes the undone exchange from the visible transcript and
     // a following /retry matches the server state; cancel changes nothing.
     void undoUpdatesTranscriptAndRetryMatchesServer() {
