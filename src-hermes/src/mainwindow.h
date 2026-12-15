@@ -290,6 +290,8 @@ private:
     void rebuildCommandMenus();
     QList<CommandCatalog::Command> unlistedNativeCommands(const QString &groupId) const;
     void rebuildConfigCombos();
+    void rememberClientConfig(AcpClient *client);
+    void applyRememberedConfig(const std::shared_ptr<Tab> &tab);
     void rebuildPalette();
     void addCommandToMenu(QMenu *menu, const CommandCatalog::Command &cmd);
     void startDiscovery(bool force);
@@ -351,6 +353,13 @@ private:
     QAction *m_configAnchor = nullptr;       // toolbar position for config combos
     QList<QAction *> m_configActions;        // toolbar widgets for combos
     QHash<QString, QComboBox *> m_configCombos;
+    // Last toolbar picker catalogue surfaced by any tab. Session/resume may
+    // answer without one; a resumed tab reuses this so its pickers stay put.
+    QList<AcpClient::ConfigOption> m_lastConfigOptions;
+    QList<AcpClient::SessionMode> m_lastSessionModes;
+    QString m_lastCurrentMode;
+    QStringList m_lastModels;
+    QString m_lastModelId;
     QHash<QString, QAction *> m_actions;     // by id
     bool m_railAutoHidden = false;           // rail hidden because the window is narrow
 
