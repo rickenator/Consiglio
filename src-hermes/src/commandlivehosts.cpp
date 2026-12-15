@@ -114,6 +114,8 @@ void LivePanelHost::build(CommandHostDialog &shell) {
     m_prompt = new QPlainTextEdit(page);
     m_prompt->setObjectName(QStringLiteral("commandLivePrompt"));
     m_prompt->setPlaceholderText(CommandHostDialog::tr("Text"));
+    ui::describe(m_prompt, CommandHostDialog::tr("Text"),
+                 CommandHostDialog::tr("Text to apply for the selected action"));
     m_prompt->setMaximumHeight(t.px(96));
     m_prompt->setTabChangesFocus(true);
     QObject::connect(m_prompt, &QPlainTextEdit::textChanged, &shell, [this]() {

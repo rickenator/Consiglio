@@ -25,6 +25,8 @@
 #include <QProcess>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStatusBar>
 #include <QAbstractButton>
 #include <QMessageBox>
@@ -1494,6 +1496,197 @@ private slots:
         QCOMPARE(p.value("sessionId").toString(), QStringLiteral("S-h1"));
         QCOMPARE(p.value("configId").toString(), QStringLiteral("model"));
         QCOMPARE(p.value("value").toString(), QStringLiteral("fake/large"));
+    }
+
+    // #117: a slash inside normal prose (e.g. an absolute path) is plain text
+    // and the message sends intact; the palette only opens at the start.
+    void midMessageSlashPathSendsIntact() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setFocus();
+        QTest::qWait(30);
+        QTest::keyClicks(input, QStringLiteral("create "));
+        QTest::keyClick(input, Qt::Key_Slash);
+        QVERIFY(!w->palette()->isOpen());
+        QTest::keyClicks(input, QStringLiteral("home/rick/qa_perm_ok.txt"));
+        QCOMPARE(input->toPlainText(), QStringLiteral("create /home/rick/qa_perm_ok.txt"));
+        QVERIFY(!w->palette()->isOpen());
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+                for (const auto &b : o.value("params").toObject().value("prompt").toArray()) {
+                    if (b.toObject().value("text").toString().contains(
+                            QStringLiteral("create /home/rick/qa_perm_ok.txt")))
+                        return true;
+                }
+            }
+            return false;
+        })(), 10000);
+    }
+
+    // #116: /approvals is seeded from Hermes's approval mode, offers the
+    // Manual/Smart/Off choices, and applies the chosen value.
+    void approvalsDialogAppliesMode() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QScopedPointer<QDialog> dlg(w->createCommandDialog(QStringLiteral("approvals")));
+        auto *host = qobject_cast<CommandHostDialog *>(dlg.data());
+        QVERIFY(host);
+        host->show();
+        w->wireCommandDialog(host);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isBusy(), 10000);
+        QCOMPARE(host->pickerCount(), 3);
+        QCOMPARE(host->currentPickerValue(), QStringLiteral("smart"));
+        QStringList modes;
+        for (int i = 0; i < host->pickerList()->count(); ++i) {
+            const QString v = host->pickerList()->item(i)->data(Qt::UserRole).toString();
+            if (!v.isEmpty()) modes << v;
+        }
+        modes.sort();
+        QCOMPARE(modes, (QStringList{"manual", "off", "smart"}));
+        host->setSelectedValue(QStringLiteral("off"));
+        QVERIFY(host->saveButton()->isEnabled());
+        QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!host->isVisible(), 10000);
+        bool sentOff = false;
+        for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                if (b.toObject().value("text").toString() == QStringLiteral("/approvals off"))
+                    sentOff = true;
+        }
+        QVERIFY2(sentOff, "Save did not send /approvals off");
+    }
+
+    // #118: Esc dismisses a modal CommandHost dialog and leaves no modal state
+    // behind (Ctrl+T works again right after).
+    void escapeDismissesCommandHostAndRestoresShortcuts() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        bool sawDialog = false;
+        QTimer::singleShot(50, this, [&]() {
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 8000) {
+                for (QWidget *top : QApplication::topLevelWidgets()) {
+                    auto *host = qobject_cast<CommandHostDialog *>(top);
+                    if (!host || !host->isVisible() || host->plan().name != QLatin1String("approvals")) continue;
+                    sawDialog = true;
+                    QTest::keyClick(host, Qt::Key_Escape);
+                    return;
+                }
+                QTest::qWait(30);
+            }
+        });
+        w->triggerCommand(QStringLiteral("approvals"));
+        QVERIFY(sawDialog);
+        QTRY_VERIFY_WITH_TIMEOUT(QApplication::activeModalWidget() == nullptr, 2000);
+        const int before = w->tabCount();
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        w->activateWindow();
+        QApplication::setActiveWindow(w.data());
+        QTest::qWait(50);
+        input->setFocus();
+        QTest::keyClick(input, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabCount(), before + 1, 3000);
+    }
+
+    // #122: Keyboard Shortcuts lists the Files Panel shortcut.
+    void shortcutListIncludesFilesPanel() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        const QString expected = QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E).toString(QKeySequence::NativeText);
+        bool found = false;
+        for (const auto &entry : w->shortcutList()) {
+            if (entry.first == QStringLiteral("Files Panel") && entry.second == expected) found = true;
+        }
+        QVERIFY2(found, qPrintable(expected));
+    }
+
+    // #123: the toolbar Commands button keeps its label and tooltip across a
+    // theme switch/restyle.
+    void toolbarCommandsLabelStableAcrossTheme() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *btn = qobject_cast<QToolButton *>(w->toolbar()->widgetForAction(w->action(QStringLiteral("app:palette"))));
+        QVERIFY(btn);
+        QCOMPARE(btn->text(), QStringLiteral("Commands"));
+        const QString tip = btn->toolTip();
+        QVERIFY(!tip.isEmpty());
+        const Theme::Mode old = Theme::instance().mode();
+        Theme::instance().setMode(Theme::Mode::Light);
+        QTRY_COMPARE_WITH_TIMEOUT(btn->text(), QStringLiteral("Commands"), 2000);
+        QCOMPARE(btn->toolTip(), tip);
+        Theme::instance().setMode(Theme::Mode::Dark);
+        QTRY_COMPARE_WITH_TIMEOUT(btn->text(), QStringLiteral("Commands"), 2000);
+        QCOMPARE(btn->toolTip(), tip);
+        Theme::instance().setMode(old);
+    }
+
+    // #124: at the minimum window size and 120% zoom every welcome action card
+    // stays reachable inside the scrollable empty state.
+    void welcomeCardsReachableAtMinSizeAndZoom() {
+        const double oldScale = Theme::instance().scale();
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->findChild<QPushButton *>(QStringLiteral("emptyAction")) != nullptr, 3000);
+        Theme::instance().setScale(1.2);
+        w->resize(720, 480);
+        QTest::qWait(150);
+        auto *scroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("emptyStateScroll"));
+        QVERIFY2(scroll, "welcome area is not scrollable");
+        QVERIFY(scroll->widget());
+        QVERIFY(scroll->horizontalScrollBarPolicy() == Qt::ScrollBarAlwaysOff);
+        const QList<QPushButton *> cards = w->chat()->findChildren<QPushButton *>(QStringLiteral("emptyAction"));
+        QVERIFY(!cards.isEmpty());
+        for (QPushButton *card : cards) {
+            QVERIFY(card->isVisible());
+            scroll->ensureWidgetVisible(card);
+            QCoreApplication::processEvents();
+            const QRect inViewport(card->mapTo(scroll->viewport(), QPoint(0, 0)), card->size());
+            QVERIFY2(scroll->viewport()->rect().intersects(inViewport),
+                     qPrintable(card->accessibleName() + QStringLiteral(" is clipped")));
+        }
+        Theme::instance().setScale(oldScale);
+    }
+
+    // #125: an irregular Hermes reasoning label ("Xhigh") displays as "XHigh"
+    // while the combo still carries the raw value "xhigh".
+    void reasoningPickerNormalisesXHighCasing() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_REASONING_XHIGH=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QComboBox *combo = w->configCombo(QStringLiteral("reasoning_effort"));
+        const int xh = combo->findData(QStringLiteral("xhigh"));
+        QVERIFY(xh >= 0);
+        QCOMPARE(combo->itemText(xh), QStringLiteral("XHigh"));
+        QCOMPARE(combo->itemData(xh).toString(), QStringLiteral("xhigh"));
+    }
+
+    // #126: the toolbar model picker keeps the full model+provider text in
+    // tooltip/accessible name and is wide enough to be readable.
+    void modelPickerKeepsFullIdentityReadable() {
+        const QString label = QStringLiteral("Custom endpoint · Qwen4-35B-A3B-ablate2way-extended");
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_MODEL_LABEL='%1' "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'").arg(label));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QComboBox *combo = w->configCombo(QStringLiteral("model"));
+        QVERIFY(combo);
+        QCOMPARE(combo->currentText(), label);
+        QVERIFY2(combo->toolTip().contains(label), qPrintable(combo->toolTip()));
+        QVERIFY2(combo->accessibleName().contains(label), qPrintable(combo->accessibleName()));
+        QVERIFY(combo->minimumWidth() >= Theme::instance().px(200));
+        QVERIFY(combo->maximumWidth() >= Theme::instance().px(300));
+        const int large = combo->findData(QStringLiteral("fake/large"));
+        QVERIFY(large >= 0);
+        combo->setCurrentIndex(large);
+        QTRY_VERIFY_WITH_TIMEOUT(combo->toolTip().contains(QStringLiteral("Fake Large")), 1000);
+        QVERIFY(combo->accessibleName().contains(QStringLiteral("Fake Large")));
     }
 };
 

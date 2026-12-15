@@ -3,6 +3,7 @@
 #include "commandui.h"
 #include "commandlivehosts.h"
 #include "theme.h"
+#include "uiutil.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -36,7 +37,8 @@ QList<CommandPickerItem> itemsFromOption(const AcpClient::ConfigOption &opt,
     QList<CommandPickerItem> items;
     QStringList seen;
     for (const auto &c : opt.choices) {
-        items.push_back({c.value, c.name.isEmpty() ? c.value : c.name, c.description, c.group});
+        const QString name = c.name.isEmpty() ? c.value : ui::displayChoice(c.name);
+        items.push_back({c.value, name, c.description, c.group});
         seen << c.value;
     }
     for (const QString &id : availableModels) {
@@ -108,7 +110,7 @@ public:
         QList<CommandPickerItem> items = itemsFromOption(opt, models);
         if (items.isEmpty()) {
             for (const QString &c : command().choices())
-                items.push_back({c, c, QString(), QString()});
+                items.push_back({c, ui::displayChoice(c), QString(), QString()});
         }
         m_shell->setPickerItems(items, opt.currentValue);
     }
@@ -412,6 +414,15 @@ CommandHost *createCommandHost(const CommandPlan &plan, const CommandCatalog::Co
     if (n == QLatin1String("cron")) return new CronHost(plan, command);
     if (n == QLatin1String("suggestions")) return new SuggestionsHost(plan, command);
     if (n == QLatin1String("blueprint")) return new BlueprintHost(plan, command);
+    if (n == QLatin1String("approvals"))
+        return new ChoicePickerHost(plan, command, {
+            {QStringLiteral("manual"), CommandHostDialog::tr("Manual"),
+             CommandHostDialog::tr("Ask before running dangerous commands")},
+            {QStringLiteral("smart"), CommandHostDialog::tr("Smart"),
+             CommandHostDialog::tr("Let Hermes decide which dangerous commands need approval")},
+            {QStringLiteral("off"), CommandHostDialog::tr("Off"),
+             CommandHostDialog::tr("Run dangerous commands without asking")},
+        });
     if (n == QLatin1String("busy"))
         return new ChoicePickerHost(plan, command, {
             {QStringLiteral("queue"), CommandHostDialog::tr("Queue"),

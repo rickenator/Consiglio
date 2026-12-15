@@ -15,6 +15,7 @@ const char *kSeparateKey = "hermes/separateRoot";
 const char *kExecutableKey = "hermes/executable";   // shared with HermesCli's override
 const char *kIncludeKeysKey = "hermes/includeExistingKeys";   // absent = true
 const char *kExcludedKeysKey = "hermes/excludedKeyNames";     // only when false
+QString g_runExecutable;   // --hermes PATH for this run (not persisted)
 
 // An API-key-like variable name. Names only — values are never collected.
 bool looksLikeApiKeyName(const QString &name) {
@@ -277,15 +278,24 @@ QStringList HermesSetup::dataMarkers() {
 
 bool HermesSetup::needsSetup() { return savedChoice() == Choice::None; }
 
+void HermesSetup::setRunExecutable(const QString &path) { g_runExecutable = path.trimmed(); }
+QString HermesSetup::runExecutable() { return g_runExecutable; }
+
 bool HermesSetup::executableResolves(const Environment &env) {
-    const QString explicitExe = launchExecutable();
-    if (!explicitExe.isEmpty()) {
-        if (isExecutableFile(explicitExe)) return true;
-        // A bare name in Settings ("hermes") is looked up on PATH.
-        if (!explicitExe.contains(QLatin1Char('/')) && !explicitExe.contains(QLatin1Char('\\')))
-            return !QStandardPaths::findExecutable(explicitExe).isEmpty();
+    auto resolves = [](const QString &exe) {
+        if (exe.isEmpty()) return false;
+        if (isExecutableFile(exe)) return true;
+        // A bare name ("hermes") is looked up on PATH.
+        if (!exe.contains(QLatin1Char('/')) && !exe.contains(QLatin1Char('\\')))
+            return !QStandardPaths::findExecutable(exe).isEmpty();
         return false;
-    }
+    };
+    // --hermes PATH wins for this run: every Hermes process Consiglio starts
+    // (agent, CLI, config writes) uses it, so readiness checks must see it too.
+    const QString runExe = runExecutable();
+    if (!runExe.isEmpty()) return resolves(runExe);
+    const QString explicitExe = launchExecutable();
+    if (!explicitExe.isEmpty()) return resolves(explicitExe);
     return detect(env, 0).executableFound();
 }
 

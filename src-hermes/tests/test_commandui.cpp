@@ -4,13 +4,20 @@
 #include "commandlivehosts.h"
 #include "commandhost.h"
 #include "commanddialog.h"
+#include "commandpalette.h"
 #include "theme.h"
+#include "uiutil.h"
 
+#include <QAbstractButton>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QListView>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QtTest>
 
@@ -803,7 +810,195 @@ private slots:
         bp.setLiveAction(QStringLiteral("apply"));
         bp.setSelectedValue(QStringLiteral("weekly-review"));
         bp.setTextArgument(QStringLiteral("slot=demo"));
-        QCOMPARE(bp.commandLine(), QString("/blueprint weekly-review slot=demo"));
+        QCOMPARE(bp.commandLine(), QStringLiteral("/blueprint weekly-review slot=demo"));
+    }
+
+    // #116: /approvals edits Hermes's approval mode (Manual / Smart / Off)
+    // with the quiet command, not an ACP edit-policy option or the model list.
+    void approvalsDialogShowsApprovalModes() {
+        QScopedPointer<CommandHostDialog> d(new CommandHostDialog(
+            CommandUi::planFor(QStringLiteral("approvals")), liveCmd("approvals", "Approvals")));
+        // An ACP config option + model catalogue must not replace the modes.
+        AcpClient::ConfigOption opt;
+        opt.id = QStringLiteral("edit_approval_policy");
+        opt.category = QStringLiteral("mode");
+        opt.currentValue = QStringLiteral("ask");
+        opt.choices = {{QStringLiteral("ask"), QStringLiteral("Ask every time"), {}, {}},
+                       {QStringLiteral("session"), QStringLiteral("Auto-approve everything"), {}, {}}};
+        d->setConfigOptions({opt}, {QStringLiteral("custom:Qwen4-35B"), QStringLiteral("fake/model")});
+        d->host()->seedReport(QStringLiteral("Approval mode: smart (persistent profile setting).\n"
+                                             "Available: manual, smart, off\n"
+                                             "Change with `/approvals manual|smart|off`."));
+        QCOMPARE(d->pickerCount(), 3);
+        QCOMPARE(d->currentPickerValue(), QString("smart"));
+        QVERIFY(!d->saveButton()->isEnabled());   // unchanged
+        d->setSelectedValue(QStringLiteral("manual"));
+        QVERIFY(d->saveButton()->isEnabled());
+        QCOMPARE(d->previewHeadline(), QString("Manual"));
+        QCOMPARE(d->commandLine(), QString("/approvals manual"));
+        const CommandApplyRequest req = d->applyRequest();
+        QCOMPARE(req.method, CommandApply::QuietCommand);
+        QCOMPARE(req.value, QString("manual"));
+        bool applied = false;
+        CommandApplyRequest seen;
+        connect(d.get(), &CommandHostDialog::applyRequested, this, [&](const CommandApplyRequest &r) {
+            applied = true; seen = r;
+        });
+        QTest::mouseClick(d->saveButton(), Qt::LeftButton);
+        QVERIFY(applied);
+        QCOMPARE(seen.quietLine, QString("/approvals manual"));
+        // Every advertised mode is present with its label.
+        QStringList labels;
+        for (int i = 0; i < d->pickerList()->count(); ++i) {
+            const QString v = d->pickerList()->item(i)->data(Qt::UserRole).toString();
+            if (!v.isEmpty()) labels << v;
+        }
+        labels.sort();
+        QCOMPARE(labels, (QStringList{"manual", "off", "smart"}));
+    }
+
+    // #125: a reasoning picker seeded from Hermes's "Xhigh" option shows
+    // "XHigh" while keeping the raw value for the config request.
+    void reasoningPickerNormalisesOptionLabel() {
+        CommandHostDialog d(CommandUi::planFor(QStringLiteral("reasoning")), liveCmd("reasoning", "Reasoning"));
+        AcpClient::ConfigOption opt;
+        opt.id = QStringLiteral("reasoning_effort");
+        opt.category = QStringLiteral("thought_level");
+        opt.currentValue = QStringLiteral("xhigh");
+        opt.choices = {{QStringLiteral("low"), QStringLiteral("low"), {}, {}},
+                       {QStringLiteral("xhigh"), QStringLiteral("Xhigh"), {}, {}}};
+        d.setConfigOptions({opt});
+        QCOMPARE(d.selectedValue(), QStringLiteral("xhigh"));
+        QCOMPARE(d.previewHeadline(), QStringLiteral("XHigh"));
+        d.setSelectedValue(QStringLiteral("low"));
+        d.setSelectedValue(QStringLiteral("xhigh"));
+        const CommandApplyRequest req = d.applyRequest();
+        QCOMPARE(req.method, CommandApply::ConfigOption);
+        QCOMPARE(req.value, QStringLiteral("xhigh"));
+    }
+
+    // #118: Esc dismisses any CommandHost dialog (like Cancel), including
+    // while focus is inside a field, and steps back out of change review.
+    void escapeCancelsCommandHostDialogs() {
+        {
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("save")), liveCmd("save", "Export conversation"));
+            d.show();
+            QVERIFY(d.isVisible());
+            QTest::keyClick(&d, Qt::Key_Escape);
+            QTRY_VERIFY(!d.isVisible());
+            QCOMPARE(d.result(), int(QDialog::Rejected));
+        }
+        {
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("approvals")), liveCmd("approvals", "Approvals"));
+            d.host()->seedReport(QStringLiteral("Approval mode: smart (persistent profile setting)."));
+            d.show();
+            auto *filter = d.findChild<QLineEdit *>(QStringLiteral("commandPickerFilter"));
+            QVERIFY(filter);
+            filter->setFocus();
+            QTest::keyClick(filter, Qt::Key_Escape);
+            QTRY_VERIFY(!d.isVisible());
+            QCOMPARE(d.result(), int(QDialog::Rejected));
+        }
+        {
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("heartbeat")), liveCmd("heartbeat", "Heartbeat"));
+            d.ingestReport(QStringLiteral("heartbeat"), QStringLiteral("No heartbeat."));
+            d.show();
+            d.setLiveAction(QStringLiteral("set"));
+            d.setIntervalText(QStringLiteral("1h"));
+            d.setTextArgument(QStringLiteral("ping"));
+            bool applied = false;
+            connect(&d, &CommandHostDialog::applyRequested, this, [&](const CommandApplyRequest &) { applied = true; });
+            QTest::mouseClick(d.saveButton(), Qt::LeftButton);
+            QVERIFY(d.isReviewingChanges());
+            QTest::keyClick(&d, Qt::Key_Escape);
+            QVERIFY(!d.isReviewingChanges());
+            QVERIFY(d.isVisible());                 // Back to the form, nothing sent
+            QVERIFY(!applied);
+            QTest::keyClick(&d, Qt::Key_Escape);
+            QTRY_VERIFY(!d.isVisible());
+        }
+    }
+
+    // #120: every interactive control in every command dialog has both an
+    // accessible name and a tooltip.
+    void everyCommandDialogControlIsDescribed() {
+        int checked = 0;
+        for (const QString &name : CommandUi::nativeCommandNames()) {
+            const CommandPlan p = CommandUi::planFor(name);
+            if (p.archetype == CommandArchetype::AppLink) continue;
+            CommandCatalog::Command cmd;
+            cmd.name = name;
+            cmd.label = CommandCatalog::labelFor(name);
+            QScopedPointer<CommandHostDialog> d(new CommandHostDialog(p, cmd));
+            for (QWidget *w : d->findChildren<QWidget *>()) {
+                // Qt's own child controls (clear-button icon inside a line edit,
+                // spin box editor, combo box internals) are not authored controls.
+                if (qobject_cast<QLineEdit *>(w->parentWidget())
+                    || qobject_cast<QAbstractSpinBox *>(w->parentWidget())
+                    || qobject_cast<QComboBox *>(w->parentWidget()))
+                    continue;
+                bool interactive = false;
+                if (qobject_cast<QAbstractButton *>(w) || qobject_cast<QComboBox *>(w)
+                    || qobject_cast<QPlainTextEdit *>(w) || qobject_cast<QListWidget *>(w)
+                    || qobject_cast<QAbstractSpinBox *>(w)) {
+                    interactive = true;
+                } else if (auto *le = qobject_cast<QLineEdit *>(w)) {
+                    if (!qobject_cast<QAbstractSpinBox *>(le->parentWidget())
+                        && !qobject_cast<QComboBox *>(le->parentWidget()))
+                        interactive = true;
+                }
+                if (!interactive) continue;
+                ++checked;
+                const QString where = name + QLatin1Char(' ') + w->metaObject()->className()
+                                      + QLatin1Char(' ') + w->objectName();
+                QVERIFY2(!w->accessibleName().isEmpty(), qPrintable("accessibleName missing: " + where));
+                QVERIFY2(!w->toolTip().isEmpty(), qPrintable("toolTip missing: " + where));
+            }
+        }
+        QVERIFY2(checked > 40, qPrintable(QString::number(checked)));
+    }
+
+    // #121: palette search ranks name/prefix matches first and does not pull
+    // in unrelated commands just because they share a group ("Model & behavior").
+    void paletteSearchRanksNameMatches() {
+        auto act = [](const QString &id, const QString &label, const QString &group,
+                      const QString &detail, const QString &description) {
+            PaletteAction a;
+            a.id = id; a.label = label; a.group = group; a.detail = detail;
+            a.description = description; a.badge = QStringLiteral("Dialog"); a.enabled = true;
+            a.keywords = id + QLatin1Char(' ') + a.badge;
+            return a;
+        };
+        QList<PaletteAction> acts;
+        acts << act("/model", "Switch Model", "Hermes · Model & behavior", "/model [model|reset]", "Switch model");
+        acts << act("/approvals", "Approval Mode", "Hermes · Model & behavior", "/approvals", "Approval policy");
+        acts << act("/busy", "Busy Input Mode", "Hermes · Model & behavior", "/busy", "Busy input");
+        acts << act("/personality", "Personality", "Hermes · Model & behavior", "/personality", "Set a personality");
+        acts << act("/status", "Session Status", "Hermes · Info", "/status", "Show session, model and tokens");
+        CommandPalette p;
+        p.setActions(acts);
+        p.setQuery(QStringLiteral("model"));
+        const QStringList ids = p.visibleIds();
+        QVERIFY(!ids.isEmpty());
+        QCOMPARE(ids.first(), QString("/model"));
+        QVERIFY2(!ids.contains("/approvals"), qPrintable(ids.join(QLatin1Char('|'))));
+        QVERIFY2(!ids.contains("/busy"), qPrintable(ids.join(QLatin1Char('|'))));
+        QVERIFY2(!ids.contains("/personality"), qPrintable(ids.join(QLatin1Char('|'))));
+        // The item carries its full explanation in a tooltip (never truncated).
+        auto *list = p.findChild<QListView *>(QStringLiteral("paletteList"));
+        QVERIFY(list && list->model());
+        const QString tip = list->model()->index(0, 0).data(Qt::ToolTipRole).toString();
+        QVERIFY2(tip.contains("Switch model"), qPrintable(tip));
+    }
+
+    // #125: display normalisation fixes irregular Hermes casing without
+    // touching raw identifiers.
+    void displayChoiceNormalisesReasoningCasing() {
+        QCOMPARE(ui::displayChoice(QStringLiteral("Xhigh")), QStringLiteral("XHigh"));
+        QCOMPARE(ui::displayChoice(QStringLiteral("xhigh")), QStringLiteral("XHigh"));
+        QCOMPARE(ui::displayChoice(QStringLiteral("XHigh")), QStringLiteral("XHigh"));
+        QCOMPARE(ui::displayChoice(QStringLiteral("medium")), QStringLiteral("Medium"));
+        QCOMPARE(ui::displayChoice(QStringLiteral("qwen2.5")), QStringLiteral("qwen2.5"));
     }
 };
 

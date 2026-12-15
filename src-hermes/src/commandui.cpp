@@ -691,6 +691,30 @@ void CommandHostDialog::buildShell() {
     connect(m_save, &QPushButton::clicked, this, &CommandHostDialog::onSave);
     auto *ctrlEnter = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
     connect(ctrlEnter, &QShortcut::activated, this, &CommandHostDialog::onSave);
+    // Esc always cancels like the Cancel button — even when focus is inside a
+    // control that would otherwise swallow the key. While a setting change is
+    // being reviewed it steps back to the form (nothing is sent).
+    auto *escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    escape->setContext(Qt::WindowShortcut);
+    connect(escape, &QShortcut::activated, this, [this]() {
+        if (m_applying) return;
+        if (m_reviewing) cancelChangeReview();
+        else reject();
+    });
+}
+
+void CommandHostDialog::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Escape) {
+        if (m_applying) {
+            event->accept();
+            return;
+        }
+        if (m_reviewing) cancelChangeReview();
+        else reject();
+        event->accept();
+        return;
+    }
+    QDialog::keyPressEvent(event);
 }
 
 void CommandHostDialog::buildBody() {
@@ -883,6 +907,8 @@ void CommandHostDialog::buildCompressForm() {
     layout->addWidget(m_text);
     m_previewOnly = new QCheckBox(tr("Preview only — don’t compress yet"), body);
     m_previewOnly->setObjectName(QStringLiteral("commandCompressPreview"));
+    ui::describe(m_previewOnly, tr("Preview only"),
+                 tr("Show what compression would do without changing the session"));
     layout->addWidget(m_previewOnly);
     auto *note = new QLabel(tr("Compression shrinks older turns so there is more room in the context window. "
                                "A preview shows what would happen without changing the session."), body);
@@ -895,6 +921,7 @@ void CommandHostDialog::buildCompressForm() {
     m_body->setVisible(false);
     m_body->setMinimumHeight(t.px(140));
     m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
+    ui::describe(m_body, tr("Compression preview"), tr("Preview output from Hermes"));
     layout->addWidget(m_body, 1);
     layout->addStretch(1);
 }
@@ -938,16 +965,19 @@ void CommandHostDialog::buildSaveForm() {
     m_saveFormat->addItem(tr("Markdown"), QStringLiteral("md"));
     m_saveFormat->addItem(tr("JSON"), QStringLiteral("json"));
     m_saveFormat->addItem(tr("HTML"), QStringLiteral("html"));
+    ui::describe(m_saveFormat, tr("Format"), tr("File format for the exported conversation"));
     layout->addWidget(m_saveFormat);
     layout->addWidget(section(tr("File name (optional)"), body));
     m_saveFile = new QLineEdit(body);
     m_saveFile->setObjectName(QStringLiteral("commandSaveFilename"));
     m_saveFile->setClearButtonEnabled(true);
     m_saveFile->setPlaceholderText(tr("Leave blank for the default name"));
+    ui::describe(m_saveFile, tr("File name"), tr("Optional file name; leave blank for the default"));
     layout->addWidget(m_saveFile);
     m_saveRedact = new QCheckBox(tr("Redact secrets"), body);
     m_saveRedact->setObjectName(QStringLiteral("commandSaveRedact"));
     m_saveRedact->setChecked(true);
+    ui::describe(m_saveRedact, tr("Redact secrets"), tr("Replace API keys and secrets in the export"));
     layout->addWidget(m_saveRedact);
     layout->addStretch(1);
 }
@@ -961,6 +991,7 @@ void CommandHostDialog::buildExportForm() {
     m_profileName->setObjectName(QStringLiteral("commandProfileName"));
     m_profileName->setClearButtonEnabled(true);
     m_profileName->setPlaceholderText(tr("Leave blank for the active profile"));
+    ui::describe(m_profileName, tr("Profile"), tr("Profile to export; leave blank for the active profile"));
     layout->addWidget(m_profileName);
     layout->addWidget(section(tr("Archive path (optional)"), body));
     auto *row = new QHBoxLayout();
@@ -968,8 +999,11 @@ void CommandHostDialog::buildExportForm() {
     m_archivePath->setObjectName(QStringLiteral("commandArchivePath"));
     m_archivePath->setClearButtonEnabled(true);
     m_archivePath->setPlaceholderText(tr("Leave blank for the default location"));
+    ui::describe(m_archivePath, tr("Archive path"),
+                 tr("Where to write the .tar.gz archive; leave blank for the default location"));
     auto *browse = new QPushButton(tr("Browse…"), body);
     browse->setObjectName(QStringLiteral("commandArchiveBrowse"));
+    ui::describe(browse, tr("Browse…"), tr("Choose where to save the archive"));
     connect(browse, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getSaveFileName(
             this, tr("Export profile archive"), m_archivePath->text(),
@@ -998,8 +1032,10 @@ void CommandHostDialog::buildImportForm() {
     m_archivePath->setObjectName(QStringLiteral("commandArchivePath"));
     m_archivePath->setClearButtonEnabled(true);
     m_archivePath->setPlaceholderText(tr("Path to a .tar.gz profile archive"));
+    ui::describe(m_archivePath, tr("Archive"), tr("Path to the .tar.gz profile archive to import"));
     auto *browse = new QPushButton(tr("Browse…"), body);
     browse->setObjectName(QStringLiteral("commandArchiveBrowse"));
+    ui::describe(browse, tr("Browse…"), tr("Choose an archive file to import"));
     connect(browse, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Import profile archive"), m_archivePath->text(),
@@ -1018,6 +1054,8 @@ void CommandHostDialog::buildImportForm() {
     m_profileName->setObjectName(QStringLiteral("commandProfileName"));
     m_profileName->setClearButtonEnabled(true);
     m_profileName->setPlaceholderText(tr("Leave blank to use the name in the archive"));
+    ui::describe(m_profileName, tr("Profile name"),
+                 tr("Optional name for the imported profile; leave blank to use the name in the archive"));
     layout->addWidget(m_profileName);
     auto *hint = new QLabel(tr("Imports a shared profile archive as a new profile. "
                                "Your current profile is left as it is."), body);
@@ -1037,6 +1075,7 @@ void CommandHostDialog::buildToolsForm() {
     m_body->setMinimumHeight(t.px(180));
     m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     m_body->setPlainText(tr("Loading…"));
+    ui::describe(m_body, tr("Tools report"), tr("Current tool list from Hermes"));
     layout->addWidget(m_body, 1);
     layout->addWidget(section(tr("Change (optional)"), body));
     auto *row = new QHBoxLayout();
@@ -1045,10 +1084,14 @@ void CommandHostDialog::buildToolsForm() {
     m_toolsAction->addItem(tr("Leave as is"), QString());
     m_toolsAction->addItem(tr("Enable"), QStringLiteral("enable"));
     m_toolsAction->addItem(tr("Disable"), QStringLiteral("disable"));
+    ui::describe(m_toolsAction, tr("Action"),
+                 tr("Enable or disable tools, or leave them unchanged"));
     m_toolsNames = new QLineEdit(body);
     m_toolsNames->setObjectName(QStringLiteral("commandToolsNames"));
     m_toolsNames->setPlaceholderText(tr("Tool names, separated by spaces"));
     m_toolsNames->setClearButtonEnabled(true);
+    ui::describe(m_toolsNames, tr("Tool names"),
+                 tr("Names of tools to enable or disable, separated by spaces"));
     row->addWidget(m_toolsAction);
     row->addWidget(m_toolsNames, 1);
     layout->addLayout(row);
@@ -1142,7 +1185,7 @@ void CommandHostDialog::rebuildPickerList() {
         for (const auto *it : rows) {
             const QString label = it->name.isEmpty() ? it->value : it->name;
             QString text = label;
-            if (!it->value.isEmpty() && it->value != label)
+            if (!it->value.isEmpty() && it->value.compare(label, Qt::CaseInsensitive) != 0)
                 text += QStringLiteral("\n") + it->value;
             auto *row = new QListWidgetItem(text);
             row->setData(Qt::UserRole, it->value);

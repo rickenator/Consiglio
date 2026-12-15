@@ -334,7 +334,14 @@ void ElidedCombo::paintEvent(QPaintEvent *) {
 }
 
 QString displayChoice(const QString &s) {
-    if (s.isEmpty() || s != s.toLower()) return s;
+    if (s.isEmpty()) return s;
+    // Known mixed-case option labels that Hermes sends in lowercase or with
+    // irregular casing ("xhigh", "Xhigh"). Display only: item data keeps the
+    // raw value, so selecting it still sends exactly what Hermes expects.
+    const QString lower = s.toLower();
+    if (lower == QLatin1String("xhigh") || lower == QLatin1String("x-high")) return QStringLiteral("XHigh");
+    if (lower == QLatin1String("xlow") || lower == QLatin1String("x-low")) return QStringLiteral("XLow");
+    if (s != lower) return s;
     for (const QChar c : s) if (!c.isLetter() && c != QLatin1Char(' ')) return s;
     return s.at(0).toUpper() + s.mid(1);
 }
