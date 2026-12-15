@@ -42,6 +42,9 @@ public:
 
 signals:
     void actionSelected(const QString &id);
+    // The palette was dismissed (Esc, click outside) without running anything.
+    // Carries the typed text so a composer slash line can be put back.
+    void cancelled(const QString &query);
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;

@@ -22,6 +22,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QMenuBar>
 #include <QPushButton>
 #include <QStatusBar>
@@ -812,7 +813,9 @@ private slots:
             QCOMPARE(w->configCombo("model")->currentData().toString(), QStringLiteral("qwen-test"));
             QVERIFY(!w->noProvider());
             QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes has no model yet") || !w->chat()->isBannerVisible());
-            QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith("Ready") && !w->stateText().contains("no model"), 5000);
+            QTRY_VERIFY2_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready"))
+                                      && !w->stateText().contains(QStringLiteral("no model")),
+                                      qPrintable(w->stateText()), 5000);
         }
         if (savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", savedHome);
         if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
@@ -1224,6 +1227,158 @@ private slots:
         QCOMPARE(w2->tabCount(), 1);
         QCOMPARE(w2->tabTitle(0), QStringLiteral("New session"));
         QVERIFY(w2->tabClient(0)->sessionId().isEmpty());
+    }
+
+    // #107: resuming from the rail/Recent Sessions keeps the title known from
+    // session/list immediately (the tab and the rail's active card).
+    void resumedSessionKeepsKnownTitle() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_SESSIONS=many "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->rail()->sessionCount() > 0, 10000);
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        const int before = w->tabCount();
+        emit w->rail()->resumeRequested(QStringLiteral("S-h0"), QStringLiteral("/tmp"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabCount(), before + 1, 5000);
+        const int idx = w->activeTabIndex();
+        // The known title is shown even before the resumed session is ready.
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(idx), QStringLiteral("Refactor the ACP transport"), 5000);
+        QVERIFY(waitTabReady(w.data(), idx));
+        QCOMPARE(w->tabClient(idx)->sessionId(), QStringLiteral("S-h0"));
+        QCOMPARE(w->tabTitle(idx), QStringLiteral("Refactor the ACP transport"));
+        auto *activeCard = w->rail()->findChild<QFrame *>(QStringLiteral("railActive"));
+        QVERIFY(activeCard);
+        QTRY_VERIFY_WITH_TIMEOUT(activeCard->isVisible(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(activeCard->accessibleName().contains(QStringLiteral("Refactor the ACP transport")), 5000);
+    }
+
+    // #108: a background tab whose agent dies and reconnects must not claim
+    // there is no model/provider just because session/resume has no catalogue.
+    void backgroundReconnectKeepsProviderStatus() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QCOMPARE(w->tabStatus(0), QStringLiteral("ok"));
+
+        auto *proc = w->tabClient(0)->findChild<QProcess *>();
+        QVERIFY2(proc, "background agent has no child process");
+        proc->kill();
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 10000);
+
+        w->activateTab(0);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        QVERIFY(!w->noProvider());
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->bannerTitle() != QStringLiteral("Hermes has no model yet")
+                                 || !w->chat()->isBannerVisible(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready"))
+                                 && !w->stateText().contains(QStringLiteral("no model")), 5000);
+        QVERIFY(w->tabStatus(0) != QStringLiteral("warn"));
+    }
+
+    // #110: typing a slash command with arguments in the composer runs it.
+    void typedSlashCommandWithArgsRunsFromComposer() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setFocus();
+        QTest::keyClick(input, Qt::Key_Slash);
+        QVERIFY(w->palette()->isOpen());
+        auto *search = w->palette()->findChild<QLineEdit *>(QStringLiteral("paletteSearch"));
+        QVERIFY(search);
+        QCOMPARE(search->text(), QStringLiteral("/"));
+        QTest::keyClicks(search, QStringLiteral("title Design review"));
+        QCOMPARE(search->text(), QStringLiteral("/title Design review"));
+        QVERIFY(w->palette()->visibleIds().contains(QStringLiteral("/title")));
+        QVERIFY2(w->palette()->visibleIds().first().startsWith(QStringLiteral("run:/title Design review")),
+                 qPrintable(w->palette()->visibleIds().join(QLatin1Char('|'))));
+
+        QString seenPrefill;
+        bool answered = false;
+        QTimer::singleShot(80, this, [&]() {
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 8000) {
+                for (QWidget *top : QApplication::topLevelWidgets()) {
+                    auto *host = qobject_cast<CommandHostDialog *>(top);
+                    if (!host || !host->isVisible() || host->plan().name != QLatin1String("title")) continue;
+                    seenPrefill = host->textArgument();
+                    answered = true;
+                    QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+                    return;
+                }
+                QTest::qWait(30);
+            }
+        });
+        QTest::keyClick(search, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(answered, 10000);
+        QCOMPARE(seenPrefill, QStringLiteral("Design review"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Design review"), 8000);
+
+        // Esc in a composer slash line puts the typed text back in the composer.
+        input->setFocus();
+        QTest::keyClick(input, Qt::Key_Slash);
+        QVERIFY(w->palette()->isOpen());
+        search = w->palette()->findChild<QLineEdit *>(QStringLiteral("paletteSearch"));
+        QVERIFY(search);
+        QTest::keyClicks(search, QStringLiteral("title Another name"));
+        QTest::keyClick(search, Qt::Key_Escape);
+        QVERIFY(!w->palette()->isOpen());
+        QCOMPARE(input->toPlainText(), QStringLiteral("/title Another name"));
+    }
+
+    // #111: a failed turn marks the tab's status dot and status bar as an error.
+    void failedTurnMarksActiveTabError() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->runCommand(QStringLiteral("fail")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("error"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Error")), 5000);
+        auto *dot = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot"));
+        QVERIFY(dot);
+        QVERIFY2(dot->toolTip().contains(QStringLiteral("Error")), qPrintable(dot->toolTip()));
+        QVERIFY(dot->accessibleName().contains(QStringLiteral("Error")));
+        // A new turn clears the error state.
+        QVERIFY(w->runCommand(QStringLiteral("hello world")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+    }
+
+    void failedTurnMarksBackgroundTabError() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QVERIFY(w->tabClient(0)->sendPrompt(QStringLiteral("fail")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("error"), 8000);
+        QCOMPARE(w->tabStatus(1), QStringLiteral("ok"));
+        QVERIFY(!w->stateText().startsWith(QStringLiteral("Error")));
+        auto *dot0 = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot"));
+        QVERIFY(dot0);
+        QVERIFY2(dot0->toolTip().contains(QStringLiteral("Error")), qPrintable(dot0->toolTip()));
+        // Switching to the failed tab shows its error state until a new turn.
+        w->activateTab(0);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Error")), 5000);
+        QCOMPARE(w->tabStatus(0), QStringLiteral("error"));
+        QVERIFY(w->runCommand(QStringLiteral("hello world")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
     }
 };
 

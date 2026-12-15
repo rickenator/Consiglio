@@ -194,6 +194,8 @@ private:
         bool active = false;
         bool opening = false;
         bool noProvider = false;
+        bool error = false;             // last turn failed (cleared on next turn)
+        QString errorMessage;
         qint64 streamedChars = 0;
         qint64 turnStartMs = 0;
         qint64 turnLogOffset = -1;
@@ -275,7 +277,8 @@ private:
     QAction *makeAction(const QString &id, const QString &text, const QString &icon,
                         const QKeySequence &shortcut, const QString &tip);
     void startSession(const QString &cwd);
-    void resumeSession(const QString &sessionId, const QString &cwd);
+    void resumeSession(const QString &sessionId, const QString &cwd, const QString &knownTitle = QString());
+    void openPalette(const QString &query = QString(), bool fromComposer = false);
     void stopSession();
     void refreshSessionList();
     bool isPristine(const Tab *tab) const;
@@ -388,6 +391,7 @@ private:
     void diagnoseTurnFailure(const QString &shown);
     void checkEndpointDuringTurn();
     void checkProvider();
+    void checkProviderForTab(const std::shared_ptr<Tab> &tab);
     void setNoProvider(bool none);
     void providerApplied(const QString &model, const QString &baseUrl);
     void configRestored();
@@ -395,6 +399,10 @@ private:
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;
     QString m_sessionTitle;  // last title reported by the active session
+    QHash<QString, QString> m_sessionTitles;  // session id -> title from session/list
+    bool m_turnError = false;        // the active tab's last turn failed
+    QString m_turnErrorText;
+    bool m_slashPaletteFromComposer = false;
     QString m_lastCommand;   // slash command of the turn in flight ("" = prompt)
     QString m_pendingPrompt; // sent once the session being opened is ready
     bool m_pendingDisplay = true;
