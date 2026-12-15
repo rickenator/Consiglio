@@ -523,7 +523,7 @@ QFrame#tabStrip { background: %surface; border-bottom: 1px solid %border; }
 QScrollArea#tabScroll, QWidget#tabRow, QWidget#centerColumn { background: transparent; border: none; }
 QFrame#sessionTab { background: transparent; border: 1px solid transparent; border-radius: %rpx; }
 QFrame#sessionTab:hover { background: %hover; }
-QFrame#sessionTab[active="true"] { background: %raised; border-color: %borderStrong; }
+QFrame#sessionTab[active="true"] { background: %accentSoft; border: 1px solid %accent; border-bottom: 2px solid %accent; }
 QFrame#sessionTab:focus { border-color: %focus; }
 QLabel#tabTitle { color: %textMuted; font-size: %p15px; font-weight: 500; background: transparent; }
 QFrame#sessionTab[active="true"] QLabel#tabTitle { color: %text; font-weight: 600; }

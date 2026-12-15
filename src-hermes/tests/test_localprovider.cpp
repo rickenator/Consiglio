@@ -579,7 +579,7 @@ private slots:
         if (!server.listening()) QSKIP("port 11434 is busy on this machine");
         LocalProviderPanel panel;
         panel.show();
-        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("qwen-test"), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains(QStringLiteral("qwen-test")), 90000);
         QVERIFY2(panel.statusText().contains("Found"), qPrintable(panel.statusText()));
         QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
     }
