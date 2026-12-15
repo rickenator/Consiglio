@@ -2368,7 +2368,7 @@ void MainWindow::updateUiState() {
     } else if (m_conn == Conn::Connected && m_noProvider && !m_client.isRemote()) {
         m_chat->showBanner(QStringLiteral("warning"), tr("Hermes has no model yet"),
                            tr("Hermes is running, but it isn't connected to an AI provider, so it can't answer. "
-                              "Connect a model running on this computer (no key needed), or set up a cloud provider."),
+                              "Connect a model running on this computer or your network (no key needed), or set up a cloud provider."),
                            {{QStringLiteral("app:configure-provider"), tr("Connect a Model…"), true},
                             {QStringLiteral("app:cloud-provider"), tr("Cloud Provider…"), false}});
     } else if (m_conn == Conn::Connected && !m_providerProblem.isEmpty()) {

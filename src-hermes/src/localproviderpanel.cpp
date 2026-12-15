@@ -193,7 +193,7 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     ui::describe(m_url, tr("Server address (OpenAI-compatible base URL)"));
     m_check = mkButton(tr("Check"), "search-check", tr("Ask the server for its models"), this);
     m_check->setObjectName(QStringLiteral("providerCheck"));
-    m_detect = mkButton(tr("Detect"), "search", tr("Look for Ollama, LM Studio and llama.cpp on this machine"), this);
+    m_detect = mkButton(tr("Detect"), "search", tr("Look for model servers on this computer and your network"), this);
     m_detect->setObjectName(QStringLiteral("providerDetect"));
     urlRow->addWidget(m_url, 1);
     urlRow->addWidget(m_check);
@@ -524,8 +524,8 @@ LocalProviderDialog::LocalProviderDialog(QWidget *parent) : QDialog(parent) {
     l->setSpacing(th().px(10));
     auto *title = mkLabel(tr("Connect a local model"), "title", this);
     l->addWidget(title);
-    l->addWidget(mkLabel(tr("Hermes needs a model to think with. Point it at one running on your own machine "
-                            "(Ollama, LM Studio, llama.cpp…): no account and no API key."), "muted", this));
+    l->addWidget(mkLabel(tr("Hermes needs a model to think with. Point it at one running on your own machine or "
+                            "your network (Ollama, LM Studio, llama.cpp…): no account and no API key."), "muted", this));
     m_panel = new LocalProviderPanel(this);
     l->addWidget(m_panel, 1);
     auto *row = new QHBoxLayout();
