@@ -367,8 +367,11 @@ void LocalProviderPanel::check() {
         self->m_contexts = r.contextLengths;
         self->m_model->addItems(r.orderedModels());
         self->updateContextWarning();
-        self->setStatus(tr("✓ %1 answered with %n model(s). Pick one and click Use This Model.", nullptr,
-                           r.models.size()).arg(r.baseUrl),
+        QString note;
+        if (!r.runningModels.isEmpty())
+            note = tr(" Loaded now: %1.").arg(r.runningModels.join(QStringLiteral(", ")));
+        self->setStatus(tr("✓ %1 answered with %n model(s).%2 Pick one and click Use This Model.", nullptr,
+                           r.models.size()).arg(r.baseUrl, note),
                         QStringLiteral("faint"));
         self->updateButtons();
     });
