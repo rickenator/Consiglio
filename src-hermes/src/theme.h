@@ -32,7 +32,7 @@ public:
         QColor text, textMuted, textFaint;
         QColor accent, accentHover, accentText, accentSoft;
         QColor success, warning, danger, dangerSoft, warningSoft;
-        QColor userBubble, userBubbleText, code, overlay, focus, selection;
+        QColor userBubble, userBubbleText, code, overlay, focus, focusRing, selection;
     };
 
     static Theme &instance();

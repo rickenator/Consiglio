@@ -205,6 +205,12 @@ void SessionRail::setConnected(bool connected) {
     m_sessionsList->setEnabled(connected);
 }
 
+void SessionRail::setActiveDotState(const QString &state) {
+    if (!m_activeDot || m_activeDot->state() == state) return;
+    m_activeDot->setState(state);
+    ui::describe(m_activeDot, tr("Active session status"));
+}
+
 void SessionRail::setEmptyMessage(const QString &message) {
     m_emptyMessage = message;
     applyFilter();

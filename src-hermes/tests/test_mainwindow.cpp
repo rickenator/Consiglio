@@ -20,6 +20,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFontMetrics>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -43,6 +44,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QtTest>
 
 #ifndef FAKE_ACP_SCRIPT
@@ -2223,6 +2225,302 @@ private slots:
         combo->setCurrentIndex(large);
         QTRY_VERIFY_WITH_TIMEOUT(combo->toolTip().contains(QStringLiteral("Fake Large")), 1000);
         QVERIFY(combo->accessibleName().contains(QStringLiteral("Fake Large")));
+    }
+
+    // #145: Shift+F10 (and the Menu key) on a focused session tab opens the
+    // same context menu as right-click.
+    void tabContextMenuOpensWithShiftF10AndMenuKey() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QWidget *tab = w->tabButton(0);
+        QVERIFY(tab);
+        w->activateWindow();
+        tab->setFocus(Qt::TabFocusReason);
+        QTRY_COMPARE_WITH_TIMEOUT(QApplication::focusWidget(), tab, 2000);
+
+        auto openWith = [&](bool shiftF10) {
+            QStringList seen;
+            QTimer poll;
+            poll.setInterval(20);
+            connect(&poll, &QTimer::timeout, this, [&]() {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu || menu->objectName() != QLatin1String("tabContextMenu")) return;
+                for (QAction *a : menu->actions())
+                    if (!a->isSeparator()) seen << a->text();
+                poll.stop();
+                menu->close();
+            });
+            poll.start();
+            if (shiftF10) QTest::keyClick(tab, Qt::Key_F10, Qt::ShiftModifier);
+            else QTest::keyClick(tab, Qt::Key_Menu);
+            QElapsedTimer waited;
+            waited.start();
+            while (seen.isEmpty() && waited.elapsed() < 2000) QTest::qWait(20);
+            poll.stop();
+            return seen;
+        };
+
+        const QStringList byShiftF10 = openWith(true);
+        QVERIFY2(byShiftF10.join('|').contains(QStringLiteral("Rename")), qPrintable(byShiftF10.join('|')));
+        QVERIFY2(byShiftF10.join('|').contains(QStringLiteral("Close Tab")), qPrintable(byShiftF10.join('|')));
+        const QStringList byMenuKey = openWith(false);
+        QCOMPARE(byMenuKey, byShiftF10);
+    }
+
+    // #111 (mid-turn agent exit + auto-reconnect): the failed/dropped turn marks
+    // the active tab dot, tooltip and status bar as error; once the session is
+    // restored the error clears so the status bar and every dot agree (ready/green).
+    void midTurnAgentExitReconnectClearsErrorState() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QString failDot, failState, failTip;
+        connect(w->client(), &AcpClient::turnFailed, w.data(), [&](const QString &) {
+            failDot = w->tabStatus(0);
+            failState = w->stateText();
+            if (auto *dot = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot")))
+                failTip = dot->toolTip();
+        });
+        QVERIFY(w->runCommand(QStringLiteral("slow")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isBusy(), 10000);
+        auto *proc = w->client()->findChild<QProcess *>();
+        QVERIFY2(proc, "active agent has no child process");
+        proc->kill();
+        QTRY_COMPARE_WITH_TIMEOUT(failDot, QStringLiteral("error"), 30000);
+        QVERIFY2(failState.startsWith(QStringLiteral("Error")), qPrintable(failState));
+        QVERIFY2(failTip.contains(QStringLiteral("Error")), qPrintable(failTip));
+
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+        auto *dot = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot"));
+        QVERIFY(dot);
+        QVERIFY2(!dot->toolTip().contains(QStringLiteral("Error")), qPrintable(dot->toolTip()));
+        auto *railCard = w->rail()->findChild<QFrame *>(QStringLiteral("railActive"));
+        QVERIFY(railCard);
+        auto *railDot = qobject_cast<ui::StatusDot *>(railCard->findChild<QWidget *>(QStringLiteral("statusDot")));
+        QVERIFY(railDot);
+        QCOMPARE(railDot->state(), QStringLiteral("ok"));
+
+        // A normal failed turn still marks the dot/status, including the
+        // sidebar active-session card, and clears on the next successful turn.
+        QVERIFY(w->runCommand(QStringLiteral("fail")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("error"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Error")), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(railDot->state(), QStringLiteral("error"), 3000);
+        QVERIFY(w->runCommand(QStringLiteral("hello world")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(railDot->state(), QStringLiteral("ok"), 3000);
+    }
+
+    void backgroundMidTurnAgentExitReconnectClearsErrorState() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QString failDot, failTip;
+        connect(w->tabClient(0), &AcpClient::turnFailed, w.data(), [&](const QString &) {
+            failDot = w->tabStatus(0);
+            if (auto *dot = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot")))
+                failTip = dot->toolTip();
+        });
+        QVERIFY(w->tabClient(0)->sendPrompt(QStringLiteral("slow")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabClient(0)->isBusy(), 10000);
+        auto *proc = w->tabClient(0)->findChild<QProcess *>();
+        QVERIFY2(proc, "background agent has no child process");
+        proc->kill();
+        QTRY_COMPARE_WITH_TIMEOUT(failDot, QStringLiteral("error"), 10000);
+        QVERIFY2(failTip.contains(QStringLiteral("Error")), qPrintable(failTip));
+        QCOMPARE(w->tabStatus(1), QStringLiteral("ok"));
+        QVERIFY(!w->stateText().startsWith(QStringLiteral("Error")));
+
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 10000);
+        auto *dot0 = w->tabButton(0)->findChild<QWidget *>(QStringLiteral("statusDot"));
+        QVERIFY(dot0);
+        QVERIFY2(!dot0->toolTip().contains(QStringLiteral("Error")), qPrintable(dot0->toolTip()));
+    }
+
+    // #143: at the minimum 720x480 size (with and without the Files panel) no
+    // status/composer/preview text is clipped mid-character and nothing overflows.
+    void minimumWindowLayoutElidesInsteadOfClipping() {
+        const double oldScale = Theme::instance().scale();
+        QFont baseFont = qApp->font();
+        baseFont.setPixelSize(13);
+        qApp->setFont(baseFont);
+        Theme::instance().apply(qApp);
+        Theme::instance().setScale(1.0);
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_MODEL_LABEL='Custom endpoint · Qwen4-35B-A3B-ablate2way' "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        const QByteArray shotDir = qgetenv("CONSIGLIO_TEST_SHOTS");
+        auto saveShot = [&](const QString &name) {
+            if (!shotDir.isEmpty()) w->grab().save(QString::fromLocal8Bit(shotDir) + QLatin1Char('/') + name + QStringLiteral(".png"));
+        };
+        w->resize(720, 480);
+        QTest::qWait(150);
+        saveShot(QStringLiteral("min-720"));
+        QCOMPARE(w->width(), 720);
+        QCOMPARE(w->height(), 480);
+
+        auto fitsOrElides = [](QLabel *label, const QString &what) {
+            QVERIFY2(label, qPrintable(what));
+            const QString full = label->property("testFullText").toString();
+            const QFontMetrics fm(label->font());
+            const int avail = label->contentsRect().width();
+            QVERIFY2(fm.horizontalAdvance(label->text()) <= avail + 1,
+                     qPrintable(what + QStringLiteral(" text clipped: ") + label->text()
+                                + QStringLiteral(" width ") + QString::number(avail)));
+            if (!full.isEmpty() && fm.horizontalAdvance(full) > avail)
+                QVERIFY2(label->text().contains(QStringLiteral("…")),
+                         qPrintable(what + QStringLiteral(" not elided: ") + label->text()));
+        };
+
+        auto *state = w->findChild<QLabel *>(QStringLiteral("statusState"));
+        auto *stateElided = qobject_cast<ui::ElidedLabel *>(state);
+        QVERIFY(stateElided);
+        state->setProperty("testFullText", stateElided->fullText());
+        QVERIFY(stateElided->fullText().startsWith(QStringLiteral("Ready")));
+        fitsOrElides(state, QStringLiteral("statusState"));
+        QVERIFY(state->mapTo(w.data(), QPoint(state->width(), 0)).x() <= w->width());
+
+        auto *model = w->findChild<QLabel *>(QStringLiteral("statusModel"));
+        auto *modelElided = qobject_cast<ui::ElidedLabel *>(model);
+        QVERIFY(modelElided);
+        model->setProperty("testFullText", modelElided->fullText());
+        fitsOrElides(model, QStringLiteral("statusModel"));
+        QVERIFY(model->mapTo(w.data(), QPoint(model->width(), 0)).x() <= w->width());
+
+        auto *hint = w->chat()->findChild<QLabel *>(QStringLiteral("composerHint"));
+        auto *hintElided = qobject_cast<ui::ElidedLabel *>(hint);
+        QVERIFY(hintElided);
+        hint->setProperty("testFullText", hintElided->fullText());
+        fitsOrElides(hint, QStringLiteral("composerHint"));
+
+        auto *central = w->centralWidget();
+        QVERIFY(central->width() <= w->width());
+        for (QWidget *child : central->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (!child->isVisible()) continue;
+            const QRect r(child->mapTo(central, QPoint(0, 0)), child->size());
+            QVERIFY2(r.right() <= central->width(),
+                     qPrintable(QStringLiteral("%1 overflows by %2 px")
+                                    .arg(child->objectName()).arg(r.right() - central->width())));
+        }
+
+        // Open the Files panel at the same minimum size and re-check the layout.
+        QAction *files = w->action(QStringLiteral("app:files"));
+        QVERIFY(files);
+        files->trigger();
+        QVERIFY(w->filesPane()->isVisible());
+        QTest::qWait(200);
+        saveShot(QStringLiteral("min-720-files"));
+        QCOMPARE(w->width(), 720);
+        QCOMPARE(w->height(), 480);
+        for (QWidget *child : central->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (!child->isVisible()) continue;
+            const QRect r(child->mapTo(central, QPoint(0, 0)), child->size());
+            QVERIFY2(r.right() <= central->width(),
+                     qPrintable(QStringLiteral("%1 overflows by %2 px with Files open")
+                                    .arg(child->objectName()).arg(r.right() - central->width())));
+        }
+        state->setProperty("testFullText", stateElided->fullText());
+        fitsOrElides(state, QStringLiteral("statusState (Files)"));
+        hint->setProperty("testFullText", hintElided->fullText());
+        fitsOrElides(hint, QStringLiteral("composerHint (Files)"));
+        auto *previewTitle = w->filesPane()->findChild<QLabel *>(QStringLiteral("filePreviewTitle"));
+        QVERIFY(previewTitle);
+        QVERIFY(qobject_cast<ui::ElidedLabel *>(previewTitle));
+        QVERIFY(previewTitle->contentsRect().width() <= w->filesPane()->width());
+        auto *emptyScroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("emptyStateScroll"));
+        QVERIFY(emptyScroll);
+        for (QPushButton *card : w->chat()->findChildren<QPushButton *>(QStringLiteral("emptyAction"))) {
+            if (!card->isVisible()) continue;
+            const QRect inViewport(card->mapTo(emptyScroll->viewport(), QPoint(0, 0)), card->size());
+            QVERIFY2(emptyScroll->viewport()->rect().contains(inViewport),
+                     qPrintable(QStringLiteral("welcome card clipped at 720x480 with Files open: %1")
+                                    .arg(card->accessibleName())));
+        }
+        // The centre column still gets usable room and no hidden horizontal
+        // overflow: the chat's own minimum width fits inside its geometry.
+        QVERIFY2(w->chat()->minimumSizeHint().width() <= w->chat()->width(),
+                 qPrintable(QStringLiteral("chat min width %1 > %2")
+                                .arg(w->chat()->minimumSizeHint().width()).arg(w->chat()->width())));
+
+        // Wider windows keep the un-elided status text.
+        files->trigger();
+        w->resize(1280, 800);
+        QTest::qWait(150);
+        QVERIFY(!state->text().contains(QStringLiteral("…")));
+        QCOMPARE(state->text(), stateElided->fullText());
+        w->resize(1920, 1200);
+        QTest::qWait(150);
+        QCOMPARE(state->text(), stateElided->fullText());
+        Theme::instance().setScale(oldScale);
+    }
+
+    // #144: painted buttons and lists show a visible focus ring in both themes.
+    void focusRingVisibleOnButtonsAndLists() {
+        const Theme::Mode oldMode = Theme::instance().mode();
+        const double oldScale = Theme::instance().scale();
+        QFont baseFont = qApp->font();
+        baseFont.setPixelSize(13);
+        qApp->setFont(baseFont);
+        Theme::instance().apply(qApp);
+        Theme::instance().setScale(1.0);
+        auto changedPixels = [](const QImage &a, const QImage &b) {
+            if (a.size() != b.size()) return -1;
+            int n = 0;
+            for (int y = 0; y < a.height(); ++y)
+                for (int x = 0; x < a.width(); ++x)
+                    if (a.pixel(x, y) != b.pixel(x, y)) ++n;
+            return n;
+        };
+        for (Theme::Mode mode : {Theme::Mode::Dark, Theme::Mode::Light}) {
+            Theme::instance().setMode(mode);
+            QWidget host;
+            auto *layout = new QVBoxLayout(&host);
+            auto *btn = new QPushButton(QStringLiteral("Focus me"), &host);
+            btn->setFixedSize(160, 40);
+            layout->addWidget(btn);
+            auto *list = new QListWidget(&host);
+            list->addItem(QStringLiteral("One"));
+            list->addItem(QStringLiteral("Two"));
+            list->setFixedSize(200, 100);
+            layout->addWidget(list);
+            host.resize(240, 200);
+            host.show();
+            host.activateWindow();
+            QTest::qWait(100);
+
+            list->setFocus();
+            QTRY_COMPARE_WITH_TIMEOUT(QApplication::focusWidget(), list, 2000);
+            QTest::qWait(80);
+            const QImage btnUnfocused = btn->grab().toImage();
+            const QImage listFocused = list->grab().toImage();
+
+            btn->setFocus();
+            QTRY_COMPARE_WITH_TIMEOUT(QApplication::focusWidget(), btn, 2000);
+            QTest::qWait(80);
+            const QImage btnFocused = btn->grab().toImage();
+            const QImage listUnfocused = list->grab().toImage();
+
+            QVERIFY2(changedPixels(btnUnfocused, btnFocused) > 20,
+                     qPrintable(QStringLiteral("button focus ring not visible in mode %1")
+                                    .arg(int(mode))));
+            QVERIFY2(changedPixels(listFocused, listUnfocused) > 20,
+                     qPrintable(QStringLiteral("list focus ring not visible in mode %1")
+                                    .arg(int(mode))));
+            host.close();
+        }
+        Theme::instance().setMode(oldMode);
+        Theme::instance().setScale(oldScale);
     }
 };
 

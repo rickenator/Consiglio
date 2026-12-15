@@ -139,8 +139,28 @@ void ElidedLabel::resizeEvent(QResizeEvent *e) {
     updateElided();
 }
 
+void ElidedLabel::showEvent(QShowEvent *e) {
+    QLabel::showEvent(e);
+    updateElided();
+}
+
+void ElidedLabel::changeEvent(QEvent *e) {
+    QLabel::changeEvent(e);
+    if (e->type() == QEvent::FontChange || e->type() == QEvent::StyleChange
+        || e->type() == QEvent::Polish || e->type() == QEvent::EnabledChange)
+        updateElided();
+}
+
 void ElidedLabel::updateElided() {
-    QLabel::setText(fontMetrics().elidedText(m_full, m_mode, qMax(0, width())));
+    // Before the layout gives us a width, keep the full text (rather than
+    // showing nothing). Respect stylesheet padding once sized.
+    if (width() <= 0) {
+        QLabel::setText(m_full);
+        return;
+    }
+    const int cr = contentsRect().width();
+    const int avail = cr > 0 ? cr : width();
+    QLabel::setText(fontMetrics().elidedText(m_full, m_mode, qMax(0, avail)));
 }
 
 // ─── Spinner ──────────────────────────────────────────────────────────────

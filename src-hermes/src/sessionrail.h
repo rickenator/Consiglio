@@ -22,6 +22,7 @@ public:
     void setWorkspace(const QString &dir);
     // Disable starting/resuming while Hermes isn't connected.
     void setConnected(bool connected);
+    void setActiveDotState(const QString &state);
     // Message shown when the list is empty ("No previous sessions", …).
     void setEmptyMessage(const QString &message);
     int sessionCount() const;

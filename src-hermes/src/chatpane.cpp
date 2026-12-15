@@ -683,12 +683,14 @@ void ChatPane::setupUI() {
     m_stackEmptyPage = new QWidget;
     m_stackEmptyPage->setObjectName("emptyState");
     auto *el = new QVBoxLayout(m_stackEmptyPage);
+    m_emptyPageLayout = el;
     el->setContentsMargins(t.px(24), t.px(24), t.px(24), t.px(24));
     el->addStretch(3);
     m_empty = new QWidget(m_stackEmptyPage);
     m_empty->setObjectName("emptyState");
     m_empty->setMaximumWidth(t.px(620));
     auto *ec = new QVBoxLayout(m_empty);
+    m_emptyLayout = ec;
     ec->setSpacing(t.px(10));
     ec->setContentsMargins(0, 0, 0, 0);
     auto *logoRow = new QHBoxLayout();
@@ -702,7 +704,8 @@ void ChatPane::setupUI() {
     logoRow->addWidget(m_emptySpinner);
     logoRow->addStretch();
     ec->addLayout(logoRow);
-    ec->addSpacing(t.px(4));
+    m_emptySpacer1 = new QSpacerItem(0, t.px(4), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    ec->addSpacerItem(m_emptySpacer1);
     m_emptyTitle = new QLabel(m_empty);
     m_emptyTitle->setObjectName("emptyTitle");
     m_emptyTitle->setAlignment(Qt::AlignCenter);
@@ -713,7 +716,8 @@ void ChatPane::setupUI() {
     m_emptySubtitle->setAlignment(Qt::AlignCenter);
     m_emptySubtitle->setWordWrap(true);
     ec->addWidget(m_emptySubtitle);
-    ec->addSpacing(t.px(14));
+    m_emptySpacer2 = new QSpacerItem(0, t.px(14), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    ec->addSpacerItem(m_emptySpacer2);
     m_emptyActions = new QWidget(m_empty);
     ec->addWidget(m_emptyActions);
     auto *emptyRow = new QHBoxLayout();
@@ -803,8 +807,9 @@ void ChatPane::setupUI() {
     m_busyLabel->setObjectName("busyLabel");
     m_busyLabel->setVisible(false);
     row->addWidget(m_busyLabel);
-    m_hint = new QLabel(tr("Enter to send · Shift+Enter for a new line · / for commands"), m_composerCard);
+    m_hint = new ui::ElidedLabel(m_composerCard, Qt::ElideRight);
     m_hint->setObjectName("composerHint");
+    m_hint->setFullText(tr("Enter to send · Shift+Enter for a new line · / for commands"));
     m_hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     row->addWidget(m_hint, 1);
     m_sendBtn = new QToolButton(m_composerCard);
@@ -872,7 +877,10 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
     m_emptyTitle->setText(title);
     m_emptySubtitle->setText(subtitle);
     m_emptySubtitle->setVisible(!subtitle.isEmpty());
-    m_emptyLogo->setVisible(!spinner);
+    m_emptySubtitleWanted = !subtitle.isEmpty();
+    m_emptySpinnerWanted = spinner;
+    m_emptyLogo->setVisible(!spinner && !m_emptyCompact);
+    m_emptySubtitle->setVisible(m_emptySubtitleWanted && !m_emptyCompact);
     m_emptySpinner->setVisible(spinner);
     m_emptySpinner->setRunning(spinner);
 
@@ -881,6 +889,7 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
         w->deleteLater();
     }
     auto *grid = new QGridLayout(m_emptyActions);
+    m_emptyGrid = grid;
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setHorizontalSpacing(t.px(10));
     grid->setVerticalSpacing(t.px(10));
@@ -902,14 +911,16 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
         bl->addWidget(ic, 0, Qt::AlignVCenter);
         auto *col = new QVBoxLayout();
         col->setSpacing(t.px(1));
-        auto *ttl = new QLabel(a.label, b);
+        auto *ttl = new ui::ElidedLabel(b, Qt::ElideRight);
         ttl->setObjectName("emptyActionTitle");
         ttl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        ttl->setFullText(a.label);
         col->addWidget(ttl);
         if (!a.description.isEmpty()) {
-            auto *ds = new QLabel(a.description, b);
+            auto *ds = new ui::ElidedLabel(b, Qt::ElideRight);
             ds->setObjectName("emptyActionText");
             ds->setAttribute(Qt::WA_TransparentForMouseEvents);
+            ds->setFullText(a.description);
             col->addWidget(ds);
         }
         bl->addLayout(col, 1);
@@ -919,7 +930,7 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
             if (!a.enabled) lab->setStyleSheet(QStringLiteral("color: %1;").arg(t.tokens().textFaint.name()));
         }
         b->setMinimumHeight(qMax(t.px(a.description.isEmpty() ? 44 : 58), bl->sizeHint().height()));
-        b->setMinimumWidth(t.px(250));
+        b->setMinimumWidth(t.px(140));
         b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         b->setProperty("actionId", a.id);
         ui::describe(b, a.label, ui::withShortcut(a.description.isEmpty() ? a.label : a.description,
@@ -996,6 +1007,33 @@ QList<ChatBlock *> ChatPane::blocks() const {
 
 int ChatPane::blockCount() const { return blocks().size(); }
 bool ChatPane::hasConversation() const { return blockCount() > 0; }
+
+void ChatPane::resizeEvent(QResizeEvent *e) {
+    QWidget::resizeEvent(e);
+    updateCompactEmpty();
+}
+
+void ChatPane::updateCompactEmpty() {
+    if (!m_emptyPageLayout || !m_emptyLayout) return;
+    auto &t = theme();
+    // At minimum window sizes (~480 px tall) the full welcome art would push
+    // the action cards off the bottom of the scroll viewport, cutting their
+    // labels mid-line; use a compact header instead.
+    const bool compact = height() > 0 && height() < t.px(380);
+    if (compact == m_emptyCompact) return;
+    m_emptyCompact = compact;
+    m_emptyPageLayout->setContentsMargins(t.px(compact ? 8 : 24), t.px(compact ? 8 : 24),
+                                          t.px(compact ? 8 : 24), t.px(compact ? 8 : 24));
+    m_emptyLayout->setSpacing(t.px(compact ? 4 : 10));
+    m_emptyPageLayout->setStretch(0, compact ? 0 : 3);
+    m_emptyPageLayout->setStretch(m_emptyPageLayout->count() - 1, compact ? 1 : 4);
+    if (m_emptySpacer1) m_emptySpacer1->changeSize(0, t.px(compact ? 0 : 4), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    if (m_emptySpacer2) m_emptySpacer2->changeSize(0, t.px(compact ? 2 : 14), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    if (m_emptyGrid) m_emptyGrid->setVerticalSpacing(t.px(compact ? 4 : 10));
+    if (m_emptyLogo) m_emptyLogo->setVisible(!m_emptySpinnerWanted && !compact);
+    if (m_emptySubtitle) m_emptySubtitle->setVisible(m_emptySubtitleWanted && !compact);
+    m_emptyPageLayout->invalidate();
+}
 
 void ChatPane::updateEmptyVisibility() {
     m_stack->setCurrentIndex(hasConversation() ? 1 : 0);

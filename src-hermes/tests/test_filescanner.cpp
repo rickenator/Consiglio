@@ -4,6 +4,7 @@
 #include "filescanner.h"
 #include "remotemount.h"
 #include "theme.h"
+#include "uiutil.h"
 
 #include <QApplication>
 #include <QDir>
@@ -110,6 +111,55 @@ private slots:
             }
         }
         QTRY_VERIFY(pane.previewText().contains("binary"));
+    }
+
+    // #142: a selected file deleted outside the app clears the stale preview
+    // on the next poll rather than leaving its old content on screen.
+    void paneClearsPreviewWhenSelectedFileIsDeleted() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString doomed = dir.filePath(QStringLiteral("doomed.txt"));
+        QFile f(doomed);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("stale preview content");
+        f.close();
+        QFile keep(dir.filePath(QStringLiteral("keep.txt")));
+        QVERIFY(keep.open(QIODevice::WriteOnly));
+        keep.write("other");
+        keep.close();
+
+        FilePane pane;
+        pane.resize(360, 700);
+        pane.setRoot(dir.path());
+        auto *model = pane.listView()->model();
+        bool selected = false;
+        for (int row = 0; row < model->rowCount(); ++row) {
+            const QModelIndex idx = model->index(row, 0);
+            if (idx.data(FileListModel::NameRole).toString() == QLatin1String("doomed.txt")) {
+                pane.listView()->setCurrentIndex(idx);
+                selected = true;
+                break;
+            }
+        }
+        QVERIFY(selected);
+        QTRY_VERIFY(pane.previewText().contains(QStringLiteral("stale preview content")));
+        auto *titleLabel = pane.findChild<QLabel *>(QStringLiteral("filePreviewTitle"));
+        QVERIFY(titleLabel);
+        auto *title = qobject_cast<ui::ElidedLabel *>(titleLabel);
+        QVERIFY(title);
+        QVERIFY(title->fullText().contains(QStringLiteral("doomed.txt")));
+        QVERIFY(!title->text().isEmpty());
+
+        // Delete externally, then let the existing poller run (what the 4 s
+        // timer does).
+        QVERIFY(QFile::remove(doomed));
+        pane.scanner()->refreshNow();
+        QTRY_VERIFY(pane.previewText().isEmpty());
+        QVERIFY(!pane.previewText().contains(QStringLiteral("stale")));
+        QVERIFY(title->fullText().isEmpty());
+        QVERIFY(title->text().isEmpty());
+        QCOMPARE(pane.listView()->currentIndex().isValid(), false);
+        QVERIFY(pane.listView()->model()->rowCount() == 1);
     }
 
     // The remote half: the argv is explicit, and "is this really a mount?" is
