@@ -849,6 +849,7 @@ private slots:
         makeExistingInstall();
         // A key in the process environment, too (a shell export).
         qputenv("CONSIGLIO_TEST_PROV_API_KEY", "sk-test-process-value");
+        qputenv("OPENROUTER_API_KEY", "sk-test-dup");
         writeFile(QDir(m_home).filePath(".hermes/.env"),
                   "OPENROUTER_API_KEY=sk-or-secret-value\nPLAIN_SETTING=not-a-key\n");
         writeFile(QDir(m_home).filePath(".hermes/config.yaml"),
@@ -858,12 +859,15 @@ private slots:
         QCOMPARE(d.envKeyNames, QStringList{QStringLiteral("OPENROUTER_API_KEY")});
         QVERIFY(!d.envKeyNames.contains(QStringLiteral("PLAIN_SETTING")));
         QVERIFY(d.processKeyNames.contains(QStringLiteral("CONSIGLIO_TEST_PROV_API_KEY")));
+        // The same name in .env and the environment is listed once.
+        QCOMPARE(d.allKeyNames().count(QStringLiteral("OPENROUTER_API_KEY")), 1);
         QCOMPARE(d.provider, QStringLiteral("openrouter"));
         QCOMPARE(d.modelDefault, QStringLiteral("anthropic/claude-sonnet-4.5"));
         QCOMPARE(d.modelBaseUrl, QStringLiteral("https://openrouter.ai/api/v1"));
         QCOMPARE(HermesSetup::providerForKeyName(QStringLiteral("OPENROUTER_API_KEY")), QStringLiteral("openrouter"));
         QCOMPARE(HermesSetup::providerForKeyName(QStringLiteral("MYPROV_API_KEY")), QStringLiteral("myprov"));
         qunsetenv("CONSIGLIO_TEST_PROV_API_KEY");
+        qunsetenv("OPENROUTER_API_KEY");
     }
 
     void dialogShowsKeysAndAsksBeforeIncluding() {

@@ -516,6 +516,9 @@ private slots:
             // only writing Hermes's config is disabled.
             QVERIFY(panel.findChild<QPushButton *>("providerCheck")->isEnabled());
             QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
+            // No "Couldn't read Hermes's current model" error while Hermes is
+            // simply not installed: the current-model line is hidden.
+            QVERIFY(panel.findChild<QLabel *>("providerCurrent")->isHidden());
             QSignalSpy wanted(&panel, &LocalProviderPanel::setupRequested);
             QTest::mouseClick(setup, Qt::LeftButton);
             QCOMPARE(wanted.count(), 1);

@@ -59,7 +59,12 @@ public:
         QString provider;             // model.provider in config.yaml ("" = not set)
         QString modelDefault;         // model.default in config.yaml
         QString modelBaseUrl;         // model.base_url in config.yaml
-        QStringList allKeyNames() const { return envKeyNames + processKeyNames; }
+        QStringList allKeyNames() const {
+            QStringList out;
+            for (const QString &n : envKeyNames + processKeyNames)
+                if (!out.contains(n)) out << n;
+            return out;
+        }
         bool hasProviderSettings() const { return !provider.isEmpty() || !modelDefault.isEmpty() || !modelBaseUrl.isEmpty(); }
         // A Hermes folder with none of the user's data in it (no config,
         // keys, sessions, skills or login): what a failed or interrupted

@@ -278,13 +278,13 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
         m_setup->setVisible(true);
     }
     m_unavailable->setVisible(!m_available || !m_hermesReady);
-    m_current->setVisible(m_available);
+    m_current->setVisible(m_available && m_hermesReady);
     updateButtons();
 }
 
 void LocalProviderPanel::showEvent(QShowEvent *e) {
     QWidget::showEvent(e);
-    if (!m_currentLoaded && m_available) refreshCurrent();
+    if (!m_currentLoaded && m_available && m_hermesReady) refreshCurrent();
     // The environment probe runs by itself: a model list that is already
     // filled in when the page opens, instead of one waiting for a click.
     if (!m_autoDetected && m_available) {
@@ -410,6 +410,7 @@ void LocalProviderPanel::detect() {
                 custom->setChecked(true);
             self->m_url->setText(best.baseUrl);
             self->m_checkedUrl.clear();
+            self->m_hint->setText(tr("Found automatically — a server running on this computer or your network."));
         }
         self->m_checkedUrl = best.baseUrl;
         self->m_contexts = best.contextLengths;
@@ -472,7 +473,7 @@ void LocalProviderPanel::apply() {
 }
 
 void LocalProviderPanel::refreshCurrent() {
-    if (!m_available) return;
+    if (!m_available || !m_hermesReady) return;
     m_currentLoaded = true;
     QPointer<LocalProviderPanel> self(this);
     HermesConfig::read({QStringLiteral("model.provider"), QStringLiteral("model.base_url"), QStringLiteral("model.default")},
