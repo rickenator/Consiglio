@@ -113,6 +113,7 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.code         = QColor("#11141c");
         t.overlay      = QColor(5, 6, 10, 150);
         t.focus        = QColor("#8f82ff");
+        t.focusRing    = QColor("#b3a8ff");
         t.selection    = QColor(124, 108, 255, 90);
     } else {
         t.window       = QColor("#f5f6f8");
@@ -139,6 +140,7 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.code         = QColor("#f2f3f7");
         t.overlay      = QColor(20, 22, 30, 90);
         t.focus        = QColor("#5b4bea");
+        t.focusRing    = QColor("#2f23c4");
         t.selection    = QColor(91, 75, 234, 60);
     }
     return t;
@@ -651,6 +653,31 @@ QListWidget#railSessions { padding-bottom: %p10px; }
 QListWidget#railSessions::item { padding: %p8px %p10px; margin: 1px 0; }
 QLabel#statusDot { background: transparent; }
 QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent; }
+
+/* ── Keyboard focus ────────────────────────────────────── */
+QPushButton:focus, QPushButton[role="primary"]:focus, QPushButton[role="danger"]:focus,
+QPushButton[role="ghost"]:focus, QPushButton[role="chip"]:focus,
+QPushButton#emptyAction:focus, QPushButton#railWorkspace:focus {
+    border: 2px solid %focusRing;
+}
+QToolButton:focus, QToolButton#tabClose:focus, QToolButton#newTabButton:focus,
+QToolButton#sendButton:focus, QToolButton#composerTool:focus, QToolButton#blockToggle:focus,
+QToolButton#blockAction:focus {
+    border: 2px solid %focusRing;
+}
+QCheckBox:focus, QRadioButton:focus {
+    border: 2px solid %focusRing; border-radius: %rpx; padding: %p2px;
+}
+QListWidget:focus, QListView:focus, QTreeView:focus, QTableView:focus {
+    border: 2px solid %focusRing; border-radius: %rpx;
+}
+QListWidget#settingsNav:focus { border: 2px solid %focusRing; }
+QFrame#sessionTab:focus { border: 2px solid %focusRing; }
+QTabBar:focus { border: 1px solid %focusRing; }
+QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
+QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 2px solid %focusRing;
+}
 )QSS");
 
     // Scaled sizes: %pNpx → px(N).
@@ -682,7 +709,9 @@ QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent
         {"%dangerSoft", hex(t.dangerSoft)}, {"%danger", hex(t.danger)},
         {"%userBubbleText", hex(t.userBubbleText)}, {"%userBubble", hex(t.userBubble)},
         {"%code", hex(t.code)},
-        {"%overlay", hex(t.overlay)}, {"%focus", hex(t.focus)}, {"%selection", hex(t.selection)},
+        {"%overlay", hex(t.overlay)}, {"%focusRing", hex(t.focusRing)},
+        {"%focus", hex(t.focus)},
+        {"%selection", hex(t.selection)},
     };
     for (const auto &pair : colors) out.replace(pair.first, pair.second);
     return out;

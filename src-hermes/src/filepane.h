@@ -54,6 +54,8 @@ private:
     void navigate(const QString &path);
     void goUp();
     void showPreview(const QString &path, const QString &kind);
+    void clearPreview();
+    bool isListed(const QString &path) const;
     void restyle();
 
     DirectoryScanner *m_scanner = nullptr;
@@ -67,7 +69,7 @@ private:
     QPushButton *m_hidden = nullptr;
     QPushButton *m_open = nullptr;
     QSplitter *m_split = nullptr;
-    QLabel *m_previewTitle = nullptr;
+    ui::ElidedLabel *m_previewTitle = nullptr;
     QLabel *m_previewImage = nullptr;
     QPlainTextEdit *m_previewText = nullptr;
     QString m_selectedPath;

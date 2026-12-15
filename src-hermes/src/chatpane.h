@@ -16,6 +16,8 @@
 #include <QWidget>
 
 namespace ui { class Spinner; class ElidedLabel; }
+class QGridLayout;
+class QSpacerItem;
 
 // A single rendered conversation block. Kinds:
 //   User     — right-aligned bubble (the prompt you sent); slash commands are
@@ -195,10 +197,12 @@ public slots:
     int undoExchanges(int count);
 
 protected:
+    void resizeEvent(QResizeEvent *e) override;
     bool eventFilter(QObject *obj, QEvent *event) override;
 
 private:
     void setupUI();
+    void updateCompactEmpty();
     void addBlock(ChatBlock *block);
     ChatBlock *activeBlock(ChatBlock::Kind kind);
     void closeActiveBlocks();
@@ -222,11 +226,19 @@ private:
     QVBoxLayout *m_layout = nullptr;
 
     QWidget *m_empty = nullptr;
+    QVBoxLayout *m_emptyPageLayout = nullptr;
+    QVBoxLayout *m_emptyLayout = nullptr;
     QLabel *m_emptyLogo = nullptr;
     ui::Spinner *m_emptySpinner = nullptr;
     QLabel *m_emptyTitle = nullptr;
     QLabel *m_emptySubtitle = nullptr;
     QWidget *m_emptyActions = nullptr;
+    QGridLayout *m_emptyGrid = nullptr;
+    QSpacerItem *m_emptySpacer1 = nullptr;
+    QSpacerItem *m_emptySpacer2 = nullptr;
+    bool m_emptyCompact = false;
+    bool m_emptySpinnerWanted = false;
+    bool m_emptySubtitleWanted = false;
     QList<QuickAction> m_quickActions;
 
     int m_chatPx = 16;
@@ -239,7 +251,7 @@ private:
     void updatePlaceholder();
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;
-    QLabel *m_hint = nullptr;
+    ui::ElidedLabel *m_hint = nullptr;
     ui::Spinner *m_spinner = nullptr;
     QLabel *m_busyLabel = nullptr;
     QString m_busyText;

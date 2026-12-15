@@ -28,7 +28,7 @@ class QScrollArea;
 class QStackedWidget;
 class QToolBar;
 class SettingsDialog;
-namespace ui { class StatusDot; class Sparkline; }
+namespace ui { class StatusDot; class Sparkline; class ElidedLabel; }
 
 // The main window.
 //
@@ -367,12 +367,13 @@ private:
     QString m_lastModelId;
     QHash<QString, QAction *> m_actions;     // by id
     bool m_railAutoHidden = false;           // rail hidden because the window is narrow
+    bool m_compactStatus = false;            // status bar showing only primary info
 
     // Status bar widgets.
     ui::StatusDot *m_stateDot = nullptr;
-    QLabel *m_stateLabel = nullptr;
+    ui::ElidedLabel *m_stateLabel = nullptr;
     QLabel *m_sandboxBadge = nullptr;
-    QLabel *m_modelLabel = nullptr;
+    ui::ElidedLabel *m_modelLabel = nullptr;
     QLabel *m_contextLabel = nullptr;
     QProgressBar *m_contextBar = nullptr;
     // Context trend for this session, drawn from Hermes's own usage numbers.

@@ -15,6 +15,7 @@
 #include <QListView>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSortFilterProxyModel>
 #include <QSplitter>
 #include <QStandardItemModel>
@@ -90,9 +91,9 @@ FilePane::FilePane(QWidget *parent) : QWidget(parent) {
     auto *pl = new QVBoxLayout(preview);
     pl->setContentsMargins(0, t.px(4), 0, 0);
     pl->setSpacing(t.px(4));
-    m_previewTitle = new QLabel(preview);
+    m_previewTitle = new ui::ElidedLabel(preview, Qt::ElideMiddle);
+    m_previewTitle->setObjectName(QStringLiteral("filePreviewTitle"));
     m_previewTitle->setProperty("role", "faint");
-    m_previewTitle->setWordWrap(true);
     m_previewImage = new QLabel(preview);
     m_previewImage->setAlignment(Qt::AlignCenter);
     m_previewImage->setMinimumHeight(t.px(120));
@@ -124,7 +125,30 @@ FilePane::FilePane(QWidget *parent) : QWidget(parent) {
     connect(m_scanner, &DirectoryScanner::changed, this, [this]() {
         m_pathLabel->setFullText(QDir::toNativeSeparators(m_scanner->root()));
         m_pathLabel->setToolTip(m_scanner->error().isEmpty() ? m_scanner->root() : m_scanner->error());
-        if (m_list->currentIndex().isValid()) showPreview(m_selectedPath, QString());
+        if (m_selectedPath.isEmpty()) return;
+        // A poll can remove the selected file (or the folder we were browsing).
+        // Never keep a preview of something that is no longer there: clear it
+        // promptly instead of waiting for the user to click elsewhere.
+        if (!QFileInfo::exists(m_selectedPath) || !isListed(m_selectedPath)) {
+            m_selectedPath.clear();
+            const QSignalBlocker block(m_list->selectionModel());
+            m_list->setCurrentIndex(QModelIndex());
+            clearPreview();
+            return;
+        }
+        // Still listed: refresh metadata/content, and re-select the same row
+        // after the model reset if the view lost its current index.
+        if (!m_list->currentIndex().isValid()) {
+            for (int row = 0; row < m_proxy->rowCount(); ++row) {
+                const QModelIndex idx = m_proxy->index(row, 0);
+                if (idx.data(FileListModel::PathRole).toString() == m_selectedPath) {
+                    QSignalBlocker block(m_list->selectionModel());
+                    m_list->setCurrentIndex(idx);
+                    break;
+                }
+            }
+        }
+        showPreview(m_selectedPath, QString());
     });
     connect(m_list, &QListView::activated, this, &FilePane::onActivated);
     connect(m_list->selectionModel(), &QItemSelectionModel::currentChanged, this,
@@ -150,7 +174,7 @@ bool FilePane::openRemote(const QString &destination, const QStringList &sshOpti
                           const QString &remotePath) {
     const MountResult m = RemoteMount::mount(destination, sshOptions, remotePath);
     if (!m.ok) {
-        m_previewTitle->setText(tr("Remote workspace unavailable"));
+        m_previewTitle->setFullText(tr("Remote workspace unavailable"));
         m_previewImage->clear();
         m_previewImage->setVisible(false);
         m_previewText->setVisible(true);
@@ -193,10 +217,7 @@ void FilePane::navigate(const QString &path) {
     m_pathLabel->setFullText(QDir::toNativeSeparators(path));
     m_filter->clear();
     m_selectedPath.clear();
-    m_previewTitle->clear();
-    m_previewImage->clear();
-    m_previewImage->setVisible(false);
-    m_previewText->clear();
+    clearPreview();
     if (m_list->model()->rowCount() > 0) m_list->setCurrentIndex(m_list->model()->index(0, 0));
 }
 
@@ -222,7 +243,7 @@ void FilePane::onSelectionChanged(const QModelIndex &current, const QModelIndex 
     if (!current.isValid()) return;
     m_selectedPath = current.data(FileListModel::PathRole).toString();
     if (current.data(FileListModel::IsDirRole).toBool()) {
-        m_previewTitle->setText(tr("%1 — folder").arg(current.data(FileListModel::NameRole).toString()));
+        m_previewTitle->setFullText(tr("%1 — folder").arg(current.data(FileListModel::NameRole).toString()));
         m_previewImage->clear();
         m_previewImage->setVisible(false);
         m_previewText->clear();
@@ -235,7 +256,7 @@ void FilePane::showPreview(const QString &path, const QString &kindHint) {
     QFileInfo info(path);
     if (!info.exists() || info.isDir()) return;
     const QString kind = kindHint.isEmpty() ? DirectoryScanner::kindOf(info.fileName(), false) : kindHint;
-    m_previewTitle->setText(tr("%1 · %2").arg(info.fileName(), humanSize(info.size())));
+    m_previewTitle->setFullText(tr("%1 · %2").arg(info.fileName(), humanSize(info.size())));
 
     if (kind == QLatin1String("image")) {
         QPixmap pix(path);
@@ -284,6 +305,21 @@ void FilePane::showPreview(const QString &path, const QString &kindHint) {
         m_previewText->setPlainText(hex + tr("\n(binary — %1 bytes)").arg(info.size()));
         m_previewText->setLineWrapMode(QPlainTextEdit::NoWrap);
     }
+}
+
+void FilePane::clearPreview() {
+    m_previewTitle->setFullText(QString());
+    m_previewImage->clear();
+    m_previewImage->setVisible(false);
+    m_previewText->setVisible(true);
+    m_previewText->setPlainText(QString());
+}
+
+bool FilePane::isListed(const QString &path) const {
+    const QString clean = QDir::cleanPath(path);
+    for (const FileEntry &e : m_scanner->entries())
+        if (QDir::cleanPath(e.path) == clean) return true;
+    return false;
 }
 
 QString FilePane::previewText() const {

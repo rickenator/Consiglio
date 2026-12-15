@@ -249,6 +249,15 @@ protected:
             e->accept();
             return;
         }
+        // The standard keyboard context-menu shortcuts: the Menu key and
+        // Shift+F10 must open the same menu as right-click on the tab.
+        const bool contextKey = e->key() == Qt::Key_Menu
+            || (e->key() == Qt::Key_F10 && (e->modifiers() & Qt::ShiftModifier));
+        if (contextKey) {
+            if (onContextMenu) onContextMenu(mapToGlobal(QPoint(8, height())));
+            e->accept();
+            return;
+        }
         QFrame::keyPressEvent(e);
     }
 };
@@ -743,7 +752,7 @@ void MainWindow::setupStatusBar() {
     QStatusBar *bar = statusBar();
     bar->setSizeGripEnabled(false);
     m_stateDot = new ui::StatusDot(bar);
-    m_stateLabel = new QLabel(bar);
+    m_stateLabel = new ui::ElidedLabel(bar, Qt::ElideRight);
     m_stateLabel->setObjectName(QStringLiteral("statusState"));
     auto *left = new QWidget(bar);
     auto *ll = new QHBoxLayout(left);
@@ -764,8 +773,10 @@ void MainWindow::setupStatusBar() {
     }
     bar->addWidget(left, 1);
 
-    m_modelLabel = new QLabel(bar);
+    m_modelLabel = new ui::ElidedLabel(bar, Qt::ElideMiddle);
     m_modelLabel->setObjectName(QStringLiteral("statusModel"));
+    m_modelLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    m_modelLabel->setMaximumWidth(theme().px(320));
     ui::describe(m_modelLabel, tr("Model"));
     m_contextLabel = new QLabel(bar);
     m_contextLabel->setObjectName(QStringLiteral("statusContext"));
@@ -883,12 +894,12 @@ void MainWindow::updateTabChrome(Tab *tab) {
     // The dot's own label is deliberately plain: Working / Needs approval / Idle.
     QString dotText;
     if (tab->approvals > 0) dotText = tr("Needs approval");
-    else if (tab->conn == Conn::Failed) dotText = tr("Not connected");
-    else if (tab->conn == Conn::Connecting || tab->conn == Conn::Reconnecting
-             || tab->busy || tab->opening) dotText = tr("Working");
     else if (tab->error)
         dotText = tab->errorMessage.isEmpty()
             ? tr("Error") : tr("Error — %1").arg(tab->errorMessage.simplified().left(80));
+    else if (tab->conn == Conn::Failed) dotText = tr("Not connected");
+    else if (tab->conn == Conn::Connecting || tab->busy || tab->opening) dotText = tr("Working");
+    else if (tab->conn == Conn::Reconnecting) dotText = tr("Reconnecting");
     else if (tab->active && tab->noProvider) dotText = tr("No model");
     else dotText = tr("Idle");
 
@@ -1927,6 +1938,10 @@ void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QSt
     tab->opening = false;
     tab->active = true;
     tab->everOpened = true;
+    // The agent came back and the session resumed: the interrupted turn's
+    // error state is recovered, not left dangling on the dot/tooltip.
+    tab->error = false;
+    tab->errorMessage.clear();
     SessionMetrics::instance().beginSession(tab->client->sessionId());
     if (tab->chat) {
         tab->chat->hideBanner();
@@ -3652,9 +3667,10 @@ void MainWindow::updateContextDisplay(int used, int size) {
     m_contextLabel->setToolTip(tip);
     m_contextBar->setToolTip(tip);
     m_contextSpark->setToolTip(tip);
-    m_contextLabel->show();
-    m_contextBar->show();
-    m_contextSpark->setVisible(!m_contextSpark->values().isEmpty());
+    const bool showExtras = !m_compactStatus;
+    m_contextLabel->setVisible(showExtras);
+    m_contextBar->setVisible(showExtras);
+    m_contextSpark->setVisible(showExtras && !m_contextSpark->values().isEmpty());
 }
 
 void MainWindow::clearContextDisplay() {
@@ -3975,6 +3991,14 @@ void MainWindow::onAgentVersionChanged(const QString &oldVersion, const QString 
 void MainWindow::onSessionRestored(const QString &sessionId) {
     Q_UNUSED(sessionId);
     m_opening = false;
+    // Auto-reconnect restored the session after an interrupted turn: clear the
+    // previous turn's error so the status bar and tab dots agree (ready/green).
+    m_turnError = false;
+    m_turnErrorText.clear();
+    if (auto *t = activeTab()) {
+        t->error = false;
+        t->errorMessage.clear();
+    }
     setActive(true);
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
@@ -4304,7 +4328,7 @@ void MainWindow::configRestored() {
 
 // ─── UI state ─────────────────────────────────────────────────────────────
 
-QString MainWindow::stateText() const { return m_stateLabel ? m_stateLabel->text() : QString(); }
+QString MainWindow::stateText() const { return m_stateLabel ? m_stateLabel->fullText() : QString(); }
 
 void MainWindow::updateUiState() {
     if (!m_chat || !m_client) return;
@@ -4333,7 +4357,8 @@ void MainWindow::updateUiState() {
     if (connected && m_client->isRemote() && !m_busy && !m_opening)
         label += QStringLiteral(" · %1").arg(HostManager::active().displayName());
     m_stateDot->setState(dot);
-    m_stateLabel->setText(label);
+    m_stateLabel->setFullText(label);
+    if (m_rail) m_rail->setActiveDotState(dot);
 
     // Not installed is a setup step, not a crash: say so and offer the
     // installer. Only for the local host and automatic resolution (a pinned
@@ -4456,7 +4481,7 @@ void MainWindow::updateEmptyState() {
 
 void MainWindow::updateModelLabel() {
     if (m_noProvider && m_client->isReady()) {
-        m_modelLabel->setText(tr("No model"));
+        m_modelLabel->setFullText(tr("No model"));
         m_modelLabel->setToolTip(tr("Hermes isn't connected to an AI provider yet. Configure Provider… gives it one."));
         m_modelLabel->setVisible(true);
         return;
@@ -4469,7 +4494,7 @@ void MainWindow::updateModelLabel() {
         break;
     }
     if (model.isEmpty() && m_client->isReady() && !m_client->availableModels().isEmpty()) model = m_client->availableModels().first();
-    m_modelLabel->setText(model);
+    m_modelLabel->setFullText(model);
     m_modelLabel->setToolTip(model.isEmpty() ? QString() : tr("Model: %1").arg(model));
     m_modelLabel->setVisible(!model.isEmpty());
 }
@@ -4621,6 +4646,18 @@ void MainWindow::updateResponsive() {
     if (wantRail) {
         m_railAutoHidden = narrow;
         m_rail->setVisible(!narrow);
+    }
+    // At narrow widths keep the status bar readable: elide the model label
+    // more aggressively and step aside the lower-priority timing/context
+    // widgets rather than clipping text mid-character.
+    m_compactStatus = w < t.px(900);
+    if (m_modelLabel) m_modelLabel->setMaximumWidth(t.px(m_compactStatus ? 170 : 320));
+    if (m_timerLabel) m_timerLabel->setVisible(!m_compactStatus);
+    if (m_tokensLabel) m_tokensLabel->setVisible(!m_compactStatus);
+    if (m_compactStatus) {
+        if (m_contextLabel) m_contextLabel->hide();
+        if (m_contextBar) m_contextBar->hide();
+        if (m_contextSpark) m_contextSpark->hide();
     }
     // When the toolbar runs out of room, secondary pickers (reasoning, mode,
     // …) step out first, then the Commands label, then the model picker.
