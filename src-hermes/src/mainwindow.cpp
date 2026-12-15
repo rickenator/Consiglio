@@ -545,7 +545,7 @@ void MainWindow::setupActions() {
                tr("Close this session tab (asks before stopping a running response)"));
     makeAction("app:next-tab", tr("Next Tab"), "", QKeySequence(Qt::CTRL | Qt::Key_Tab),
                tr("Switch to the next session tab"));
-    makeAction("app:prev-tab", tr("Previous Tab"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab),
+    makeAction("app:prev-tab", tr("Previous Tab"), "", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab),
                tr("Switch to the previous session tab"));
     for (int i = 1; i <= 9; ++i) {
         makeAction(QStringLiteral("app:tab-%1").arg(i), tr("Tab %1").arg(i), "",
@@ -1591,11 +1591,15 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         m_forkTitle.clear();
         m_forkStay = false;
     });
-    connect(c, &AcpClient::configOptionsChanged, this, [this, alive, active]() {
-        if (alive() && active()) rebuildConfigCombos();
+    connect(c, &AcpClient::configOptionsChanged, this, [this, alive, active, c]() {
+        if (!alive()) return;
+        rememberClientConfig(c);
+        if (active()) rebuildConfigCombos();
     });
-    connect(c, &AcpClient::modesChanged, this, [this, alive, active]() {
-        if (alive() && active()) rebuildConfigCombos();
+    connect(c, &AcpClient::modesChanged, this, [this, alive, active, c]() {
+        if (!alive()) return;
+        rememberClientConfig(c);
+        if (active()) rebuildConfigCombos();
     });
     connect(c, &AcpClient::configChangeSucceeded, this, [this, alive, active](const QString &id) {
         if (!alive() || !active()) return;
@@ -1691,6 +1695,7 @@ void MainWindow::onTabReady(const std::shared_ptr<Tab> &tab) {
         // checkProviderForTab() below asks `hermes status` asynchronously.
         tab->noProvider = false;
     }
+    applyRememberedConfig(tab);
     checkProviderForTab(tab);
     if (!tab->pendingTitle.isEmpty()) {
         const QString title = tab->pendingTitle;
@@ -1882,6 +1887,7 @@ void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QSt
     if (!tab->client->isRemote()
         && (!tab->client->configOptions().isEmpty() || !tab->client->availableModels().isEmpty()))
         tab->noProvider = false;
+    applyRememberedConfig(tab);
     checkProviderForTab(tab);
     updateTabChrome(tab.get());
     persistTabs();
@@ -2188,6 +2194,49 @@ void MainWindow::rebuildCommandMenus() {
     m_hermesMenu->addAction(m_actions.value("app:check-updates"));
     m_hermesMenu->addAction(m_actions.value("app:restart"));
     updateActionStates();
+}
+
+void MainWindow::rememberClientConfig(AcpClient *client) {
+    if (!client) return;
+    if (!client->configOptions().isEmpty()) {
+        m_lastConfigOptions = client->configOptions();
+        m_lastModels = client->availableModels();
+        m_lastModelId = client->currentModelId();
+    }
+    if (!client->sessionModes().isEmpty()) {
+        m_lastSessionModes = client->sessionModes();
+        m_lastCurrentMode = client->currentModeId();
+    }
+}
+
+void MainWindow::applyRememberedConfig(const std::shared_ptr<Tab> &tab) {
+    // session/resume answers often have no configOptions/model catalogue.
+    // A resumed tab keeps every picker the same Hermes configuration offered
+    // before, filling only ids its agent did not supply so the agent's own
+    // reply still wins where it has one.
+    if (!tab || !tab->alive || !tab->client) return;
+    AcpClient *c = tab->client;
+    if (!c->isResumedSession()) return;
+    if (m_lastConfigOptions.isEmpty() && m_lastSessionModes.isEmpty()) return;
+    QList<AcpClient::ConfigOption> options = c->configOptions();
+    QSet<QString> have;
+    for (const auto &o : qAsConst(options)) have.insert(o.id);
+    bool changed = false;
+    for (const auto &o : qAsConst(m_lastConfigOptions)) {
+        if (have.contains(o.id)) continue;
+        options.append(o);
+        changed = true;
+    }
+    QList<AcpClient::SessionMode> modes = c->sessionModes();
+    if (modes.isEmpty() && !m_lastSessionModes.isEmpty()) {
+        modes = m_lastSessionModes;
+        changed = true;
+    }
+    if (!changed) return;
+    const QString mode = !c->currentModeId().isEmpty() ? c->currentModeId() : m_lastCurrentMode;
+    const QStringList models = !c->availableModels().isEmpty() ? c->availableModels() : m_lastModels;
+    const QString modelId = !c->currentModelId().isEmpty() ? c->currentModelId() : m_lastModelId;
+    c->adoptSessionConfig(options, modes, mode, models, modelId);
 }
 
 void MainWindow::rebuildConfigCombos() {
@@ -3167,6 +3216,7 @@ void MainWindow::onReady() {
     setActive(true);
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
+    if (auto t = activeTabShared()) applyRememberedConfig(t);
     rebuildConfigCombos();
     startDiscovery(false);
     checkProvider();
@@ -3561,6 +3611,7 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
     m_chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
+    if (auto t = activeTabShared()) applyRememberedConfig(t);
     rebuildConfigCombos();
     // A resume response has no model catalogue; ask hermes status before
     // concluding anything about the provider.

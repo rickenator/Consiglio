@@ -307,6 +307,7 @@ void AcpClient::abandonActiveSession() {
 bool AcpClient::newSession(const QString &cwd) {
     if (!m_connected) return false;
     m_restoreSessionId.clear();
+    m_openedExisting = false;
     abandonActiveSession();
     QJsonObject params;
     params["cwd"] = cwd;
@@ -354,6 +355,7 @@ bool AcpClient::openSession(const QString &sessionId, const QString &cwd, bool r
     m_openingSessionId = sessionId;
     m_openingNew = false;
     m_openingRestore = restoring;
+    m_openedExisting = true;
     m_sessionCwd = cwd;
     return sendRequest(m_nextReqId++, method, params, kind);
 }
@@ -490,8 +492,34 @@ bool AcpClient::dispatchPrompt(const QString &text, bool quiet) {
 QList<AcpClient::ConfigOption> AcpClient::configOptions() const { return m_configOptions; }
 QList<AcpClient::SessionMode> AcpClient::sessionModes() const { return m_modes; }
 QString AcpClient::currentModeId() const { return m_currentMode; }
+QString AcpClient::currentModelId() const { return m_currentModelId; }
 QList<AcpClient::AuthMethod> AcpClient::authMethods() const { return m_authMethods; }
 QString AcpClient::sessionCwd() const { return m_sessionCwd; }
+
+void AcpClient::adoptSessionConfig(const QList<ConfigOption> &options, const QList<SessionMode> &modes,
+                                   const QString &currentMode, const QStringList &models,
+                                   const QString &currentModelId) {
+    bool changed = false;
+    if (!options.isEmpty()) {
+        m_configOptions = options;
+        changed = true;
+    }
+    if (!modes.isEmpty()) {
+        m_modes = modes;
+        changed = true;
+        emit modesChanged();
+    }
+    if (!currentMode.isEmpty()) {
+        m_currentMode = currentMode;
+        changed = true;
+    }
+    if (!models.isEmpty()) m_models = models;
+    if (!currentModelId.isEmpty()) m_currentModelId = currentModelId;
+    if (changed) {
+        rememberSessionConfig();
+        emit configOptionsChanged();
+    }
+}
 
 bool AcpClient::setConfigOption(const QString &configId, const QString &value) {
     if (!m_sessionReady) return false;
@@ -561,6 +589,69 @@ void AcpClient::parseConfigOptions(const QJsonArray &options) {
         if (!opt.id.isEmpty()) parsed.append(opt);
     }
     m_configOptions = parsed;
+    if (!parsed.isEmpty()) rememberSessionConfig();
+    emit configOptionsChanged();
+}
+
+void AcpClient::rememberSessionConfig() {
+    // Keep the catalogue under the session it belongs to, so a reconnect for
+    // the same session can re-apply it while a different session never gets it.
+    if (m_sessionId.isEmpty()) return;
+    if (m_configOptions.isEmpty() && m_modes.isEmpty() && m_models.isEmpty()) return;
+    if (m_savedSessionId != m_sessionId) {
+        m_savedConfigOptions.clear();
+        m_savedModes.clear();
+        m_savedMode.clear();
+        m_savedModels.clear();
+        m_savedModelId.clear();
+        m_savedSessionId = m_sessionId;
+    }
+    if (!m_configOptions.isEmpty()) m_savedConfigOptions = m_configOptions;
+    if (!m_modes.isEmpty()) {
+        m_savedModes = m_modes;
+        m_savedMode = m_currentMode;
+    }
+    if (!m_models.isEmpty()) {
+        m_savedModels = m_models;
+        m_savedModelId = m_currentModelId;
+    }
+}
+
+void AcpClient::restoreSessionConfig(const QString &sessionId) {
+    if (sessionId.isEmpty() || m_savedSessionId != sessionId) return;
+    if (m_configOptions.isEmpty() && !m_savedConfigOptions.isEmpty()) {
+        m_configOptions = m_savedConfigOptions;
+        emit configOptionsChanged();
+    }
+    if (m_modes.isEmpty() && !m_savedModes.isEmpty()) {
+        m_modes = m_savedModes;
+        m_currentMode = m_savedMode;
+        emit modesChanged();
+    }
+    if (m_models.isEmpty() && !m_savedModels.isEmpty()) {
+        m_models = m_savedModels;
+        if (m_currentModelId.isEmpty()) m_currentModelId = m_savedModelId;
+    }
+}
+
+void AcpClient::synthesizeModelConfigOption() {
+    // A reply can carry the model catalogue without full configOptions
+    // (session/resume on some agents). Expose a model picker from the
+    // catalogue so the toolbar still offers one; an agent that already sent
+    // a model option is left untouched.
+    if (m_models.isEmpty()) return;
+    for (const auto &o : qAsConst(m_configOptions))
+        if (o.category == QLatin1String("model") || o.id == QLatin1String("model")) return;
+    ConfigOption opt;
+    opt.id = QStringLiteral("model");
+    opt.name = tr("Model");
+    opt.category = QStringLiteral("model");
+    opt.type = QStringLiteral("select");
+    opt.currentValue = m_currentModelId;
+    for (const QString &model : qAsConst(m_models))
+        opt.choices.append(ConfigChoice{model, model, QString(), QString()});
+    m_configOptions.append(opt);
+    rememberSessionConfig();
     emit configOptionsChanged();
 }
 
@@ -578,6 +669,7 @@ void AcpClient::parseSessionConfig(const QJsonObject &result) {
             if (!mode.id.isEmpty()) m_modes.append(mode);
         }
         m_currentMode = modes.value("currentModeId").toString();
+        if (!m_modes.isEmpty()) rememberSessionConfig();
         emit modesChanged();
     }
 }
@@ -673,6 +765,7 @@ bool AcpClient::canResumeSessions() const {
 }
 
 void AcpClient::resetSessionState() {
+    rememberSessionConfig();   // keep the picker catalogue for a reconnect resume
     if (m_promptReqId >= 0) m_pending.remove(QString::number(m_promptReqId));
     m_promptReqId = -1;
     m_sessionReady = false;
@@ -682,6 +775,7 @@ void AcpClient::resetSessionState() {
     m_openingNew = false;
     m_openingRestore = false;
     m_models.clear();
+    m_currentModelId.clear();
     const bool hadCommands = !m_commands.isEmpty();
     m_commands.clear();
     if (m_quietReqId >= 0) m_pending.remove(QString::number(m_quietReqId));
@@ -1006,12 +1100,20 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         m_openingNew = false;
         m_openingRestore = false;
         m_models.clear();
+        m_currentModelId.clear();
         const auto models = result.value("models").toObject().value("availableModels").toArray();
         for (const auto &m : models) {
             const QString modelId = m.toObject().value("modelId").toString();
             if (!modelId.isEmpty()) m_models.append(modelId);
         }
+        m_currentModelId = result.value("models").toObject().value("currentModelId").toString();
         parseSessionConfig(result);
+        // session/resume and session/load often carry no configOptions (nor,
+        // for some agents, the model catalogue). Re-apply what this client
+        // last saw for the same session so a reconnected tab keeps its pickers.
+        restoreSessionConfig(m_sessionId);
+        synthesizeModelConfigOption();
+        if (!m_configOptions.isEmpty() || !m_modes.isEmpty()) rememberSessionConfig();
         m_sessionReady = !m_sessionId.isEmpty();
         if (!m_sessionReady) {
             emit sessionFailed(tr("Hermes did not return a session id."));

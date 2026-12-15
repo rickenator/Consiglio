@@ -1380,6 +1380,121 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
         QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
     }
+
+    // #113: Ctrl+Shift+Tab arrives from X11 as Ctrl+Shift+Key_Tab (not the
+    // synthetic Backtab key). Real key events must switch to the previous tab.
+    void ctrlShiftTabSwitchesToPreviousTab() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 2));
+        QCOMPARE(w->tabCount(), 3);
+        w->activateTab(1);
+        QCOMPARE(w->activeTabIndex(), 1);
+
+        QAction *prev = w->action(QStringLiteral("app:prev-tab"));
+        QVERIFY(prev);
+        QCOMPARE(prev->shortcut(), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab));
+        const QString displayed = prev->shortcut().toString(QKeySequence::NativeText);
+        bool listed = false;
+        for (const auto &entry : w->shortcutList())
+            if (entry.first == QStringLiteral("Previous Tab") && entry.second == displayed) listed = true;
+        QVERIFY2(listed, qPrintable(displayed));
+
+        // Focus the composer and send the physical key event through Qt's
+        // shortcut dispatch (not triggering the QAction directly).
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setFocus();
+        QTest::qWait(50);
+        QTest::keyClick(input, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(w->activeTabIndex(), 0, 2000);
+        // Wraps from the first tab to the last.
+        QTest::keyClick(input, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(w->activeTabIndex(), 2, 2000);
+        // Ctrl+Tab still moves forward.
+        QTest::keyClick(input, Qt::Key_Tab, Qt::ControlModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(w->activeTabIndex(), 0, 2000);
+    }
+
+    // #114 (A): a background tab whose agent reconnects keeps its toolbar
+    // model / reasoning / permission pickers, and changing one sends the
+    // config update to that tab's client.
+    void backgroundReconnectKeepsModelPickers() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->activeTabIndex(), 1);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QCOMPARE(w->configCombo(QStringLiteral("reasoning_effort"))->currentData().toString(),
+                 QStringLiteral("medium"));
+
+        auto *proc = w->tabClient(0)->findChild<QProcess *>();
+        QVERIFY2(proc, "background agent has no child process");
+        proc->kill();
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("Reconnected — session restored")), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabStatus(0) != QStringLiteral("warn"), 10000);
+
+        w->activateTab(0);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("edit_approval_policy")) != nullptr, 5000);
+        QVERIFY(!w->noProvider());
+
+        QComboBox *combo = w->configCombo(QStringLiteral("reasoning_effort"));
+        const int high = combo->findData(QStringLiteral("high"));
+        QVERIFY(high >= 0);
+        combo->setCurrentIndex(high);
+        emit combo->activated(high);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort"))->currentData().toString(),
+                                  QStringLiteral("high"), 5000);
+        const QString sid = w->tabClient(0)->sessionId();
+        QTRY_VERIFY_WITH_TIMEOUT(!logged(QStringLiteral("session/set_config_option")).isEmpty(), 5000);
+        const QJsonObject p = logged(QStringLiteral("session/set_config_option")).last().value("params").toObject();
+        QCOMPARE(p.value("sessionId").toString(), sid);
+        QCOMPARE(p.value("configId").toString(), QStringLiteral("reasoning_effort"));
+        QCOMPARE(p.value("value").toString(), QStringLiteral("high"));
+    }
+
+    // #114 (B): resuming a session from the rail keeps the toolbar pickers,
+    // and changing one targets the resumed session's client.
+    void resumedSessionKeepsModelPickers() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_SESSIONS=many "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        const int before = w->tabCount();
+        emit w->rail()->resumeRequested(QStringLiteral("S-h1"), QStringLiteral("/tmp"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabCount(), before + 1, 5000);
+        const int idx = w->activeTabIndex();
+        QVERIFY(waitTabReady(w.data(), idx));
+        QCOMPARE(w->tabClient(idx)->sessionId(), QStringLiteral("S-h1"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("reasoning_effort")) != nullptr, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("edit_approval_policy")) != nullptr, 5000);
+        QComboBox *combo = w->configCombo(QStringLiteral("model"));
+        const int large = combo->findData(QStringLiteral("fake/large"));
+        QVERIFY(large >= 0);
+        combo->setCurrentIndex(large);
+        emit combo->activated(large);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("fake/large"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!logged(QStringLiteral("session/set_config_option")).isEmpty(), 5000);
+        const QJsonObject p = logged(QStringLiteral("session/set_config_option")).last().value("params").toObject();
+        QCOMPARE(p.value("sessionId").toString(), QStringLiteral("S-h1"));
+        QCOMPARE(p.value("configId").toString(), QStringLiteral("model"));
+        QCOMPARE(p.value("value").toString(), QStringLiteral("fake/large"));
+    }
 };
 
 QTEST_MAIN(MainWindowTest)

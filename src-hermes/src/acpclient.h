@@ -215,6 +215,15 @@ public:
     bool setConfigOption(const QString &configId, const QString &value);
     bool setMode(const QString &modeId);
     QList<AuthMethod> authMethods() const;
+    // session/resume and session/load may answer without a config catalogue
+    // (session/new is the only reply that always carries it). When a caller
+    // has a recent catalogue from the same Hermes configuration, it can hand
+    // it to this client so the resumed tab keeps its toolbar pickers.
+    void adoptSessionConfig(const QList<ConfigOption> &options, const QList<SessionMode> &modes,
+                            const QString &currentMode, const QStringList &models,
+                            const QString &currentModelId);
+    QString currentModelId() const;
+    bool isResumedSession() const { return m_openedExisting; }
 
     QString sessionId() const;
     QString sessionCwd() const;
@@ -301,6 +310,9 @@ private:
     void finishQuiet(bool ok);
     void parseSessionConfig(const QJsonObject &result);
     void parseConfigOptions(const QJsonArray &options);
+    void rememberSessionConfig();
+    void restoreSessionConfig(const QString &sessionId);
+    void synthesizeModelConfigOption();
     static QString idKey(const QJsonValue &id);
 
     QPointer<AcpTransport> m_transport;
@@ -327,7 +339,17 @@ private:
     QList<ConfigOption> m_configOptions;
     QList<SessionMode> m_modes;
     QString m_currentMode;
+    QString m_currentModelId;
+    bool m_openedExisting = false;     // last open was resume/load, not session/new
     QList<AuthMethod> m_authMethods;
+    // Last catalogue seen for the active session id, kept across an unexpected
+    // agent exit so the reconnect resume can restore the toolbar pickers.
+    QList<ConfigOption> m_savedConfigOptions;
+    QList<SessionMode> m_savedModes;
+    QString m_savedMode;
+    QStringList m_savedModels;
+    QString m_savedModelId;
+    QString m_savedSessionId;
     // Pending optimistic config changes: request id -> (configId, previous, new).
     struct ConfigChange { QString id; QString previous; QString value; bool mode = false; };
     QMap<QString, ConfigChange> m_configChanges;
