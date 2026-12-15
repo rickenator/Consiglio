@@ -540,6 +540,30 @@ private slots:
         qputenv("HERMES_BIN", m_wrapper.toUtf8());
     }
 
+    // #119: launched with --hermes <path>, the provider panel must see that
+    // executable even when it is not on PATH or in QSettings.
+    void panelReadyWhenLaunchedWithHermesPath() {
+        qunsetenv("HERMES_BIN");
+        const QByteArray savedPath = qgetenv("PATH"), savedUserHome = qgetenv("HOME");
+        qputenv("PATH", m_dir->filePath("empty-bin").toUtf8());
+        qputenv("HOME", m_dir->filePath("empty-home").toUtf8());
+        HermesCli::setRunExecutable(m_wrapper);
+        {
+            LocalProviderPanel panel;
+            QVERIFY(panel.available());
+            QVERIFY2(panel.hermesReady(), "--hermes executable was ignored");
+            auto *setup = panel.findChild<QPushButton *>(QStringLiteral("providerSetupHermes"));
+            QVERIFY(!setup || setup->isHidden());
+            auto *unavail = panel.findChild<QLabel *>(QStringLiteral("providerUnavailable"));
+            QVERIFY(!unavail || unavail->isHidden());
+            QVERIFY(panel.findChild<QPushButton *>(QStringLiteral("providerBackups"))->isEnabled());
+        }
+        HermesCli::setRunExecutable(QString());
+        qputenv("PATH", savedPath);
+        qputenv("HOME", savedUserHome);
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+    }
+
     // The environment probe also scans the LAN: a server on a host address
     // (not loopback) on one of the candidate ports is found by TCP + HTTP.
     void probeHostsFindsOpenAiServer() {

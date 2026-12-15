@@ -666,7 +666,15 @@ void ChatPane::setupUI() {
     // ── Conversation / empty state ──
     m_stack = new QStackedWidget(this);
 
-    m_stackEmptyPage = new QWidget(m_stack);
+    // The welcome/empty state scrolls so every action card stays reachable at
+    // small window sizes and larger UI scales (e.g. 720x480 at 120% zoom).
+    auto *emptyScroll = new QScrollArea(m_stack);
+    emptyScroll->setObjectName(QStringLiteral("emptyStateScroll"));
+    emptyScroll->setWidgetResizable(true);
+    emptyScroll->setFrameShape(QFrame::NoFrame);
+    emptyScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    emptyScroll->setAccessibleName(tr("Welcome"));
+    m_stackEmptyPage = new QWidget;
     m_stackEmptyPage->setObjectName("emptyState");
     auto *el = new QVBoxLayout(m_stackEmptyPage);
     el->setContentsMargins(t.px(24), t.px(24), t.px(24), t.px(24));
@@ -708,7 +716,8 @@ void ChatPane::setupUI() {
     emptyRow->addStretch(1);
     el->addLayout(emptyRow);
     el->addStretch(4);
-    m_stack->addWidget(m_stackEmptyPage);
+    emptyScroll->setWidget(m_stackEmptyPage);
+    m_stack->addWidget(emptyScroll);
 
     m_scroll = new QScrollArea(m_stack);
     m_scroll->setObjectName("conversationScroll");
@@ -1062,25 +1071,18 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
             return true;
         }
         if (key->key() == Qt::Key_Slash && !m_input->isReadOnly()) {
-            if (m_input->toPlainText().isEmpty()) {
-                // First character of an empty composer → command palette.
+            // The command palette opens only for a slash that starts the
+            // composer (an empty box, or the caret at position 0). A slash
+            // anywhere inside prose or a path ("create /home/rick/x.txt",
+            // "see http:/", "and/or") is plain text: let the editor insert it
+            // verbatim so the message sends intact.
+            const QTextCursor cursor = m_input->textCursor();
+            const bool atStart = cursor.position() == 0 && cursor.anchor() == 0;
+            if (m_input->toPlainText().isEmpty() || atStart) {
                 emit slashCommandRequested();
-                return true; // don't insert the "/" character.
+                return true; // don't insert the "/" character; the palette does.
             }
-            // Bug 014: a "/" typed inside text ("see http:/", "and/or") is a
-            // character; swallowing it left the composer unchanged. The path
-            // picker opens only for a "/" that starts a word, and it inserts
-            // the "/" itself, so cancelling the picker keeps what was typed.
-            QTextCursor cursor = m_input->textCursor();
-            const int pos = cursor.position();
-            const QString text = m_input->toPlainText();
-            const QChar before = pos > 0 ? text.at(pos - 1) : QChar();
-            if (pos > 0 && !before.isSpace() && before != QLatin1Char('('))
-                return false;
-            cursor.insertText(QStringLiteral("/"));
-            const bool relative = pos > 0 && before == QLatin1Char('.');
-            emit filePathRequested(pos + 1, relative);
-            return true;
+            return false;
         }
     }
     return QWidget::eventFilter(obj, event);

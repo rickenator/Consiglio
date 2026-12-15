@@ -594,7 +594,8 @@ QLabel#noticeText[level="warning"] { color: %warning; }
 QLabel#noticeText[level="success"] { color: %success; }
 
 /* ── Empty state ───────────────────────────────────────── */
-QWidget#emptyState { background: transparent; }
+QWidget#emptyState, QScrollArea#emptyStateScroll { background: transparent; }
+QScrollArea#emptyStateScroll { border: none; }
 QLabel#emptyTitle { font-size: %p22px; font-weight: 650; color: %text; }
 QLabel#emptySubtitle { color: %textMuted; font-size: %p14px; }
 QPushButton#emptyAction {

@@ -21,6 +21,7 @@ class QScrollArea;
 class QSpinBox;
 class QPlainTextEdit;
 class QComboBox;
+class QKeyEvent;
 class QVBoxLayout;
 class CommandHost;
 
@@ -303,6 +304,9 @@ public:
 signals:
     void applyRequested(const CommandApplyRequest &request);
     void refreshRequested();          // Info Refresh, and compress --preview
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override;
 
 private:
     void buildShell();

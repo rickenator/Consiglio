@@ -116,9 +116,13 @@ public:
     // mode only a missing hermes prompts.
     static bool shouldPrompt(const Environment &env);
     // Whether a hermes executable can be found the way Consiglio launches it:
-    // an explicit path (Settings / "use a different hermes"), the separate
-    // copy's launcher, else $HERMES_BIN, PATH and the standard folders.
+    // an explicit path (Settings / "use a different hermes" / --hermes), the
+    // separate copy's launcher, else $HERMES_BIN, PATH and the standard folders.
     static bool executableResolves(const Environment &env);
+    // The hermes this run of Consiglio was launched with (--hermes PATH),
+    // shared with HermesCli; not persisted.
+    static void setRunExecutable(const QString &path);
+    static QString runExecutable();
     // Stores the choice. Only Custom stores an executable path (one the user
     // picked); only Separate stores a folder (the one the user picked).
     static void saveChoice(Choice choice, const QString &customExecutable = QString(),

@@ -164,7 +164,6 @@ int score(const PaletteAction &a, const QStringList &terms) {
         else if (label.contains(QLatin1Char(' ') + term)) s = 80;
         else if (label.contains(term)) s = 60;
         else if (kw.contains(term) || detail.contains(term)) s = 50;
-        else if (a.group.toLower().contains(term)) s = 30;
         else if (desc.contains(term)) s = 20;
         if (s == 0) return 0;  // every term must match somewhere
         total += s;
@@ -279,6 +278,7 @@ void CommandPalette::rebuild() {
         it->setData(a.badge, BadgeRole);
         it->setData(a.enabled, EnabledRole);
         it->setData(a.description.isEmpty() ? a.label : a.label + ". " + a.description, Qt::AccessibleTextRole);
+        it->setData(a.description.isEmpty() ? a.label : a.label + ". " + a.description, Qt::ToolTipRole);
         it->setFlags(a.enabled ? (Qt::ItemIsEnabled | Qt::ItemIsSelectable) : Qt::ItemIsEnabled);
         m_model->appendRow(it);
         ++shown;

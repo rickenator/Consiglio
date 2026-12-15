@@ -25,18 +25,14 @@ void HermesCli::setExecutableOverride(const QString &path) {
 }
 
 namespace {
-QString &runExecutableRef() {
-    static QString path;
-    return path;
-}
 int g_statusCounter = 0;
 } // namespace
 
-void HermesCli::setRunExecutable(const QString &path) { runExecutableRef() = path.trimmed(); }
-QString HermesCli::runExecutable() { return runExecutableRef(); }
+void HermesCli::setRunExecutable(const QString &path) { HermesSetup::setRunExecutable(path); }
+QString HermesCli::runExecutable() { return HermesSetup::runExecutable(); }
 
 QString HermesCli::executable() {
-    if (!runExecutableRef().isEmpty()) return runExecutableRef();
+    if (!HermesSetup::runExecutable().isEmpty()) return HermesSetup::runExecutable();
     return AcpClient::resolveExecutable(HermesSetup::launchExecutable());
 }
 

@@ -158,7 +158,7 @@ blueprints = [("weekly-review", "Recurring weekly review session"), ("bug-triage
 agents = [("worker-1", "running", "summarize the log")]
 usage = {"tokens": 1204, "reset_available": True}
 forks = []
-settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off"}
+settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off", "approvals": "smart"}
 
 # What ACP advertises (the adapter's own short list, like Hermes v0.23).
 ADVERTISED = [
@@ -651,6 +651,15 @@ def slash(sid, text):
                     "Change with `/busy queue`, `/busy steer`, or `/busy interrupt`." % settings["busy"])
         settings["busy"] = arg
         return "Busy input mode set to **`%s`** (saved)." % arg
+    if name == "approvals":
+        if arg in ("", "status"):
+            return ("Approval mode: %s (persistent profile setting).\n"
+                    "Available: manual, smart, off\n"
+                    "Change with `/approvals manual|smart|off`." % settings["approvals"])
+        if arg not in ("manual", "smart", "off"):
+            return "Usage: /approvals manual|smart|off"
+        settings["approvals"] = arg
+        return "Approval mode: %s (persistent profile setting)." % arg
     if name == "autoprune":
         if arg in ("", "status"):
             return ("Auto-prune is %s (default), retention 90 days. state.db 0 MB. Usage: /autoprune on | off | later"
@@ -670,13 +679,16 @@ def config_options():
         return {"id": cid, "name": name, "description": desc, "category": category, "type": "select",
                 "currentValue": config[cid],
                 "options": [{"value": v, "name": n} for v, n in choices]}
+    model_label = os.environ.get("FAKE_ACP_MODEL_LABEL")
+    reasoning = [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]
+    if os.environ.get("FAKE_ACP_REASONING_XHIGH") == "1":
+        reasoning.append(("xhigh", "Xhigh"))
     return [
         select("edit_approval_policy", "Edits", "mode",
                [("ask", "Ask every time"), ("workspace_session", "Auto-approve in workspace"),
                 ("session", "Auto-approve everything")], "When file edits need approval"),
-        select("model", "Model", "model", [("fake/model", "Fake"), ("fake/large", "Fake Large")]),
-        select("reasoning_effort", "Reasoning", "thought_level",
-               [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]),
+        select("model", "Model", "model", [("fake/model", model_label or "Fake"), ("fake/large", "Fake Large")]),
+        select("reasoning_effort", "Reasoning", "thought_level", reasoning),
     ]
 
 

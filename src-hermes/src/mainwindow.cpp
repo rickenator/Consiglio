@@ -270,7 +270,9 @@ void MainWindow::init(const Options &options) {
                                          : tr("Consiglio · Hermes"));
     setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
     m_executable = options.executable;
-    if (!m_executable.isEmpty()) HermesCli::setRunExecutable(m_executable);
+    // Keep the run executable in sync with this window's options (empty clears
+    // any --hermes value left by a previous window in the same process).
+    HermesCli::setRunExecutable(m_executable);
     m_offerProviderSetup = options.offerProviderSetup;
 
     const QScreen *screen = QGuiApplication::primaryScreen();
@@ -703,6 +705,13 @@ void MainWindow::setupToolbar() {
     m_configAnchor = m_toolbar->addWidget(spacer);
 
     m_toolbar->addAction(m_actions.value("app:palette"));
+    if (QAction *paletteAction = m_actions.value("app:palette")) {
+        // The toolbar shows "Commands" while menus keep "Command Palette…".
+        // Put the label on the action's iconText so Qt's QToolButton re-sync
+        // (which happens whenever a theme restyle re-icons the action) keeps
+        // the same label instead of reverting to the menu text.
+        paletteAction->setIconText(tr("Commands"));
+    }
     if (auto *b = qobject_cast<QToolButton *>(m_toolbar->widgetForAction(m_actions.value("app:palette")))) {
         b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         b->setText(tr("Commands"));
@@ -2118,7 +2127,7 @@ QList<CommandCatalog::Command> MainWindow::unlistedNativeCommands(const QString 
         c.group = CommandCatalog::groupFor(n, false);
         c.icon = CommandCatalog::iconFor(n, c.group);
         if (c.group != groupId) continue;
-        c.description = tr("Not listed by this Hermes version; opens Consiglio's dialog.");
+        c.description = tr("Not listed by Hermes; Consiglio dialog.");
         out << c;
     }
     std::sort(out.begin(), out.end(), [](const CommandCatalog::Command &a, const CommandCatalog::Command &b) {
@@ -2255,8 +2264,10 @@ void MainWindow::rebuildConfigCombos() {
         auto *combo = new ui::ElidedCombo(m_toolbar);
         combo->setObjectName(QStringLiteral("toolbarCombo"));
         combo->setProperty("configId", key);
+        combo->setProperty("configCategory", category);
         combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-        combo->setMaximumWidth(t.px(category == QLatin1String("model") ? 240 : 180));
+        combo->setMaximumWidth(t.px(category == QLatin1String("model") ? 360 : 200));
+        if (category == QLatin1String("model")) combo->setMinimumWidth(t.px(220));
         combo->setFocusPolicy(Qt::TabFocus);
         combo->setCursor(Qt::PointingHandCursor);
         const QString iconName = category == QLatin1String("model") ? QStringLiteral("cpu")
@@ -2274,6 +2285,7 @@ void MainWindow::rebuildConfigCombos() {
             }
             combo->addItem(itemIcon, ui::displayChoice(c.name.isEmpty() ? c.value : c.name), c.value);
             const int i = combo->count() - 1;
+            combo->setItemData(i, c.group, Qt::UserRole + 1);
             QString itemTip = c.description;
             if (!c.group.isEmpty()) itemTip = c.group + (itemTip.isEmpty() ? QString() : QStringLiteral(" — ") + itemTip);
             if (!itemTip.isEmpty()) combo->setItemData(i, itemTip, Qt::ToolTipRole);
@@ -2281,8 +2293,26 @@ void MainWindow::rebuildConfigCombos() {
         const int idx = combo->findData(current);
         if (idx >= 0) combo->setCurrentIndex(idx);
         else if (!current.isEmpty()) { combo->insertItem(0, itemIcon, current, current); combo->setCurrentIndex(0); }
-        const QString tip = description.isEmpty() ? name : QStringLiteral("%1 — %2").arg(name, description);
-        ui::describe(combo, name, tip);
+        // The toolbar button elides long model labels; keep the full model and
+        // provider in the tooltip and accessible name, and update it whenever
+        // the selection changes.
+        auto describeCurrent = [combo, name, description]() {
+            const int i = combo->currentIndex();
+            const QString itemText = combo->currentText();
+            const QString value = combo->currentData().toString();
+            const QString group = i >= 0 ? combo->itemData(i, Qt::UserRole + 1).toString() : QString();
+            QString full = itemText;
+            if (!group.isEmpty() && !full.contains(group, Qt::CaseInsensitive))
+                full = group + QStringLiteral(" · ") + full;
+            if (!value.isEmpty() && value.contains(QLatin1Char(':')) && !full.contains(value))
+                full += QStringLiteral(" (%1)").arg(value);
+            const QString tip = description.isEmpty() ? full
+                                                      : QStringLiteral("%1 — %2").arg(full, description);
+            ui::describe(combo, QStringLiteral("%1: %2").arg(name, full), tip);
+        };
+        describeCurrent();
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [describeCurrent](int) { describeCurrent(); });
         connect(combo, QOverload<int>::of(&QComboBox::activated), this, [combo, apply](int i) {
             apply(combo->itemData(i).toString());
         });
@@ -2520,7 +2550,12 @@ void MainWindow::triggerCommand(const QString &rawName, const QString &prefill) 
     QScopedPointer<QDialog> dlg(createCommandDialog(name, prefill));
     if (auto *host = qobject_cast<CommandHostDialog *>(dlg.data())) {
         wireCommandDialog(host);
+        QWidget *focusBefore = QApplication::focusWidget();
         dlg->exec();
+        // Closing a modal command dialog (Save or Cancel/Esc) gives focus back
+        // to the window/field the user came from.
+        if (focusBefore && focusBefore->isVisible() && focusBefore->window() == this)
+            focusBefore->setFocus(Qt::OtherFocusReason);
         if (m_commandUi == host) {
             m_commandUi.clear();
             m_commandUiWait = CommandUiWait::None;
@@ -4203,7 +4238,7 @@ void MainWindow::restyle() {
 QList<QPair<QString, QString>> MainWindow::shortcutList() const {
     QList<QPair<QString, QString>> list;
     const char *order[] = {"app:new-session", "app:new-tab", "app:close-tab", "app:next-tab", "app:prev-tab", "app:stop", "app:end-session",
-                           "app:palette", "app:workspace", "app:sidebar", "app:focus-composer", "app:settings",
+                           "app:palette", "app:workspace", "app:sidebar", "app:files", "app:focus-composer", "app:settings",
                            "app:restart", "app:zoom-in", "app:zoom-out", "app:zoom-reset", "app:help",
                            "app:shortcuts", "app:quit"};
     for (const char *id : order) {
@@ -4219,7 +4254,6 @@ QList<QPair<QString, QString>> MainWindow::shortcutList() const {
     list << qMakePair(tr("Stop response (while answering)"), tr("Esc"));
     list << qMakePair(tr("Previous / next sent message"), tr("Up / Down"));
     list << qMakePair(tr("Commands (in an empty message box)"), QStringLiteral("/"));
-    list << qMakePair(tr("Insert a file path (mid-message)"), QStringLiteral("/  or  ./"));
     return list;
 }
 
