@@ -293,6 +293,16 @@ public:
         if (m_shell->saveRedact()) l += QStringLiteral(" redact");
         return l;
     }
+    CommandApplyRequest request() const override {
+        // Hermes 1.0 refuses /save over ACP ("not available on the shared
+        // gateway yet"), so Consiglio exports the transcript it already has.
+        CommandApplyRequest req = CommandHost::request();
+        req.method = CommandApply::ExportConversation;
+        req.saveFormat = m_shell ? m_shell->saveFormat() : QStringLiteral("md");
+        req.saveFilename = m_shell ? m_shell->saveFilename() : QString();
+        req.saveRedact = m_shell && m_shell->saveRedact();
+        return req;
+    }
 };
 
 // /tools [enable|disable <names…>] — report, with an optional change.

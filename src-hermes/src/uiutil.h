@@ -10,6 +10,7 @@
 
 class QAction;
 class QKeySequence;
+class QTextEdit;
 
 // Small shared UI helpers so every control gets the same treatment: themed
 // icon, tooltip that names its shortcut, accessible name.
@@ -139,5 +140,10 @@ QString displayChoice(const QString &s);
 // Allow a long identifier or path to wrap: zero-width spaces after
 // separators and every `chunk` characters of an unbroken run.
 QString softWrap(const QString &s, int chunk = 16);
+
+// Keep Hermes's single-newline line breaks when rendering Markdown in a
+// QTextEdit, and render GitHub-flavoured Markdown (bold/italic/code/lists).
+QString markdownForDisplay(const QString &md);
+void renderMarkdown(QTextEdit *edit, const QString &text);
 
 } // namespace ui

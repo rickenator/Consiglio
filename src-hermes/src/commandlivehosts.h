@@ -14,6 +14,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
+class QTextEdit;
 class QPushButton;
 class QSpinBox;
 
@@ -97,7 +98,7 @@ private:
 
     QLabel *m_status = nullptr;
 protected:
-    QPlainTextEdit *m_body = nullptr;
+    QTextEdit *m_body = nullptr;
     QListWidget *m_list = nullptr;
     QComboBox *m_action = nullptr;
     QPlainTextEdit *m_prompt = nullptr;

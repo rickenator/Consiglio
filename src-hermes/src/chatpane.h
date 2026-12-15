@@ -59,6 +59,8 @@ public:
     void resizeToFit();
 
     QString plainText() const;
+    // For Tool blocks: the captured output text (empty for other kinds).
+    QString toolOutput() const;
 
 protected:
     void resizeEvent(QResizeEvent *e) override;

@@ -31,6 +31,9 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
+#include <QGuiApplication>
+#include <QFontMetrics>
+#include <QScreen>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -129,6 +132,8 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     m_nav->setObjectName("settingsNav");
     m_nav->setFixedWidth(th().px(208));
     m_nav->setIconSize(QSize(th().px(17), th().px(17)));
+    m_nav->setTextElideMode(Qt::ElideRight);
+    m_nav->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_nav->setAccessibleName(tr("Settings sections"));
     body->addWidget(m_nav);
 
@@ -151,6 +156,7 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     for (const auto &p : pages) {
         auto *item = new QListWidgetItem(th().icon(p.icon), p.title, m_nav);
         item->setData(Qt::UserRole, QString::fromLatin1(p.id));
+        item->setToolTip(p.title);
         item->setSizeHint(QSize(0, th().px(36)));
         m_pageIds << QString::fromLatin1(p.id);
         m_pages->addWidget((this->*p.build)());
@@ -185,6 +191,44 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         connect(m_client, &AcpClient::processExited, this, &SettingsDialog::refreshAgent);
     }
     m_nav->setCurrentRow(0);
+    m_scaleAtLayout = th().scale();
+    connect(&Theme::instance(), &Theme::changed, this, &SettingsDialog::restyle);
+    restyle();
+}
+
+void SettingsDialog::restyle() {
+    if (!m_nav) return;
+    const double scale = th().scale();
+    const QFontMetrics fm(m_nav->font());
+    int widest = 0;
+    for (int i = 0; i < m_nav->count(); ++i)
+        widest = qMax(widest, fm.horizontalAdvance(m_nav->item(i)->text()));
+    m_nav->setIconSize(QSize(th().px(17), th().px(17)));
+    // Enough for the icon, the longest page name and the list margins; the
+    // column grows with the interface scale instead of clipping labels.
+    const int navWidth = qMax(th().px(208), widest + th().px(17) + th().px(56));
+    m_nav->setFixedWidth(navWidth);
+    for (int i = 0; i < m_nav->count(); ++i)
+        m_nav->item(i)->setSizeHint(QSize(0, th().px(36)));
+    for (auto *s : qAsConst(m_fontSpins)) {
+        s->setMinimumWidth(th().px(116));
+        s->adjustSize();
+    }
+    setMinimumSize(th().px(680), th().px(460));
+    if (isVisible() && !qFuzzyCompare(scale, m_scaleAtLayout)) {
+        const double ratio = scale / qMax(0.01, m_scaleAtLayout);
+        int w = qRound(width() * ratio);
+        int h = qRound(height() * ratio);
+        if (const QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
+            const QRect avail = scr->availableGeometry();
+            w = qMin(w, qRound(avail.width() * 0.92));
+            h = qMin(h, qRound(avail.height() * 0.92));
+        }
+        w = qMax(w, minimumWidth());
+        h = qMax(h, minimumHeight());
+        resize(w, h);
+    }
+    m_scaleAtLayout = scale;
 }
 
 void SettingsDialog::showPage(const QString &id) {
@@ -193,6 +237,12 @@ void SettingsDialog::showPage(const QString &id) {
 }
 
 QString SettingsDialog::currentPage() const { return m_pageIds.value(m_nav->currentRow()); }
+
+void SettingsDialog::checkForUpdates() {
+    showPage(QStringLiteral("agent"));
+    if (!m_outputCard) return;
+    runToOutput(tr("Checking for updates…"), {"update", "--check"}, 120000);
+}
 
 QWidget *SettingsDialog::page(const QString &title, const QString &subtitle, QWidget **content,
                               QVBoxLayout **layout) {
@@ -286,8 +336,10 @@ QWidget *SettingsDialog::buildAppearance() {
         s->setRange(10, 32);
         s->setSuffix(tr(" px"));
         s->setValue(value);
-        s->setFixedWidth(th().px(116));
+        s->setMinimumWidth(th().px(116));
+        s->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
         s->setAccessibleName(name);
+        m_fontSpins << s;
         return s;
     };
     m_chatPx = spin(m_fonts ? m_fonts->chatPx() : 16, tr("Conversation text size"));
@@ -478,9 +530,7 @@ QWidget *SettingsDialog::buildAgent() {
         m_cliButtons << b;
     }
     cl->addWidget(hrowBox);
-    connect(check, &QPushButton::clicked, this, [this]() {
-        runToOutput(tr("Checking for updates…"), {"update", "--check"}, 120000);
-    });
+    connect(check, &QPushButton::clicked, this, &SettingsDialog::checkForUpdates);
     connect(doctor, &QPushButton::clicked, this, [this]() { runToOutput(tr("Running hermes doctor…"), {"doctor"}); });
     connect(statusBtn, &QPushButton::clicked, this, [this]() { runToOutput(tr("hermes status"), {"status"}); });
     connect(update, &QPushButton::clicked, this, [this]() {
@@ -507,6 +557,7 @@ QWidget *SettingsDialog::buildAgent() {
     orow->addWidget(m_outputTitle, 1);
     ol->addLayout(orow);
     m_output = new QPlainTextEdit(m_outputCard);
+    m_output->setObjectName(QStringLiteral("settingsCliOutput"));
     m_output->setReadOnly(true);
     m_output->setMinimumHeight(th().px(150));
     m_output->setAccessibleName(tr("Command output"));

@@ -13,6 +13,7 @@
 #include <QListWidgetItem>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTextEdit>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QDesktopServices>
@@ -174,12 +175,11 @@ void LivePanelHost::build(CommandHostDialog &shell) {
         root->addLayout(editRow);
     }
 
-    m_body = new QPlainTextEdit(page);
+    m_body = new QTextEdit(page);
     m_body->setObjectName(QStringLiteral("commandLiveBody"));
     m_body->setReadOnly(true);
     m_body->setMinimumHeight(t.px(72));
     m_body->setPlaceholderText(CommandHostDialog::tr("Report"));
-    m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     ui::describe(m_body, CommandHostDialog::tr("Report"),
                  CommandHostDialog::tr("Output from Hermes for this command"));
     root->addWidget(m_body, 1);
@@ -497,7 +497,7 @@ void LivePanelHost::ingestReport(const QString &commandName, const QString &text
                    || commandName.startsWith(QLatin1String("rollback ")))) {
         if (m_body->isVisible() || commandName == QLatin1String("debug")
             || commandName == QLatin1String("insights") || commandName == QLatin1String("diff"))
-            m_body->setPlainText(text);
+            ui::renderMarkdown(m_body, text);
     }
     const QString seedName = (n == QLatin1String("subgoal") || commandName == QLatin1String("subgoal")
                               || commandName == QLatin1String("goal"))
@@ -534,7 +534,7 @@ void LivePanelHost::ingestReport(const QString &commandName, const QString &text
     if (m_body && (commandName == QLatin1String("memory") || commandName == QLatin1String("queue")
                    || commandName == QLatin1String("cron") || commandName == QLatin1String("snapshot")
                    || commandName == QLatin1String("suggestions") || commandName == QLatin1String("blueprint"))) {
-        if (m_body->toPlainText().trimmed().isEmpty()) m_body->setPlainText(text);
+        if (m_body->toPlainText().trimmed().isEmpty()) ui::renderMarkdown(m_body, text);
     }
     afterIngest(commandName, text);
     updateStatus();
@@ -879,7 +879,7 @@ CommandApplyRequest SkillsHost::request() const {
 
 void SkillsHost::showCliOutput(const QString &text, const QString &status) {
     if (m_body) {
-        m_body->setPlainText(text);
+        ui::renderMarkdown(m_body, text);
         m_body->setVisible(true);
     }
     if (!status.isEmpty()) setStatusText(status);
@@ -1245,7 +1245,7 @@ void InitHost::build(CommandHostDialog &shell) {
     m_shell = &shell;
     shell.buildTextPromptBody();
     shell.buildInfoBody();
-    if (auto *body = shell.findChild<QPlainTextEdit *>(QStringLiteral("commandInfoBodyText"))) {
+    if (auto *body = shell.findChild<QTextEdit *>(QStringLiteral("commandInfoBodyText"))) {
         body->setMinimumHeight(Theme::instance().px(100));
         body->setPlaceholderText(CommandHostDialog::tr(
             "The report from /init will appear here after you Save."));

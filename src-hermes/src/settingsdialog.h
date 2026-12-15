@@ -42,6 +42,9 @@ public:
     void showPage(const QString &id);   // "appearance", "session", "agent", "connection", "config", "shortcuts"
     QString currentPage() const;
     void setShortcuts(const QList<QPair<QString, QString>> &shortcuts);
+    // Open the Hermes Agent page and run `hermes update --check` (menu item,
+    // /update command and the page's own Check for Updates button).
+    void checkForUpdates();
     // Load `hermes config show` now instead of on first view (tests, screenshots).
     void loadConfiguration();
     bool configurationLoaded() const { return m_configLoaded; }
@@ -69,6 +72,8 @@ private:
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
     void refreshAgent();
+    // Re-apply px()-based widths/sizes when the interface scale changes live.
+    void restyle();
     void testConnection();
     void refreshLocalModel();
     void runLocalModelAction(const QString &action);
@@ -92,6 +97,8 @@ private:
     QSpinBox *m_chatPx = nullptr;
     QSpinBox *m_thinkingPx = nullptr;
     QSpinBox *m_toolPx = nullptr;
+    QList<QSpinBox *> m_fontSpins;
+    double m_scaleAtLayout = 1.0;
 
     // Session
     QVBoxLayout *m_sessionLayout = nullptr;

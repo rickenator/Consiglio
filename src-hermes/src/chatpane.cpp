@@ -589,6 +589,12 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
 
 QString ChatBlock::plainText() const { return m_accumulated; }
 
+QString ChatBlock::toolOutput() const {
+    if (m_kind != Tool || !m_body) return QString();
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    return body ? body->toPlainText() : QString();
+}
+
 void ChatBlock::applyFontSizes(int chatPx, int thinkingPx, int toolPx) {
     m_chatPx = chatPx;
     m_thinkingPx = thinkingPx;

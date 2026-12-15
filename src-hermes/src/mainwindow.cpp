@@ -2,6 +2,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QLocale>
+#include <QSaveFile>
 #include "appsandbox.h"
 
 #include "commanddialog.h"
@@ -168,7 +169,7 @@ public:
             if (opt.kind.startsWith(QLatin1String("reject"))) {
                 b->setProperty("role", "danger");
                 rejects << b;
-                if (!firstReject) firstReject = b;
+                if (!firstReject) { firstReject = b; m_rejectChoice = opt.optionId; }
                 ui::describe(b, b->text(), tr("Don't allow this (%1)").arg(opt.kind));
             } else {
                 if (opt.kind == QLatin1String("allow_once")) b->setProperty("role", "primary");
@@ -190,8 +191,22 @@ public:
     }
     QString choice() const { return m_choice; }
 
+    // Esc (and the window close button) must resolve the pending permission
+    // request, not just hide the dialog. Prefer the agent's own Deny option so
+    // it gets a definite "selected reject" answer and ends the turn; fall back
+    // to the protocol's "cancelled" outcome only if no reject option exists.
+    void reject() override {
+        if (!m_rejectChoice.isEmpty()) {
+            m_choice = m_rejectChoice;
+            accept();
+            return;
+        }
+        QDialog::reject();
+    }
+
 private:
     QString m_choice;
+    QString m_rejectChoice;
 };
 
 // A tab in the strip: big hit target, status dot, 15px title, >=28px close.
@@ -2585,9 +2600,10 @@ bool MainWindow::handleCommandAppLink(const CommandPlan &plan) {
     case CommandApply::OpenSettings:
         openSettings(plan.settingsPage.isEmpty() ? QStringLiteral("config") : plan.settingsPage);
         return true;
-    case CommandApply::CheckUpdates:
-        openSettings(QStringLiteral("agent"));
+    case CommandApply::CheckUpdates: {
+        if (SettingsDialog *dlg = openSettings(QStringLiteral("agent"))) dlg->checkForUpdates();
         return true;
+    }
     case CommandApply::FocusSessions: {
         QAction *sidebar = m_actions.value(QStringLiteral("app:sidebar"));
         if (sidebar && !sidebar->isChecked()) sidebar->trigger();
@@ -2703,6 +2719,16 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
         return;
     }
     // ForkSession on an agent without session/fork: the quiet /branch below.
+    if (request.method == CommandApply::ExportConversation) {
+        QString path, error;
+        if (exportConversation(request.saveFormat, request.saveFilename, request.saveRedact, &path, &error)) {
+            dialog->endApply(true);
+            showToast(tr("Conversation exported to %1").arg(QDir::toNativeSeparators(path)), 8000);
+        } else {
+            dialog->endApply(false, error.isEmpty() ? tr("Couldn't export the conversation.") : error);
+        }
+        return;
+    }
     if (request.method == CommandApply::HermesCli) {
         runCommandCli(dialog, request);
         return;
@@ -2771,6 +2797,173 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     m_pendingReseedAfter = request.reseedAfter;
     m_pendingPersistLine = request.persistLine;
     m_commandUiWait = CommandUiWait::Apply;
+}
+
+bool MainWindow::exportConversation(const QString &format, const QString &filename, bool redact,
+                                    QString *path, QString *error) const {
+    if (path) path->clear();
+    const auto fail = [error](const QString &msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    QString fmt = format.trimmed().toLower();
+    if (fmt == QLatin1String("markdown")) fmt = QStringLiteral("md");
+    if (fmt == QLatin1String("text")) fmt = QStringLiteral("txt");
+    QString ext;
+    if (fmt == QLatin1String("md")) ext = QStringLiteral("md");
+    else if (fmt == QLatin1String("json")) ext = QStringLiteral("json");
+    else if (fmt == QLatin1String("html")) ext = QStringLiteral("html");
+    else if (fmt == QLatin1String("txt")) ext = QStringLiteral("txt");
+    else return fail(tr("Unsupported export format: %1").arg(format));
+
+    auto shared = activeTabShared();
+    const ChatPane *chatPane = shared && shared->chat ? shared->chat : m_chat;
+    if (!chatPane) return fail(tr("No conversation is open to export."));
+    const QString sessionId = shared && shared->client ? shared->client->sessionId() : QString();
+    const QString title = shared ? shared->title : QString();
+    const QString workspace = shared && !shared->cwd.isEmpty() ? shared->cwd : cwd();
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const auto clean = [redact](const QString &text) {
+        return redact ? ui::maskSecrets(text) : text;
+    };
+
+    struct Entry {
+        QString role;
+        QString text;
+        QString status;
+        QString output;
+    };
+    QList<Entry> entries;
+    for (const ChatBlock *b : chatPane->blocks()) {
+        if (!b) continue;
+        Entry e;
+        switch (b->kind()) {
+            case ChatBlock::User: e.role = QStringLiteral("user"); break;
+            case ChatBlock::Agent: e.role = QStringLiteral("assistant"); break;
+            case ChatBlock::Thinking: e.role = QStringLiteral("thinking"); break;
+            case ChatBlock::Tool:
+                e.role = QStringLiteral("tool");
+                e.status = b->toolStatus();
+                e.output = clean(b->toolOutput());
+                break;
+            case ChatBlock::Notice: e.role = QStringLiteral("notice"); break;
+        }
+        e.text = clean(b->plainText());
+        if (e.text.trimmed().isEmpty() && e.output.trimmed().isEmpty() && e.role != QLatin1String("assistant"))
+            continue;
+        entries.append(e);
+    }
+
+    QString content;
+    if (fmt == QLatin1String("json")) {
+        QJsonObject root;
+        root[QStringLiteral("format")] = QStringLiteral("consiglio-conversation-v1");
+        root[QStringLiteral("sessionId")] = clean(sessionId);
+        root[QStringLiteral("title")] = clean(title);
+        root[QStringLiteral("workspace")] = clean(workspace);
+        root[QStringLiteral("exportedAt")] = stamp;
+        root[QStringLiteral("redacted")] = redact;
+        QJsonArray messages;
+        for (const Entry &e : entries) {
+            QJsonObject m;
+            m[QStringLiteral("role")] = e.role;
+            m[QStringLiteral("text")] = e.text;
+            if (e.role == QLatin1String("tool")) {
+                m[QStringLiteral("status")] = e.status;
+                m[QStringLiteral("output")] = e.output;
+            }
+            messages.append(m);
+        }
+        root[QStringLiteral("messages")] = messages;
+        content = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    } else if (fmt == QLatin1String("html")) {
+        QString h;
+        h += QStringLiteral("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>%1</title></head><body>\n")
+                 .arg(clean(title.isEmpty() ? tr("Conversation") : title).toHtmlEscaped());
+        h += QStringLiteral("<h1>%1</h1>\n").arg(tr("Conversation").toHtmlEscaped());
+        h += QStringLiteral("<p>Session: %1<br>Workspace: %2<br>Exported: %3</p>\n")
+                 .arg(clean(sessionId).toHtmlEscaped(), clean(workspace).toHtmlEscaped(), stamp.toHtmlEscaped());
+        for (const Entry &e : entries) {
+            QString label = e.role;
+            if (e.role == QLatin1String("user")) label = tr("You");
+            else if (e.role == QLatin1String("assistant")) label = tr("Hermes");
+            else if (e.role == QLatin1String("thinking")) label = tr("Thinking");
+            else if (e.role == QLatin1String("tool")) label = tr("Tool");
+            else if (e.role == QLatin1String("notice")) label = tr("Notice");
+            h += QStringLiteral("<h2>%1</h2>\n<pre style=\"white-space: pre-wrap\">%2</pre>\n")
+                     .arg(label.toHtmlEscaped(), e.text.toHtmlEscaped());
+            if (!e.output.isEmpty())
+                h += QStringLiteral("<pre style=\"white-space: pre-wrap\">%1</pre>\n").arg(e.output.toHtmlEscaped());
+        }
+        h += QStringLiteral("</body></html>\n");
+        content = h;
+    } else if (fmt == QLatin1String("txt")) {
+        QString t;
+        t += tr("Conversation") + QLatin1Char('\n');
+        if (!sessionId.isEmpty()) t += tr("Session: %1\n").arg(sessionId);
+        if (!workspace.isEmpty()) t += tr("Workspace: %1\n").arg(workspace);
+        t += tr("Exported: %1\n").arg(stamp);
+        for (const Entry &e : entries) {
+            QString label = e.role;
+            if (e.role == QLatin1String("user")) label = tr("You");
+            else if (e.role == QLatin1String("assistant")) label = tr("Hermes");
+            else if (e.role == QLatin1String("thinking")) label = tr("Thinking");
+            else if (e.role == QLatin1String("tool")) label = tr("Tool");
+            else if (e.role == QLatin1String("notice")) label = tr("Notice");
+            t += QStringLiteral("\n[%1]\n").arg(label);
+            if (!e.text.isEmpty()) t += e.text + QLatin1Char('\n');
+            if (!e.output.isEmpty()) t += e.output + QLatin1Char('\n');
+        }
+        content = t;
+    } else {
+        QString md;
+        md += QStringLiteral("# %1\n\n").arg(tr("Conversation"));
+        if (!title.isEmpty()) md += QStringLiteral("**Title:** %1\n\n").arg(clean(title));
+        if (!sessionId.isEmpty()) md += QStringLiteral("**Session:** `%1`\n\n").arg(clean(sessionId));
+        if (!workspace.isEmpty()) md += QStringLiteral("**Workspace:** `%1`\n\n").arg(clean(workspace));
+        md += QStringLiteral("**Exported:** %1\n\n").arg(stamp);
+        for (const Entry &e : entries) {
+            QString label = e.role;
+            if (e.role == QLatin1String("user")) label = tr("You");
+            else if (e.role == QLatin1String("assistant")) label = tr("Hermes");
+            else if (e.role == QLatin1String("thinking")) label = tr("Thinking");
+            else if (e.role == QLatin1String("tool")) label = tr("Tool");
+            else if (e.role == QLatin1String("notice")) label = tr("Notice");
+            md += QStringLiteral("## %1\n\n").arg(label);
+            if (!e.text.trimmed().isEmpty()) md += e.text.trimmed() + QStringLiteral("\n\n");
+            if (e.role == QLatin1String("tool") && !e.output.trimmed().isEmpty()) {
+                md += QStringLiteral("```\n") + e.output.trimmed() + QStringLiteral("\n```\n\n");
+            }
+        }
+        content = md;
+    }
+
+    QString name = filename.trimmed();
+    if (name.startsWith(QStringLiteral("~/")))
+        name = QDir::homePath() + name.mid(1);
+    if (name.isEmpty())
+        name = QStringLiteral("consiglio-conversation-%1.%2")
+                   .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")), ext);
+    else if (QFileInfo(name).suffix().isEmpty())
+        name += QLatin1Char('.') + ext;
+    QString target = QFileInfo(name).isRelative() ? QDir(workspace).filePath(name) : name;
+    target = QDir::cleanPath(target);
+    if (QFileInfo(target).isDir())
+        return fail(tr("Can't export to a folder: %1").arg(QDir::toNativeSeparators(target)));
+
+    QSaveFile file(target);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return fail(tr("Couldn't write %1: %2").arg(QDir::toNativeSeparators(target), file.errorString()));
+    const QByteArray bytes = content.toUtf8();
+    if (file.write(bytes) != bytes.size()) {
+        const QString why = file.errorString();
+        file.cancelWriting();
+        return fail(tr("Couldn't write %1: %2").arg(QDir::toNativeSeparators(target), why));
+    }
+    if (!file.commit())
+        return fail(tr("Couldn't write %1: %2").arg(QDir::toNativeSeparators(target), file.errorString()));
+    if (path) *path = QFileInfo(target).absoluteFilePath();
+    return true;
 }
 
 void MainWindow::finishCommandHostQuiet(const QString &command, const QString &output, bool ok) {
@@ -3740,7 +3933,10 @@ void MainWindow::onPaletteAction(const QString &id) {
         onPaletteAction(QStringLiteral("app:restart"));
     }
     else if (id == QLatin1String("app:configuration")) openSettings(QStringLiteral("config"));
-    else if (id == QLatin1String("app:check-updates")) openSettings(QStringLiteral("agent"));
+    else if (id == QLatin1String("app:check-updates")) {
+        SettingsDialog *dlg = openSettings(QStringLiteral("agent"));
+        if (dlg) dlg->checkForUpdates();
+    }
     else if (id == QLatin1String("app:restart") || id == QLatin1String("app:retry")) {
         if (m_busy) endTurnUi();
         m_turnError = false;

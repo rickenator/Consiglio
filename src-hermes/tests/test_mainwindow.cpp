@@ -9,22 +9,29 @@
 #include "hermessetupdialog.h"
 #include "commanddialog.h"
 #include "commandui.h"
+#include "settingsdialog.h"
 #include "theme.h"
 #include "uiutil.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFontMetrics>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QProcess>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStatusBar>
@@ -92,6 +99,7 @@ private:
     static QString liveBody(QDialog *d) {
         QString out;
         for (auto *t : d->findChildren<QPlainTextEdit *>()) out += t->toPlainText() + QLatin1Char('\n');
+        for (auto *t : d->findChildren<QTextEdit *>()) out += t->toPlainText() + QLatin1Char('\n');
         return out;
     }
     static QList<QAction *> allActions(QMenu *menu) {
@@ -1006,6 +1014,197 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("permission:selected/opt-yes-7f3")), 8000);
         QVERIFY(!tabChatText(w.data(), 0).contains(QStringLiteral("permission:selected")));
         QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(1), QStringLiteral("ok"), 8000);
+    }
+
+    // #129: at 149% interface scale the Settings dialog grows its nav column
+    // and font-size steppers instead of clipping labels and values.
+    void settingsLayoutFitsAtHighScale() {
+        const double oldScale = Theme::instance().scale();
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        SettingsDialog *dlg = w->openSettings(QStringLiteral("appearance"));
+        QVERIFY(dlg);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->isVisible(), 3000);
+        QTest::qWait(100);
+        const int widthAt100 = dlg->width();
+        auto *nav = dlg->findChild<QListWidget *>(QStringLiteral("settingsNav"));
+        QVERIFY(nav);
+        QCOMPARE(nav->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+
+        Theme::instance().setScale(1.49);
+        QTest::qWait(150);
+        QCoreApplication::processEvents();
+        QVERIFY2(dlg->width() >= widthAt100, "Settings dialog did not grow with scale");
+        QVERIFY(dlg->width() >= dlg->minimumWidth());
+        const QFontMetrics fm(nav->font());
+        for (int i = 0; i < nav->count(); ++i) {
+            const QString text = nav->item(i)->text();
+            const int need = fm.horizontalAdvance(text) + nav->iconSize().width() + Theme::instance().px(16);
+            QVERIFY2(nav->width() >= need,
+                     qPrintable(QStringLiteral("nav clipped %1: width %2 need %3")
+                                    .arg(text).arg(nav->width()).arg(need)));
+        }
+        const QList<QSpinBox *> spins = dlg->findChildren<QSpinBox *>();
+        QVERIFY(spins.size() >= 3);
+        for (QSpinBox *s : spins) {
+            if (s->suffix() != QStringLiteral(" px")) continue;
+            QVERIFY2(s->width() >= s->sizeHint().width(),
+                     qPrintable(QStringLiteral("spin %1 clipped: width %2 hint %3")
+                                    .arg(s->text()).arg(s->width()).arg(s->sizeHint().width())));
+            if (QLineEdit *le = s->findChild<QLineEdit *>())
+                QVERIFY(le->width() >= QFontMetrics(le->font()).horizontalAdvance(s->text()));
+        }
+        dlg->close();
+        Theme::instance().setScale(oldScale);
+        QTest::qWait(50);
+    }
+
+    // #132: Hermes > Check for Updates… actually runs `hermes update --check`
+    // on the Hermes Agent page instead of only opening Settings.
+    void checkForUpdatesMenuRunsHermesCheck() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QAction *a = w->action(QStringLiteral("app:check-updates"));
+        QVERIFY(a);
+        a->trigger();
+        SettingsDialog *dlg = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((dlg = [&]() -> SettingsDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                auto *s = qobject_cast<SettingsDialog *>(t);
+                if (s && s->isVisible() && s->objectName() == QLatin1String("settingsDialog"))
+                    return s;
+            }
+            return nullptr;
+        }()) != nullptr, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(dlg->currentPage(), QStringLiteral("agent"), 3000);
+        auto *out = dlg->findChild<QPlainTextEdit *>(QStringLiteral("settingsCliOutput"));
+        QVERIFY(out);
+        QTRY_VERIFY_WITH_TIMEOUT(out->toPlainText().contains(QStringLiteral("Up to date")), 10000);
+        bool sawCheck = false;
+        QFile f(m_log);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        for (const QByteArray &line : f.readAll().split('\n')) {
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            if (!o.contains(QStringLiteral("cli"))) continue;
+            QStringList args;
+            for (const auto &v : o.value(QStringLiteral("cli")).toArray()) args << v.toString();
+            if (args == QStringList({QStringLiteral("update"), QStringLiteral("--check")})) sawCheck = true;
+        }
+        QVERIFY2(sawCheck, "menu action did not run `hermes update --check`");
+        dlg->close();
+    }
+
+    // #128: one Esc on the permission dialog resolves the pending request as a
+    // denial, the turn ends promptly and the tab returns to idle.
+    void escapeOnPermissionDialogDeniesAndEndsTurn() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->runCommand(QStringLiteral("permission")));
+        QDialog *perm = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((perm = [&]() -> QDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<QDialog *>(t);
+                    d && d->isVisible() && d->objectName() == QLatin1String("permissionDialog"))
+                    return d;
+            }
+            return nullptr;
+        }()) != nullptr, 8000);
+        QVERIFY(perm->windowModality() != Qt::NonModal);
+        QTest::keyClick(perm, Qt::Key_Escape);
+        // One Esc is enough: the dialog closes, the agent receives Deny and the
+        // turn completes instead of hanging until a second Esc.
+        QTRY_VERIFY_WITH_TIMEOUT(!perm->isVisible() || perm->isHidden(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("permission:selected/opt-no")), 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->stateText().startsWith(QStringLiteral("Running")), 5000);
+        QCOMPARE(w->client()->pendingPermissions().size(), 0);
+    }
+
+    // #131: /save exports the transcript locally (Hermes 1.0 refuses /save over
+    // ACP), honors Markdown/JSON and Redact secrets, and Cancel writes nothing.
+    void saveExportsConversationLocally() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        const QString secret = QStringLiteral("sk-qa0123456789abcdefghij");
+        const QString prompt = QStringLiteral("remember the key ") + secret;
+        QVERIFY(w->runCommand(prompt));
+        QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 0).contains(QStringLiteral("echo:remember the key")), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->stateText().startsWith(QStringLiteral("Running")), 5000);
+
+        QTemporaryDir out;
+        QVERIFY(out.isValid());
+        const QString mdPath = out.filePath(QStringLiteral("transcript.md"));
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("save")));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(host);
+            w->wireCommandDialog(host);
+            host->setSaveFormat(QStringLiteral("md"));
+            host->setSaveFilename(mdPath);
+            QVERIFY(host->saveRedact());
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QVERIFY2(!host->isVisible(), qPrintable(host->errorText()));
+        }
+        QVERIFY2(QFile::exists(mdPath), "Markdown export was not written");
+        QFile mf(mdPath);
+        QVERIFY(mf.open(QIODevice::ReadOnly));
+        const QString md = QString::fromUtf8(mf.readAll());
+        mf.close();
+        QVERIFY(md.contains(prompt.split(secret).first().trimmed()));
+        QVERIFY(md.contains(QStringLiteral("## You")));
+        QVERIFY(md.contains(QStringLiteral("## Hermes")));
+        QVERIFY(md.contains(QStringLiteral("echo:remember the key")));
+        QVERIFY2(!md.contains(secret), "redacted export leaked the API key");
+        QVERIFY(md.contains(QString::fromUtf8("••••••••")));
+
+        const QString jsonPath = out.filePath(QStringLiteral("transcript.json"));
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("save")));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(host);
+            w->wireCommandDialog(host);
+            host->setSaveFormat(QStringLiteral("json"));
+            host->setSaveFilename(jsonPath);
+            if (auto *redact = host->findChild<QCheckBox *>(QStringLiteral("commandSaveRedact")))
+                redact->setChecked(false);
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QVERIFY2(!host->isVisible(), qPrintable(host->errorText()));
+        }
+        QVERIFY(QFile::exists(jsonPath));
+        QFile jf(jsonPath);
+        QVERIFY(jf.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(jf.readAll()).object();
+        jf.close();
+        QCOMPARE(root.value(QStringLiteral("format")).toString(), QStringLiteral("consiglio-conversation-v1"));
+        const QJsonArray msgs = root.value(QStringLiteral("messages")).toArray();
+        QVERIFY(!msgs.isEmpty());
+        bool sawPrompt = false;
+        for (const auto &v : msgs) {
+            const QString text = v.toObject().value(QStringLiteral("text")).toString();
+            if (text.contains(secret)) sawPrompt = true;
+        }
+        QVERIFY2(sawPrompt, "unredacted JSON export lost the transcript");
+
+        const QString cancelPath = out.filePath(QStringLiteral("cancel.md"));
+        {
+            QScopedPointer<QDialog> d(w->createCommandDialog(QStringLiteral("save")));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(host);
+            w->wireCommandDialog(host);
+            host->setSaveFilename(cancelPath);
+            QTest::mouseClick(host->cancelButton(), Qt::LeftButton);
+        }
+        QVERIFY(!QFile::exists(cancelPath));
+
+        // The dialog's request is a local export, never the gateway /save.
+        QScopedPointer<CommandHostDialog> probe(new CommandHostDialog(
+            CommandUi::planFor(QStringLiteral("save")), CommandCatalog::Command()));
+        QCOMPARE(probe->applyRequest().method, CommandApply::ExportConversation);
+        QCOMPARE(probe->applyRequest().saveFormat, QStringLiteral("md"));
     }
 
     // ── Tab UX: rename, clarity, persistence ─────────────────────────────
