@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
         const QString wrapper = fakeDir.filePath(QStringLiteral("hermes"));
         QFile f(wrapper);
         f.open(QIODevice::WriteOnly);
-        f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=0.23.3 FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_SESSIONS=many\n"
+        f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=0.23.3 FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_SESSIONS=many FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'\n"
                                "exec python3 '%1' \"$@\"\n").arg(QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
         f.close();
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -346,6 +346,20 @@ int main(int argc, char **argv) {
     if (!real) {
         runAndWait(w, QStringLiteral("demo: what's in src and how do I build it?"), 10000);
         shot(&w, "rich-turn");
+        // Multi-session tabs: a second tab with its own session and transcript.
+        runAndWait(w, QStringLiteral("/title Build walkthrough"), 10000);
+        w.newTab();
+        waitFor([&]() { return w.client()->isReady(); }, 10000);
+        waitFor([&]() { return idle(w); }, 10000);
+        runAndWait(w, QStringLiteral("/title Release notes"), 10000);
+        runAndWait(w, QStringLiteral("hello world"), 10000);
+        settle(300);
+        shot(&w, "two-tabs");
+        w.activateTab(0);
+        settle(400);
+        shot(&w, "two-tabs-switch");
+        w.activateTab(1);
+        settle(300);
         w.runCommand(QStringLiteral("slow"));
         settle(1200);
         shot(&w, "busy");

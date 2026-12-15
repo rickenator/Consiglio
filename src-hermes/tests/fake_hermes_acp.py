@@ -12,6 +12,8 @@ Environment:
   FAKE_ACP_NEW_COMMAND  name of an extra registry command to report, as if a
                     `hermes update` had just added it (tests dynamic discovery)
   FAKE_ACP_REPLY_DELAY  seconds to wait before answering a normal prompt
+  FAKE_ACP_UNIQUE_SESSIONS  1 = session ids include the process id, so several
+                    concurrent agents (session tabs) never share a session id
 
 Slash commands mimic Hermes v0.23: the registry commands are answered as plain
 prompt text without a model turn, and `/commands [page]` returns the paged
@@ -686,6 +688,8 @@ def handle_prompt(rid, sid, text):
                                                      "data": {"details": "admitted_turn_failed"}}})
         return
     current_prompt = (rid, sid, text)
+    if text.startswith("/title "):
+        update(sid, {"sessionUpdate": "session_info_update", "title": text[7:].strip()})
     if text.startswith("/"):
         reply = slash(sid, text)
         if reply is not None:
@@ -746,6 +750,14 @@ def handle_prompt(rid, sid, text):
         sys.exit(3)
     if text == "slow":
         return  # waits for session/cancel
+    if text == "slowstream":
+        # Streams over ~1s so a test can switch tabs mid-answer.
+        for part in ("part one ", "part two ", "part three ", "part four ", "part five"):
+            chunk(sid, part)
+            time.sleep(0.18)
+        end_turn(rid)
+        current_prompt = None
+        return
     if text == "drift":
         send({"jsonrpc": "2.0", "method": "hermes/somethingNew", "params": {"x": 1}})
         update(sid, {"sessionUpdate": "plan_v7", "entries": [{"weird": True}]})
@@ -792,7 +804,10 @@ def main():
             respond(rid, initialize_result())
         elif method == "session/new":
             session_counter += 1
-            sid = "S-%d" % session_counter
+            if os.environ.get("FAKE_ACP_UNIQUE_SESSIONS") == "1":
+                sid = "S-%d-%d" % (os.getpid(), session_counter)
+            else:
+                sid = "S-%d" % session_counter
             model = configured_model()
             options = config_options()
             if CONFIG_FILE:
