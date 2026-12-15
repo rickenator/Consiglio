@@ -203,6 +203,7 @@ protected:
 private:
     void setupUI();
     void updateCompactEmpty();
+    void applyEmptyLayout();
     void addBlock(ChatBlock *block);
     ChatBlock *activeBlock(ChatBlock::Kind kind);
     void closeActiveBlocks();
@@ -236,7 +237,9 @@ private:
     QGridLayout *m_emptyGrid = nullptr;
     QSpacerItem *m_emptySpacer1 = nullptr;
     QSpacerItem *m_emptySpacer2 = nullptr;
+    QList<QWidget *> m_emptyActionButtons;
     bool m_emptyCompact = false;
+    bool m_emptyNarrow = false;
     bool m_emptySpinnerWanted = false;
     bool m_emptySubtitleWanted = false;
     QList<QuickAction> m_quickActions;
@@ -247,7 +250,7 @@ private:
 
     QFrame *m_composerCard = nullptr;
     QPlainTextEdit *m_input = nullptr;
-    QLabel *m_inputPlaceholder = nullptr;   // drawn ourselves: reliable across styles/platforms
+    ui::ElidedLabel *m_inputPlaceholder = nullptr;   // drawn ourselves: reliable across styles/platforms
     void updatePlaceholder();
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;

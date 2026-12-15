@@ -2588,20 +2588,46 @@ private slots:
         QVERIFY2(!dot0->toolTip().contains(QStringLiteral("Error")), qPrintable(dot0->toolTip()));
     }
 
-    // #143: at the minimum 720x480 size (with and without the Files panel) no
-    // status/composer/preview text is clipped mid-character and nothing overflows.
+    // #143: at the documented minimum 720x480 size with the default 12 px
+    // base font (with and without the Files panel) no status/composer/preview
+    // text is clipped mid-character, the welcome heading/cards fit, and the
+    // responsive shell gives the centre column enough room.
     void minimumWindowLayoutElidesInsteadOfClipping() {
         const double oldScale = Theme::instance().scale();
         QFont baseFont = qApp->font();
-        baseFont.setPixelSize(13);
+        baseFont.setPixelSize(12);
         qApp->setFont(baseFont);
         Theme::instance().apply(qApp);
         Theme::instance().setScale(1.0);
+        // Make sure the effective base font is the default 12 px even when
+        // another test already installed the theme with a different base.
+        const int baseNow = Theme::instance().px(13);
+        if (baseNow != 12) {
+            const double target = 12.0 / qMax(1, baseNow);
+            Theme::instance().setScale(qBound(0.85, target, 1.6));
+        }
+        QCOMPARE(Theme::instance().px(13), 12);
+        QSettings().setValue(QStringLiteral("view/sidebar"), true);
         writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
                                     "FAKE_ACP_MODEL_LABEL='Custom endpoint · Qwen4-35B-A3B-ablate2way' "
                                     "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
         QScopedPointer<MainWindow> w(makeWindow());
         QVERIFY(waitDiscovered(w.data()));
+        // Use the exact welcome copy from the QA report (4 action cards) so
+        // the heading wraps and the right-hand cards are exercised.
+        const QList<ChatPane::QuickAction> welcomeActions{
+            {QStringLiteral("app:new-session"), QStringLiteral("New Session"),
+             QStringLiteral("Start fresh in project"), QStringLiteral("message-square-plus"), QString()},
+            {QStringLiteral("app:workspace"), QStringLiteral("Choose Folder"),
+             QStringLiteral("Pick where Hermes works"), QStringLiteral("folder-open"), QString()},
+            {QStringLiteral("app:settings"), QStringLiteral("Settings"),
+             QStringLiteral("Theme, model and setup"), QStringLiteral("settings"), QString()},
+            {QStringLiteral("app:palette"), QStringLiteral("Browse Commands"),
+             QStringLiteral("Every Hermes command"), QStringLiteral("command"), QString()},
+        };
+        w->chat()->setEmptyState(QStringLiteral("What should Hermes work on?"),
+                                 QStringLiteral("Type a message to start a session, or pick an action."),
+                                 welcomeActions);
         const QByteArray shotDir = qgetenv("CONSIGLIO_TEST_SHOTS");
         auto saveShot = [&](const QString &name) {
             if (!shotDir.isEmpty()) w->grab().save(QString::fromLocal8Bit(shotDir) + QLatin1Char('/') + name + QStringLiteral(".png"));
@@ -2611,6 +2637,9 @@ private slots:
         saveShot(QStringLiteral("min-720"));
         QCOMPARE(w->width(), 720);
         QCOMPARE(w->height(), 480);
+        QVERIFY(w->rail());
+        QVERIFY2(w->rail()->isVisible(), "sidebar should stay visible at 720x480 with Files closed");
+        QCOMPARE(w->rail()->width(), Theme::instance().px(268));
 
         auto fitsOrElides = [](QLabel *label, const QString &what) {
             QVERIFY2(label, qPrintable(what));
@@ -2646,17 +2675,65 @@ private slots:
         hint->setProperty("testFullText", hintElided->fullText());
         fitsOrElides(hint, QStringLiteral("composerHint"));
 
-        auto *central = w->centralWidget();
-        QVERIFY(central->width() <= w->width());
-        for (QWidget *child : central->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
-            if (!child->isVisible()) continue;
-            const QRect r(child->mapTo(central, QPoint(0, 0)), child->size());
-            QVERIFY2(r.right() <= central->width(),
-                     qPrintable(QStringLiteral("%1 overflows by %2 px")
-                                    .arg(child->objectName()).arg(r.right() - central->width())));
-        }
+        auto *placeholder = w->chat()->findChild<QLabel *>(QStringLiteral("composerPlaceholder"));
+        auto *placeholderElided = qobject_cast<ui::ElidedLabel *>(placeholder);
+        QVERIFY(placeholderElided);
+        placeholder->setProperty("testFullText", placeholderElided->fullText());
+        fitsOrElides(placeholder, QStringLiteral("composerPlaceholder"));
 
-        // Open the Files panel at the same minimum size and re-check the layout.
+        auto checkCentralChildren = [&](const QString &what) {
+            auto *central = w->centralWidget();
+            QVERIFY(central->width() <= w->width());
+            for (QWidget *child : central->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
+                if (!child->isVisible()) continue;
+                const QRect r(child->mapTo(central, QPoint(0, 0)), child->size());
+                QVERIFY2(r.right() <= central->width(),
+                         qPrintable(QStringLiteral("%1 overflows by %2 px %3")
+                                        .arg(child->objectName()).arg(r.right() - central->width()).arg(what)));
+            }
+        };
+        auto checkWelcomeGeometry = [&](bool requireAllInViewport, const QString &what) {
+            auto *emptyScroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("emptyStateScroll"));
+            QVERIFY(emptyScroll);
+            auto *title = w->chat()->findChild<QLabel *>(QStringLiteral("emptyTitle"));
+            QVERIFY(title);
+            QCOMPARE(title->text(), QStringLiteral("What should Hermes work on?"));
+            const QRect titleRect(title->mapTo(emptyScroll->viewport(), QPoint(0, 0)), title->size());
+            QVERIFY2(titleRect.left() >= 0 && titleRect.right() <= emptyScroll->viewport()->width(),
+                     qPrintable(QStringLiteral("welcome heading clipped horizontally at 720x480 %1: %2..%3 viewport %4")
+                                    .arg(what).arg(titleRect.left()).arg(titleRect.right())
+                                    .arg(emptyScroll->viewport()->width())));
+            const QRect textRect = title->fontMetrics().boundingRect(
+                QRect(0, 0, title->contentsRect().width(), 100000),
+                Qt::TextWordWrap | Qt::AlignCenter, title->text());
+            QVERIFY2(textRect.width() <= title->contentsRect().width() + 1
+                         && textRect.height() <= title->contentsRect().height() + 2,
+                     qPrintable(QStringLiteral("welcome heading text clipped %1: %2x%3 in %4x%5")
+                                    .arg(what).arg(textRect.width()).arg(textRect.height())
+                                    .arg(title->contentsRect().width()).arg(title->contentsRect().height())));
+            int visibleCards = 0;
+            for (QPushButton *card : w->chat()->findChildren<QPushButton *>(QStringLiteral("emptyAction"))) {
+                if (!card->isVisible()) continue;
+                ++visibleCards;
+                const QRect inViewport(card->mapTo(emptyScroll->viewport(), QPoint(0, 0)), card->size());
+                QVERIFY2(inViewport.left() >= 0 && inViewport.right() <= emptyScroll->viewport()->width(),
+                         qPrintable(QStringLiteral("welcome card clipped horizontally at 720x480 %1: %2 (%3..%4 vs %5)")
+                                        .arg(what).arg(card->accessibleName()).arg(inViewport.left())
+                                        .arg(inViewport.right()).arg(emptyScroll->viewport()->width())));
+                if (requireAllInViewport) {
+                    QVERIFY2(emptyScroll->viewport()->rect().contains(inViewport),
+                             qPrintable(QStringLiteral("welcome card clipped at 720x480 %1: %2")
+                                            .arg(what, card->accessibleName())));
+                }
+            }
+            QCOMPARE(visibleCards, 4);
+        };
+
+        checkCentralChildren(QStringLiteral("with Files closed"));
+        checkWelcomeGeometry(true, QStringLiteral("with Files closed"));
+
+        // Open the Files panel at the same minimum size: the rail steps aside
+        // so the centre column gets enough width for the welcome cards.
         QAction *files = w->action(QStringLiteral("app:files"));
         QVERIFY(files);
         files->trigger();
@@ -2665,45 +2742,65 @@ private slots:
         saveShot(QStringLiteral("min-720-files"));
         QCOMPARE(w->width(), 720);
         QCOMPARE(w->height(), 480);
-        for (QWidget *child : central->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
-            if (!child->isVisible()) continue;
-            const QRect r(child->mapTo(central, QPoint(0, 0)), child->size());
-            QVERIFY2(r.right() <= central->width(),
-                     qPrintable(QStringLiteral("%1 overflows by %2 px with Files open")
-                                    .arg(child->objectName()).arg(r.right() - central->width())));
-        }
+        QVERIFY2(!w->rail()->isVisible(),
+                 "sidebar should auto-hide when the Files panel opens at 720x480");
+        checkCentralChildren(QStringLiteral("with Files open"));
+        checkWelcomeGeometry(true, QStringLiteral("with Files open"));
         state->setProperty("testFullText", stateElided->fullText());
         fitsOrElides(state, QStringLiteral("statusState (Files)"));
         hint->setProperty("testFullText", hintElided->fullText());
         fitsOrElides(hint, QStringLiteral("composerHint (Files)"));
+        placeholder->setProperty("testFullText", placeholderElided->fullText());
+        fitsOrElides(placeholder, QStringLiteral("composerPlaceholder (Files)"));
         auto *previewTitle = w->filesPane()->findChild<QLabel *>(QStringLiteral("filePreviewTitle"));
         QVERIFY(previewTitle);
         QVERIFY(qobject_cast<ui::ElidedLabel *>(previewTitle));
         QVERIFY(previewTitle->contentsRect().width() <= w->filesPane()->width());
-        auto *emptyScroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("emptyStateScroll"));
-        QVERIFY(emptyScroll);
-        for (QPushButton *card : w->chat()->findChildren<QPushButton *>(QStringLiteral("emptyAction"))) {
-            if (!card->isVisible()) continue;
-            const QRect inViewport(card->mapTo(emptyScroll->viewport(), QPoint(0, 0)), card->size());
-            QVERIFY2(emptyScroll->viewport()->rect().contains(inViewport),
-                     qPrintable(QStringLiteral("welcome card clipped at 720x480 with Files open: %1")
-                                    .arg(card->accessibleName())));
-        }
         // The centre column still gets usable room and no hidden horizontal
         // overflow: the chat's own minimum width fits inside its geometry.
         QVERIFY2(w->chat()->minimumSizeHint().width() <= w->chat()->width(),
                  qPrintable(QStringLiteral("chat min width %1 > %2")
                                 .arg(w->chat()->minimumSizeHint().width()).arg(w->chat()->width())));
 
-        // Wider windows keep the un-elided status text.
+        // Even if the user explicitly keeps the sidebar visible while the
+        // Files panel is open at 720x480, nothing is hard-clipped: the welcome
+        // cards go single-column and scroll, and the heading/placeholder fit.
+        QAction *sidebar = w->action(QStringLiteral("app:sidebar"));
+        QVERIFY(sidebar);
+        QVERIFY(sidebar->isChecked());
+        sidebar->trigger();               // hide
+        QVERIFY(!sidebar->isChecked());
+        sidebar->trigger();               // explicitly show
+        QVERIFY(sidebar->isChecked());
+        QVERIFY(w->rail()->isVisible());
+        QTest::qWait(200);
+        saveShot(QStringLiteral("min-720-files-sidebar"));
+        QCOMPARE(w->width(), 720);
+        QCOMPARE(w->height(), 480);
+        checkCentralChildren(QStringLiteral("with Files + sidebar visible"));
+        checkWelcomeGeometry(false, QStringLiteral("with Files + sidebar visible"));
+        hint->setProperty("testFullText", hintElided->fullText());
+        fitsOrElides(hint, QStringLiteral("composerHint (Files+sidebar)"));
+        placeholder->setProperty("testFullText", placeholderElided->fullText());
+        fitsOrElides(placeholder, QStringLiteral("composerPlaceholder (Files+sidebar)"));
+        QVERIFY2(w->chat()->minimumSizeHint().width() <= w->chat()->width(),
+                 qPrintable(QStringLiteral("chat min width %1 > %2 with sidebar+files")
+                                .arg(w->chat()->minimumSizeHint().width()).arg(w->chat()->width())));
+
+        // Wider windows stay sane and keep the un-elided status text.
         files->trigger();
         w->resize(1280, 800);
         QTest::qWait(150);
+        checkCentralChildren(QStringLiteral("at 1280x800"));
         QVERIFY(!state->text().contains(QStringLiteral("…")));
         QCOMPARE(state->text(), stateElided->fullText());
+        saveShot(QStringLiteral("min-1280"));
         w->resize(1920, 1200);
         QTest::qWait(150);
+        checkCentralChildren(QStringLiteral("at 1920x1200"));
         QCOMPARE(state->text(), stateElided->fullText());
+        QVERIFY(w->rail()->isVisible());
+        saveShot(QStringLiteral("min-1920"));
         Theme::instance().setScale(oldScale);
     }
 
