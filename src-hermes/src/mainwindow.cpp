@@ -27,6 +27,7 @@
 
 #include <QAction>
 #include <QProcess>
+#include <QTimer>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
@@ -1671,6 +1672,15 @@ void MainWindow::onConnected() {
     updateUiState();
     rebuildPalette();
     if (!m_pendingPrompt.isEmpty() && !m_client.isReady() && !m_opening) startNewSession();
+    // Just installed: the next step is a model. Open the connect-a-model dialog
+    // by itself — it probes this computer and the LAN and fills the model list
+    // — instead of leaving the user to find the banner.
+    if (m_offerProviderSetup && !m_client.isRemote()) {
+        QTimer::singleShot(300, this, [this]() {
+            if (m_offerProviderSetup && m_conn == Conn::Connected && !m_providerDialog && !m_client.isRemote())
+                openProviderSetup();
+        });
+    }
 }
 
 void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
