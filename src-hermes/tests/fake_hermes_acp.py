@@ -272,14 +272,17 @@ def respond(rid, result):
     send({"jsonrpc": "2.0", "id": rid, "result": result})
 
 
-def remember(sid, user_text, reply):
+def remember(sid, user_text, reply, events=None):
     """Keep the exchange for /undo and (optionally) replay on resume."""
     if HAS_HISTORY:
         history.append((user_text, reply))
     if REPLAY_FILE:
         try:
+            record = {"sessionId": sid, "user": user_text, "reply": reply}
+            if events:
+                record["events"] = events
             with open(REPLAY_FILE, "a") as f:
-                f.write(json.dumps({"sessionId": sid, "user": user_text, "reply": reply}) + "\n")
+                f.write(json.dumps(record) + "\n")
         except OSError:
             pass
 
@@ -307,10 +310,16 @@ def replay_history(sid):
 
 def replay_updates(sid):
     # Replay the session like Hermes session/resume: user echoes followed by
-    # the assistant answers (split into two chunks to exercise streaming).
+    # the assistant updates in the order they happened (thoughts, tool cards,
+    # and the answer chunks). Older replay lines only carry a plain reply.
     for o in replay_history(sid):
         update(sid, {"sessionUpdate": "user_message_chunk",
                      "content": {"type": "text", "text": o.get("user", "")}})
+        events = o.get("events")
+        if events:
+            for ev in events:
+                update(sid, ev)
+            continue
         reply = o.get("reply", "")
         mid = len(reply) // 2
         if mid > 0:
@@ -773,6 +782,14 @@ def config_options():
     ]
 
 
+def agent_chunk_events(reply):
+    """Split an answer into two streamed chunk events."""
+    mid = len(reply) // 2
+    parts = [reply[:mid], reply[mid:]] if mid > 0 else [reply]
+    return [{"sessionUpdate": "agent_message_chunk",
+             "content": {"type": "text", "text": p}} for p in parts if p]
+
+
 def handle_prompt(rid, sid, text):
     global current_prompt
     if CONFIG_FILE and not configured_model():
@@ -794,31 +811,71 @@ def handle_prompt(rid, sid, text):
     if text.lower().strip() == "hello world":
         if REPLY_DELAY:
             time.sleep(REPLY_DELAY)
-        update(sid, {"sessionUpdate": "agent_thought_chunk",
-                     "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}})
         reply = "Hello, world! 👋 I'm Hermes. How can I help you today?"
-        chunk(sid, reply)
-        remember(sid, text, reply)
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         update(sid, {"sessionUpdate": "usage_update", "used": 10840, "size": 65536})
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower().startswith("think "):
+        topic = text[6:].strip()
+        reply = "echo:" + text + "@" + VERSION
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "Thinking about %s." % topic}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower() == "toolfail":
+        reply = "The read failed: no such file."
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "I should inspect /nonexistent before answering."}},
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-fail", "title": "cat /nonexistent",
+             "kind": "read", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-fail", "status": "failed",
+             "content": [{"type": "content", "content": {"type": "text",
+                          "text": "cat: /nonexistent: No such file or directory"}}]},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         end_turn(rid)
         current_prompt = None
         return
     if text.lower().startswith("demo"):
         # A richer turn for screenshots: reasoning, a tool call, markdown.
-        update(sid, {"sessionUpdate": "agent_thought_chunk",
-                     "content": {"type": "text", "text": "I should look at the repository layout first, then summarise the build steps."}})
-        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-demo", "title": "ls -la src/",
-                     "kind": "execute", "status": "in_progress"})
-        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "tc-demo", "status": "completed",
-                     "content": [{"type": "content", "content": {"type": "text",
-                                 "text": "acpclient.cpp\nchatpane.cpp\ncommandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"}}]})
         reply = ("The client lives in `src/`. To build it:\n\n"
                  "```bash\ncmake -S . -B build\ncmake --build build -j\n```\n\n"
                  "| File | Role |\n|---|---|\n| `acpclient.cpp` | ACP transport |\n"
                  "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
                  "Run the tests with **ctest** once it builds.")
-        chunk(sid, reply)
-        remember(sid, text, reply)
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text",
+                         "text": "I should look at the repository layout first, then summarise the build steps."}},
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-demo", "title": "ls -la src/",
+             "kind": "execute", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-demo", "status": "completed",
+             "content": [{"type": "content", "content": {"type": "text",
+                          "text": "acpclient.cpp\nchatpane.cpp\ncommandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"}}]},
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text",
+                         "text": "The listing confirms the main files. I'll explain how to build and run the tests."}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         update(sid, {"sessionUpdate": "usage_update", "used": 21840, "size": 65536})
         end_turn(rid)
         current_prompt = None
