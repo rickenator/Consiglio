@@ -755,7 +755,7 @@ void CommandHostDialog::buildPickerBody() {
     m_list->setAlternatingRowColors(false);
     m_list->setUniformItemSizes(false);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_list->setMinimumHeight(t.px(220));
+    m_list->setMinimumHeight(t.px(140));
     ui::describe(m_list, tr("Choices"), tr("Select an item to preview it. Nothing is changed until you Save."));
     layout->addWidget(m_list, 1);
     connect(m_list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
