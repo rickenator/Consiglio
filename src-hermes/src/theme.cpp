@@ -97,8 +97,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#262b38");
         t.borderStrong = QColor("#363c4d");
         t.text         = QColor("#e7e9ee");
-        t.textMuted    = QColor("#a0a7b6");
-        t.textFaint    = QColor("#8a93a6");
+        t.textMuted    = QColor("#b5bccb");
+        t.textFaint    = QColor("#98a1b4");
         t.accent       = QColor("#7c6cff");
         t.accentHover  = QColor("#8f82ff");
         t.accentText   = QColor("#ffffff");
@@ -123,8 +123,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#e2e5eb");
         t.borderStrong = QColor("#cdd2db");
         t.text         = QColor("#1b1f2b");
-        t.textMuted    = QColor("#4f5768");
-        t.textFaint    = QColor("#6f7789");
+        t.textMuted    = QColor("#3f4656");
+        t.textFaint    = QColor("#5b6374");
         t.accent       = QColor("#5b4bea");
         t.accentHover  = QColor("#4c3cdc");
         t.accentText   = QColor("#ffffff");
@@ -416,7 +416,7 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
 }
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus { border: 1px solid %focus; }
 QLineEdit:disabled, QPlainTextEdit:disabled { color: %textFaint; background: %surface; }
-QSpinBox, QDoubleSpinBox { padding: %p8px %p26px %p8px %p10px; }
+QSpinBox, QDoubleSpinBox { padding: %p8px %p26px %p8px %p10px; min-height: %p40px; }
 QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
     subcontrol-origin: border; width: %p26px; border: none; border-left: 1px solid %border; background: transparent;
 }

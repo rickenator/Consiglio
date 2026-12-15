@@ -259,7 +259,7 @@ static void tourDialogs(MainWindow &w, bool real) {
 
     // Settings pages.
     SettingsDialog *s = w.openSettings(QStringLiteral("appearance"));
-    s->resize(980, 680);
+    s->resize(980, 720);
     for (const char *page : {"appearance", "session", "agent", "provider", "connection", "localmodel", "config", "shortcuts"}) {
         s->showPage(QString::fromLatin1(page));
         if (QLatin1String(page) == QLatin1String("config")) {

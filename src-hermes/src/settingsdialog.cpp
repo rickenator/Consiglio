@@ -54,8 +54,8 @@ QFrame *card(QWidget *parent, QVBoxLayout **layout) {
     auto *c = new QFrame(parent);
     c->setProperty("role", "card");
     auto *l = new QVBoxLayout(c);
-    l->setContentsMargins(th().px(16), th().px(14), th().px(16), th().px(14));
-    l->setSpacing(th().px(10));
+    l->setContentsMargins(th().px(16), th().px(10), th().px(16), th().px(10));
+    l->setSpacing(th().px(6));
     *layout = l;
     return c;
 }
@@ -115,7 +115,7 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     : QDialog(parent), m_client(client), m_fonts(fonts) {
     setWindowTitle(tr("Settings"));
     setObjectName("settingsDialog");
-    resize(th().px(900), th().px(620));
+    resize(th().px(940), th().px(700));
     setMinimumSize(th().px(680), th().px(460));
 
     auto *outer = new QVBoxLayout(this);
@@ -203,8 +203,8 @@ QWidget *SettingsDialog::page(const QString &title, const QString &subtitle, QWi
     auto *w = new QWidget(scroll);
     w->setObjectName("settingsPage");
     auto *l = new QVBoxLayout(w);
-    l->setContentsMargins(th().px(28), th().px(24), th().px(28), th().px(24));
-    l->setSpacing(th().px(14));
+    l->setContentsMargins(th().px(28), th().px(14), th().px(28), th().px(14));
+    l->setSpacing(th().px(8));
     auto *t = new QLabel(title, w);
     t->setProperty("role", "title");
     l->addWidget(t);
@@ -286,7 +286,7 @@ QWidget *SettingsDialog::buildAppearance() {
         s->setRange(10, 32);
         s->setSuffix(tr(" px"));
         s->setValue(value);
-        s->setFixedWidth(th().px(96));
+        s->setFixedWidth(th().px(116));
         s->setAccessibleName(name);
         return s;
     };
