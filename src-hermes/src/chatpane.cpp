@@ -785,10 +785,11 @@ void ChatPane::setupUI() {
     m_input->document()->setDocumentMargin(0);
     m_input->installEventFilter(this); // "/" → palette or file picker; Enter → send
     m_placeholder = tr("Message Hermes…");
-    m_inputPlaceholder = new QLabel(m_placeholder, m_input->viewport());
+    m_inputPlaceholder = new ui::ElidedLabel(m_input->viewport(), Qt::ElideRight);
     m_inputPlaceholder->setObjectName("composerPlaceholder");
     m_inputPlaceholder->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_inputPlaceholder->move(0, 0);
+    m_inputPlaceholder->setFullText(m_placeholder);
     connect(m_input, &QPlainTextEdit::textChanged, this, &ChatPane::updatePlaceholder);
     m_input->viewport()->installEventFilter(this);
     m_input->setAccessibleName(tr("Message"));
@@ -888,6 +889,7 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
     for (QWidget *w : m_emptyActions->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
         w->deleteLater();
     }
+    m_emptyActionButtons.clear();
     auto *grid = new QGridLayout(m_emptyActions);
     m_emptyGrid = grid;
     grid->setContentsMargins(0, 0, 0, 0);
@@ -936,8 +938,12 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
         ui::describe(b, a.label, ui::withShortcut(a.description.isEmpty() ? a.label : a.description,
                                                   QKeySequence(a.shortcut)));
         connect(b, &QPushButton::clicked, this, [this, id = a.id]() { emit quickActionTriggered(id); });
+        m_emptyActionButtons << b;
         grid->addWidget(b, i / cols, i % cols);
     }
+    m_emptyCompact = height() > 0 && height() < t.px(380);
+    m_emptyNarrow = width() > 0 && width() < t.px(420);
+    applyEmptyLayout();
 }
 
 void ChatPane::showBanner(const QString &level, const QString &title, const QString &message,
@@ -977,7 +983,7 @@ QString ChatPane::bannerTitle() const { return isBannerVisible() ? m_bannerTitle
 void ChatPane::setComposerEnabled(bool enabled, const QString &placeholder) {
     m_composerEnabled = enabled;
     m_input->setReadOnly(!enabled);
-    m_inputPlaceholder->setText(placeholder.isEmpty() ? m_placeholder : placeholder);
+    m_inputPlaceholder->setFullText(placeholder.isEmpty() ? m_placeholder : placeholder);
     updatePlaceholder();
     m_composerCard->setProperty("enabled", enabled ? "true" : "false");
     repolish(m_composerCard);
@@ -1020,16 +1026,40 @@ void ChatPane::updateCompactEmpty() {
     // the action cards off the bottom of the scroll viewport, cutting their
     // labels mid-line; use a compact header instead.
     const bool compact = height() > 0 && height() < t.px(380);
-    if (compact == m_emptyCompact) return;
+    // When the conversation pane itself gets very narrow (e.g. the sidebar and
+    // the Files panel both open at 720×480), lay the action cards out in one
+    // column so their labels wrap/elide instead of being hard-clipped at the
+    // pane edge.
+    const bool narrow = width() > 0 && width() < t.px(420);
+    if (compact == m_emptyCompact && narrow == m_emptyNarrow) return;
     m_emptyCompact = compact;
-    m_emptyPageLayout->setContentsMargins(t.px(compact ? 8 : 24), t.px(compact ? 8 : 24),
-                                          t.px(compact ? 8 : 24), t.px(compact ? 8 : 24));
+    m_emptyNarrow = narrow;
+    applyEmptyLayout();
+}
+
+void ChatPane::applyEmptyLayout() {
+    if (!m_emptyPageLayout || !m_emptyLayout) return;
+    auto &t = theme();
+    const bool compact = m_emptyCompact;
+    const bool narrow = m_emptyNarrow;
+    m_emptyPageLayout->setContentsMargins(t.px(narrow ? 8 : 24), t.px(compact ? 8 : 24),
+                                          t.px(narrow ? 8 : 24), t.px(compact ? 8 : 24));
     m_emptyLayout->setSpacing(t.px(compact ? 4 : 10));
     m_emptyPageLayout->setStretch(0, compact ? 0 : 3);
     m_emptyPageLayout->setStretch(m_emptyPageLayout->count() - 1, compact ? 1 : 4);
     if (m_emptySpacer1) m_emptySpacer1->changeSize(0, t.px(compact ? 0 : 4), QSizePolicy::Minimum, QSizePolicy::Fixed);
     if (m_emptySpacer2) m_emptySpacer2->changeSize(0, t.px(compact ? 2 : 14), QSizePolicy::Minimum, QSizePolicy::Fixed);
-    if (m_emptyGrid) m_emptyGrid->setVerticalSpacing(t.px(compact ? 4 : 10));
+    if (m_emptyGrid) {
+        m_emptyGrid->setHorizontalSpacing(t.px(narrow ? 6 : 10));
+        m_emptyGrid->setVerticalSpacing(t.px(compact ? 4 : 10));
+        const int cols = narrow ? 1 : (m_quickActions.size() > 2 ? 2 : qMax(1, m_quickActions.size()));
+        while (QLayoutItem *item = m_emptyGrid->takeAt(0)) delete item;
+        for (int i = 0; i < m_emptyActionButtons.size(); ++i) {
+            QWidget *b = m_emptyActionButtons.at(i);
+            b->setMinimumWidth(t.px(narrow ? 84 : 140));
+            m_emptyGrid->addWidget(b, i / qMax(1, cols), i % qMax(1, cols));
+        }
+    }
     if (m_emptyLogo) m_emptyLogo->setVisible(!m_emptySpinnerWanted && !compact);
     if (m_emptySubtitle) m_emptySubtitle->setVisible(m_emptySubtitleWanted && !compact);
     m_emptyPageLayout->invalidate();

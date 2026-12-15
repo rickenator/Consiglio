@@ -4131,6 +4131,7 @@ void MainWindow::onPaletteAction(const QString &id) {
         const bool show = m_actions.value(id)->isChecked();
         m_files->setVisible(show);
         if (show) openFilesPanel();
+        updateResponsive();
     }
     else if (id == QLatin1String("app:focus-composer")) m_chat->focusComposer();
     else if (id == QLatin1String("app:zoom-in")) applyZoom(0.1);
@@ -4642,7 +4643,16 @@ void MainWindow::updateResponsive() {
     // The sidebar steps aside when the window gets narrow (the user's choice is restored
     // when the window widens again; Ctrl+B still toggles it).
     const bool wantRail = m_actions.value("app:sidebar") && m_actions.value("app:sidebar")->isChecked();
-    const bool narrow = w < t.px(760);
+    // Decide from the room the centre column will actually have, not from the
+    // window width alone: the Files panel takes space too, and the rail sizes
+    // scale with the base font and UI zoom. At the documented 720×480 minimum
+    // with the default 12 px base font, opening Files leaves ~460 px beside the
+    // rail, which is too tight for both, so the rail steps aside (as it already
+    // did at 13 px).
+    const bool filesOpen = m_files && m_files->isVisible();
+    const int filesW = filesOpen ? qMax(t.px(280), m_files->width()) : 0;
+    const int withoutRail = w - filesW;
+    const bool narrow = w < t.px(760) || withoutRail < t.px(760);
     if (wantRail) {
         m_railAutoHidden = narrow;
         m_rail->setVisible(!narrow);
