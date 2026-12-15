@@ -292,8 +292,12 @@ private slots:
         const quint16 port = closed.serverPort();
         closed.close();
         r = probe(QStringLiteral("http://127.0.0.1:%1/v1").arg(port));
-        QCOMPARE(r.error, LocalProvider::ProbeError::Refused);
-        QVERIFY(r.message.contains("Nothing is listening"));
+        // A closed loopback port answers "connection refused" on Linux, but
+        // macOS/Qt can let the probe time out instead; both mean unreachable.
+        QVERIFY2(r.error == LocalProvider::ProbeError::Refused || r.error == LocalProvider::ProbeError::Timeout,
+                 qPrintable(r.message));
+        QVERIFY2(r.message.contains("Nothing is listening") || r.message.contains("No answer"),
+                 qPrintable(r.message));
     }
 
     // ── Config safety (steering requirements 2–4) ─────────────────────────
@@ -494,7 +498,9 @@ private slots:
         panel.setUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(port));
         panel.check();
         QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 6000);
-        QVERIFY2(panel.statusText().contains("Nothing is listening"), qPrintable(panel.statusText()));
+        const QString unreachable = panel.statusText();
+        QVERIFY2(unreachable.contains("Nothing is listening") || unreachable.contains("No answer"),
+                 qPrintable(unreachable));
         QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
         panel.apply();   // even forced: nothing to apply
         FakeOpenAi server;

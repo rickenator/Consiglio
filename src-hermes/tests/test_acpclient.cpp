@@ -412,12 +412,16 @@ void AcpClientTest::stopSessionCancelsTurnAndPermission() {
     QCOMPARE(permGone.count(), 1);
     QVERIFY(!client.isBusy());
     QTRY_VERIFY_WITH_TIMEOUT(logHasMethod("session/cancel"), 5000);
-    bool sawCancelledOutcome = false;
-    for (const auto &m : agentLog()) {
-        if (m.value("result").toObject().value("outcome").toObject().value("outcome").toString() == "cancelled")
-            sawCancelledOutcome = true;
-    }
-    QVERIFY(sawCancelledOutcome);
+    auto cancelledOutcome = [this]() {
+        for (const auto &m : agentLog()) {
+            if (m.value("result").toObject().value("outcome").toObject().value("outcome").toString() == "cancelled")
+                return true;
+        }
+        return false;
+    };
+    // The cancellation reply is written right around session/cancel; wait for
+    // the fake agent to have logged it instead of racing the first read.
+    QTRY_VERIFY_WITH_TIMEOUT(cancelledOutcome(), 5000);
 }
 
 void AcpClientTest::promptErrorLeavesClientUsable() {
