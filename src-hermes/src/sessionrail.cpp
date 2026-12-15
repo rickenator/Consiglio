@@ -194,7 +194,7 @@ void SessionRail::setWorkspace(const QString &dir) {
     m_workspace = QDir::cleanPath(dir);
     const QString pretty = prettyPath(m_workspace);
     const QFontMetrics fm(m_workspaceBtn->font());
-    m_workspaceBtn->setText(fm.elidedText(pretty, Qt::ElideMiddle, Theme::instance().px(200)));
+    m_workspaceBtn->setText(fm.elidedText(pretty, Qt::ElideMiddle, Theme::instance().px(240)));
     ui::describe(m_workspaceBtn, tr("Workspace: %1").arg(pretty),
                  tr("%1\nClick to choose the folder new sessions start in").arg(m_workspace));
 }

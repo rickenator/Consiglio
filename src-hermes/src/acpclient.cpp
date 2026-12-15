@@ -881,6 +881,32 @@ void AcpClient::handleAgentRequest(const QJsonObject &msg) {
                       QStringLiteral("Method not found: %1").arg(method));
 }
 
+QString AcpClient::describeError(int code, const QString &message, const QJsonValue &data) {
+    QString details;
+    if (data.isObject()) {
+        const QJsonObject o = data.toObject();
+        details = o.value(QStringLiteral("details")).toString();
+        if (details.isEmpty()) details = o.value(QStringLiteral("message")).toString();
+    } else if (data.isString()) {
+        details = data.toString();
+    }
+    details = details.trimmed();
+    if (code == -32603) {
+        if (details == QLatin1String("admitted_turn_failed"))
+            return QObject::tr("Hermes couldn't complete this request.");
+        if (!details.isEmpty()) {
+            QString first = details.section(QLatin1Char('\n'), 0, 0).trimmed();
+            if (first.size() > 300) first = first.left(299) + QChar(0x2026);
+            return first;
+        }
+        if (message.isEmpty() || message.compare(QLatin1String("Internal error"), Qt::CaseInsensitive) == 0)
+            return QObject::tr("Hermes hit an internal error. Try again; if it keeps happening, run Doctor "
+                               "(Settings › Hermes Agent).");
+        return message;
+    }
+    return QStringLiteral("ACP error %1: %2").arg(code).arg(message);
+}
+
 void AcpClient::handleResponse(const QJsonObject &msg) {
     const QString key = idKey(msg.value("id"));
     if (!m_pending.contains(key)) return;  // stale or unknown: ignore
@@ -890,7 +916,7 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         const auto e = msg.value("error").toObject();
         const int code = e.value("code").toInt();
         const QString text = e.value("message").toString();
-        const QString message = QStringLiteral("ACP error %1: %2").arg(code).arg(text);
+        const QString message = describeError(code, text, e.value("data"));
         switch (kind) {
         case ReqKind::Initialize:
             emit errorOccurred(QStringLiteral("Hermes ACP initialize failed: %1").arg(text));

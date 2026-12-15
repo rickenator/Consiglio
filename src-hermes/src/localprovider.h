@@ -1,0 +1,84 @@
+#pragma once
+
+#include <QList>
+#include <QMap>
+#include <QObject>
+#include <QPair>
+#include <QString>
+#include <QStringList>
+#include <functional>
+
+// A model server on this machine (or the LAN) that speaks the OpenAI API:
+// Ollama, LM Studio, a llama.cpp server, vLLM, LocalAI… Hermes talks to all
+// of them through its own "custom" provider; Consiglio only finds one, proves
+// it answers GET <base>/models, and hands Hermes three settings.
+namespace LocalProvider {
+
+struct Preset {
+    QString id;        // "ollama", "lmstudio", "llamacpp", "custom"
+    QString name;
+    QString baseUrl;   // "" for custom
+    QString hint;      // how to start it
+};
+QList<Preset> presets();
+
+// "localhost:11434" → "http://localhost:11434/v1"; strips a pasted
+// "/models" or "/chat/completions" and trailing slashes. "" + error when it
+// isn't an http(s) URL.
+QString normalizeBaseUrl(const QString &input, QString *error = nullptr);
+
+enum class ProbeError { None, BadUrl, Refused, Timeout, NotFound, Unauthorized, NotOpenAi, NoModels, Http, Network };
+
+struct ProbeResult {
+    QString baseUrl;
+    QStringList models;
+    // Models the server reports as loaded right now (Ollama /api/ps). Empty
+    // when the server has no such concept. Picking one of these as the
+    // default avoids waiting for a cold model load.
+    QStringList runningModels;
+    // Context window each model is served with, when the server says
+    // (vLLM: max_model_len; llama.cpp: meta.n_ctx; Ollama /api/ps:
+    // context_length). 0 = unknown.
+    QMap<QString, qint64> contextLengths;
+    qint64 contextLength(const QString &model) const { return contextLengths.value(model, 0); }
+    // Running models first, then the rest, order otherwise preserved.
+    QStringList orderedModels() const {
+        QStringList out = runningModels;
+        for (const QString &m : models) if (!out.contains(m)) out << m;
+        return out;
+    }
+    ProbeError error = ProbeError::None;
+    int httpStatus = 0;
+    QString message;    // human, specific; "" on success
+    bool ok() const { return error == ProbeError::None; }
+};
+
+// GET <baseUrl>/models (async). `done` runs once on the context's thread.
+void probe(const QString &baseUrl, QObject *context, std::function<void(const ProbeResult &)> done,
+           int timeoutMs = 4000);
+// Probe every preset at once; results in preset order (custom omitted).
+void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 2500);
+
+// Ports local OpenAI-compatible servers commonly listen on (Ollama, LM
+// Studio, llama.cpp, vLLM, and the usual 8081/8084 ports on a LAN box).
+QList<quint16> candidatePorts();
+// IPv4 hosts on the subnets this computer is directly attached to, one /24
+// per interface at most, never this computer itself and never loopback.
+QStringList lanHosts();
+// TCP-connect each host on each port, then GET /v1/models from whatever
+// answered. `done` gets the servers that answered as OpenAI-compatible (ok)
+// or with no models loaded; nothing for a closed port or a plain web server.
+void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 500);
+// detect() on this computer plus probeHosts() on the LAN, joined (servers
+// with models first, then ones with no models; never duplicates).
+void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
+               int localTimeoutMs = 2500, int lanTimeoutMs = 500);
+
+// The settings that point Hermes at it (key, value), in write order.
+QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model);
+
+// Hermes refuses models served with a smaller window than this.
+constexpr qint64 kHermesMinContext = 64000;
+
+} // namespace LocalProvider

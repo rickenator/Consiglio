@@ -46,6 +46,9 @@ public:
         QString executable;      // "" = resolve (override setting, $HERMES_BIN, PATH)
         bool autoLaunch = true;  // connect to Hermes on construction
         bool centerOnScreen = true;
+        // Hermes was installed just before this window opened (first run):
+        // offer provider setup once connected.
+        bool offerProviderSetup = false;
     };
     explicit MainWindow(QWidget *parent = nullptr);
     MainWindow(const Options &options, QWidget *parent = nullptr);
@@ -76,6 +79,17 @@ public:
     // What a menu item does: run directly, or open the command's dialog.
     void triggerCommand(const QString &name, const QString &prefill = QString());
     SettingsDialog *openSettings(const QString &page = QString());
+    // The first-run setup dialog (Install Hermes, use another hermes, …),
+    // opened window-modal. Reconnects when it ends with a choice.
+    class HermesSetupDialog *openHermesSetup();
+    // No hermes executable resolves for the local host (shown as "Hermes
+    // isn't installed" with an Install action, not as a crash).
+    bool hermesMissing() const { return m_hermesMissing; }
+    // "Connect a local model" (window-modal); also offers Hermes's cloud setup.
+    class LocalProviderDialog *openProviderSetup();
+    // Hermes answered but has no AI provider (hermes status, an empty model
+    // list, or its own "not connected to any provider" reply).
+    bool noProvider() const { return m_noProvider; }
     // Build (but don't exec) dialogs — used by the screenshot tour.
     QDialog *createCommandDialog(const QString &name, const QString &prefill = QString());
     // Seed an already-built command dialog the same way opening it from the menu would.
@@ -221,6 +235,28 @@ private:
     bool m_opening = false;  // session/new or resume in flight
     Conn m_conn = Conn::Connecting;
     QString m_connError;
+    bool m_hermesMissing = false;
+    bool m_offerProviderSetup = false;   // just installed: suggest a provider once connected
+    QPointer<class HermesSetupDialog> m_setupDialog;
+    QPointer<class LocalProviderDialog> m_providerDialog;
+    bool m_noProvider = false;
+    bool m_awaitingTerminalSetup = false;   // a provider wizard is open in a terminal
+    QString m_terminalSetupStatus;          // exit status file of that wizard (POSIX)
+    QTimer *m_terminalSetupPoll = nullptr;
+    QString m_providerProblem;              // a failed turn's real cause, shown in a banner
+    QString m_providerProblemAction;        // "app:restart" or "app:configure-provider"
+    QTimer *m_stallTimer = nullptr;         // no output yet from the model
+    qint64 m_turnLogOffset = -1;            // size of Hermes's errors.log when the turn began
+    int m_providerCheckSeq = 0;
+    void watchTerminalSetup(const QString &statusFile);
+    void checkTerminalSetup();
+    void diagnoseTurnFailure(const QString &shown);
+    void checkEndpointDuringTurn();
+    void checkProvider();
+    void setNoProvider(bool none);
+    void providerApplied(const QString &model, const QString &baseUrl);
+    void configRestored();
+    void openCloudProviderSetup();
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;
     QString m_sessionTitle;  // last title reported by the active session

@@ -1,0 +1,117 @@
+#include <QMap>
+#pragma once
+
+#include <QDialog>
+#include <QWidget>
+
+#include "hermesconfig.h"
+#include "localprovider.h"
+
+class QButtonGroup;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPushButton;
+
+// Lists Consiglio's config.yaml backups and restores one (behind a confirm).
+class ConfigBackupsDialog : public QDialog {
+    Q_OBJECT
+public:
+    explicit ConfigBackupsDialog(QWidget *parent = nullptr);
+    void reload();
+    int count() const;
+    void select(int row);
+    // Restore the selected backup: confirm, back up the current file, copy.
+    bool restoreSelected();
+    QString statusText() const;
+
+signals:
+    void restored(const QString &backupPath);
+
+private:
+    QListWidget *m_list = nullptr;
+    QPushButton *m_restore = nullptr;
+    QLabel *m_status = nullptr;
+    QList<HermesConfig::Backup> m_backups;
+};
+
+// "Connect a local model": find an OpenAI-compatible server, prove it lists
+// models, and point Hermes at one — through HermesConfig, so the user sees
+// key/old/new and confirms, and config.yaml is backed up first.
+class LocalProviderPanel : public QWidget {
+    Q_OBJECT
+public:
+    explicit LocalProviderPanel(QWidget *parent = nullptr);
+
+    QString url() const;
+    void setUrl(const QString &url);
+    void selectPreset(const QString &id);
+    QString selectedModel() const;
+    QStringList models() const;
+    QString statusText() const;
+    QString currentText() const;
+    bool busy() const { return m_busy; }
+    // True when Consiglio can read/write Hermes config on this machine (Hermes
+    // is installed and the host is local). Probing still works without it.
+    bool available() const { return m_available; }
+    bool hermesReady() const { return m_hermesReady; }
+
+public slots:
+    void check();          // GET <url>/models
+    void detect();         // probe every preset
+    void apply();          // write via HermesConfig
+    void refreshCurrent(); // what Hermes uses now
+    void openBackups();
+
+signals:
+    void applied(const QString &model, const QString &baseUrl);
+    void restored();
+    void setupRequested();
+
+protected:
+    void showEvent(QShowEvent *e) override;
+
+private:
+    void setStatus(const QString &text, const QString &role);
+    void setBusy(bool busy);
+    void updateButtons();
+
+    QButtonGroup *m_presets = nullptr;
+    QLineEdit *m_url = nullptr;
+    QLabel *m_hint = nullptr;
+    QPushButton *m_check = nullptr;
+    QPushButton *m_detect = nullptr;
+    QComboBox *m_model = nullptr;
+    QPushButton *m_apply = nullptr;
+    QPushButton *m_backups = nullptr;
+    QLabel *m_status = nullptr;
+    QLabel *m_contextWarning = nullptr;
+    QMap<QString, qint64> m_contexts;
+    void updateContextWarning();
+    QLabel *m_current = nullptr;
+    QLabel *m_unavailable = nullptr;
+    QPushButton *m_setup = nullptr;
+    QString m_checkedUrl;
+    bool m_busy = false;
+    bool m_available = true;
+    bool m_hermesReady = true;
+    bool m_currentLoaded = false;
+    bool m_autoDetected = false;
+};
+
+class LocalProviderDialog : public QDialog {
+    Q_OBJECT
+public:
+    explicit LocalProviderDialog(QWidget *parent = nullptr);
+    LocalProviderPanel *panel() const { return m_panel; }
+
+signals:
+    void applied(const QString &model, const QString &baseUrl);
+    void restored();
+    void cloudSetupRequested();
+    void setupRequested();
+
+private:
+    LocalProviderPanel *m_panel;
+};

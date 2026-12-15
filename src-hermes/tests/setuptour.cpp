@@ -77,5 +77,20 @@ int main(int argc, char **argv) {
         dlg.selectOption(HermesSetupDialog::Option::InstallIntoExistingData);
         shot(dlg, pre + "04-data-only-consent.png");
     }
+    {   // Existing Hermes with API keys and a provider: the dialog names them
+        // (never their values) and asks before including them in a new copy.
+        const QString h2 = root.filePath("home-keys");
+        write(h2 + "/.hermes/config.yaml",
+              "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet-4.5\n"
+              "  base_url: https://openrouter.ai/api/v1\n");
+        write(h2 + "/.hermes/.env", "OPENROUTER_API_KEY=placeholder\nANTHROPIC_API_KEY=placeholder\n");
+        write(h2 + "/.local/bin/hermes", "#!/bin/sh\necho 'Hermes Agent v1.0.4'\n", true);
+        HermesSetup::Environment e2;
+        e2.home = h2;
+        HermesSetupDialog dlg(e2, HermesSetup::detect(e2));
+        shot(dlg, pre + "05-existing-keys.png");
+        dlg.selectOption(HermesSetupDialog::Option::InstallSeparate);
+        shot(dlg, pre + "06-existing-separate-include.png");
+    }
     return 0;
 }

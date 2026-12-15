@@ -12,7 +12,7 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Test)
+find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Network Test)
 
 # ─── ACP backend + command catalog (no widgets; shared by app and tests) ───
 add_library(HermesAcp STATIC
@@ -37,7 +37,7 @@ add_library(HermesAcp STATIC
 )
 target_include_directories(HermesAcp PUBLIC src)
 target_compile_definitions(HermesAcp PUBLIC CONSIGLIO_HERMES_VERSION="${PROJECT_VERSION}")
-target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql)
+target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql Qt5::Network)
 
 # ─── UI library (everything but main(); linked by the app, GUI tests and the
 #     screenshot tour) ─────────────────────────────────────────────────────
@@ -62,6 +62,12 @@ add_library(HermesUi STATIC
     src/commandlivehosts.h
     src/hermescli.cpp
     src/hermescli.h
+    src/hermesconfig.cpp
+    src/hermesconfig.h
+    src/localprovider.cpp
+    src/localprovider.h
+    src/localproviderpanel.cpp
+    src/localproviderpanel.h
     src/settingsdialog.cpp
     src/settingsdialog.h
     src/sessionrail.cpp
@@ -84,9 +90,11 @@ add_library(HermesUi STATIC
     src/mainwindow.h
     src/hermessetupdialog.cpp
     src/hermessetupdialog.h
+    src/installprocess.cpp
+    src/installprocess.h
 )
 target_include_directories(HermesUi PUBLIC src)
-target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg HermesAcp)
+target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg Qt5::Network HermesAcp)
 
 # ─── Main application ──────────────────────────────────────────────────────
 set(APP_PLATFORM_SOURCES)
@@ -171,6 +179,12 @@ add_executable(test_hermessetup tests/test_hermessetup.cpp)
 target_link_libraries(test_hermessetup PRIVATE Qt5::Test HermesUi)
 add_test(NAME HermesSetupTests COMMAND test_hermessetup)
 set_tests_properties(HermesSetupTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_localprovider tests/test_localprovider.cpp)
+target_link_libraries(test_localprovider PRIVATE Qt5::Test Qt5::Network HermesUi)
+target_compile_definitions(test_localprovider PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+add_test(NAME LocalProviderTests COMMAND test_localprovider)
+set_tests_properties(LocalProviderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_sessioncatalog tests/test_sessioncatalog.cpp)
 target_link_libraries(test_sessioncatalog PRIVATE Qt5::Test Qt5::Sql HermesAcp)

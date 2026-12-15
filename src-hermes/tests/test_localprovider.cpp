@@ -1,0 +1,589 @@
+// Local model provider + the config-safety layer (HermesConfig):
+//   - probing an OpenAI-compatible server (a QTcpServer stand-in),
+//   - every Hermes config write: confirm (key/old/new) → backup → write,
+//   - Cancel writes nothing, a backup exists after a write, rollback
+//     restores byte-identical files.
+// Hermes is tests/fake_hermes_acp.py in FAKE_ACP_CONFIG_FILE mode, which
+// keeps config in $HERMES_HOME/config.yaml and answers `hermes config
+// get/set/path` and `hermes status`.
+
+#include <QComboBox>
+#include <QCryptographicHash>
+#include <QDirIterator>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QSettings>
+#include <QTcpServer>
+#include <QHostAddress>
+#include <QNetworkInterface>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "hermesconfig.h"
+#include "hermescli.h"
+#include "localprovider.h"
+#include "localproviderpanel.h"
+
+#ifndef FAKE_ACP_SCRIPT
+#error "FAKE_ACP_SCRIPT must point at tests/fake_hermes_acp.py"
+#endif
+
+// A tiny OpenAI-compatible server. `mode` decides how GET /v1/models answers.
+class FakeOpenAi : public QObject {
+public:
+    QString mode = QStringLiteral("ok");   // ok, 401, html, empty, hang
+    QStringList models{QStringLiteral("qwen-test"), QStringLiteral("llama-mini")};
+    QStringList runningModels;   // answered on /api/ps (Ollama's loaded list)
+    int maxModelLen = 65536;
+    QStringList paths;
+    explicit FakeOpenAi(quint16 port = 0, QObject *parent = nullptr) : QObject(parent) {
+        connect(&m_server, &QTcpServer::newConnection, this, [this]() {
+            while (QTcpSocket *s = m_server.nextPendingConnection()) {
+                connect(s, &QTcpSocket::readyRead, s, [this, s]() { answer(s); });
+                connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+        m_server.listen(QHostAddress::AnyIPv4, port);
+    }
+    bool listening() const { return m_server.isListening(); }
+    quint16 port() const { return m_server.serverPort(); }
+    QString base(const QString &path = QStringLiteral("/v1")) const {
+        return QStringLiteral("http://127.0.0.1:%1%2").arg(port()).arg(path);
+    }
+
+private:
+    QTcpServer m_server;
+    void answer(QTcpSocket *s) {
+        const QByteArray req = s->readAll();
+        const QString path = QString::fromLatin1(req.split(' ').value(1));
+        paths << path;
+        if (mode == QLatin1String("hang")) return;
+        QByteArray status = "200 OK", body;
+        if (path == QLatin1String("/api/ps")) {
+            QStringList items;
+            for (const QString &m : runningModels)
+                items << QStringLiteral("{\"name\":\"%1\",\"model\":\"%1\",\"context_length\":%2}").arg(m).arg(maxModelLen);
+            body = QStringLiteral("{\"models\":[%1]}").arg(items.join(',')).toUtf8();
+        } else if (path != QLatin1String("/v1/models")) {
+            status = "404 Not Found";
+            body = "not found";
+        } else if (mode == QLatin1String("401")) {
+            status = "401 Unauthorized";
+            body = "{\"error\":\"key\"}";
+        } else if (mode == QLatin1String("html")) {
+            body = "<html>hello</html>";
+        } else if (mode == QLatin1String("vllm")) {
+            // vLLM's exact /v1/models shape (owned_by, root, max_model_len).
+            QStringList items;
+            for (const QString &m : models)
+                items << QStringLiteral("{\"id\":\"%1\",\"object\":\"model\",\"created\":1797277696,\"owned_by\":\"vllm\","
+                                        "\"root\":\"/models/%1\",\"parent\":null,\"max_model_len\":%2,\"permission\":[{\"id\":\"modelperm-x\","
+                                        "\"object\":\"model_permission\",\"allow_sampling\":true}]}").arg(m).arg(maxModelLen);
+            body = QStringLiteral("{\"object\":\"list\",\"data\":[%1]}").arg(items.join(',')).toUtf8();
+        } else {
+            QStringList items;
+            if (mode != QLatin1String("empty"))
+                for (const QString &m : models) items << QStringLiteral("{\"id\":\"%1\",\"object\":\"model\"}").arg(m);
+            body = QStringLiteral("{\"object\":\"list\",\"data\":[%1]}").arg(items.join(',')).toUtf8();
+        }
+        s->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                 + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        s->disconnectFromHost();
+    }
+};
+
+class LocalProviderTest : public QObject {
+    Q_OBJECT
+
+    QScopedPointer<QTemporaryDir> m_dir;
+    QString m_home;      // HERMES_HOME
+    QString m_wrapper;
+    QByteArray m_savedHome, m_savedBin;
+
+    QString cfg() const { return m_home + "/config.yaml"; }
+    static QByteArray bytes(const QString &path) {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    static void write(const QString &path, const QByteArray &data) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(data);
+    }
+    // Every file under HERMES_HOME with its hash.
+    QMap<QString, QByteArray> snapshot() const {
+        QMap<QString, QByteArray> out;
+        QDirIterator it(m_home, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            out.insert(QDir(m_home).relativeFilePath(p), QCryptographicHash::hash(bytes(p), QCryptographicHash::Sha256));
+        }
+        return out;
+    }
+    // A user's config: comments, odd spacing, non-ASCII, no trailing newline.
+    static QByteArray userConfig() {
+        return QByteArray("# CANARY-7f3a do not remove\nmodel.provider:   openrouter\nmodel.default: anthropic/claude-sonnet-4.5\n"
+                          "model.base_url: https://openrouter.ai/api/v1\ndisplay.personality: caffè ☕");
+    }
+    HermesConfig::Result applyWait(const QList<QPair<QString, QString>> &wanted) {
+        HermesConfig::Result out;
+        bool done = false;
+        QWidget host;
+        HermesConfig::apply(wanted, &host, [&](const HermesConfig::Result &r) { out = r; done = true; });
+        if (!QTest::qWaitFor([&]() { return done; }, 20000)) qWarning() << "apply timed out";
+        return out;
+    }
+
+private slots:
+    void initTestCase() {
+        QStandardPaths::setTestModeEnabled(true);
+        QCoreApplication::setOrganizationName("ConsiglioTest");
+        QCoreApplication::setApplicationName("localprovider-test");
+        if (QStandardPaths::findExecutable("python3").isEmpty()) QSKIP("python3 needed for the fake hermes");
+#if defined(Q_OS_WIN)
+        QSKIP("the fake hermes is a POSIX shell wrapper");
+#endif
+        m_savedHome = qgetenv("HERMES_HOME");
+        m_savedBin = qgetenv("HERMES_BIN");
+    }
+    void cleanupTestCase() {
+        if (m_savedHome.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", m_savedHome);
+        if (m_savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", m_savedBin);
+    }
+    void init() {
+        QSettings().clear();
+        m_dir.reset(new QTemporaryDir());
+        m_home = m_dir->filePath("hermes-home");
+        QDir().mkpath(m_home);
+        m_wrapper = m_dir->filePath("hermes");
+        write(m_wrapper, QStringLiteral("#!/bin/sh\nexport FAKE_ACP_CONFIG_FILE=1\nexec python3 '%1' \"$@\"\n")
+                             .arg(QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
+        QFile(m_wrapper).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        qputenv("HERMES_HOME", m_home.toUtf8());
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        HermesConfig::setConfirmHandler({});
+        HermesConfig::setRestoreConfirmHandler({});
+        HermesConfig::setExternalEditConfirmHandler({});
+    }
+
+    // ── Probing ───────────────────────────────────────────────────────────
+
+    void normalizesBaseUrls() {
+        QCOMPARE(LocalProvider::normalizeBaseUrl("localhost:11434"), QStringLiteral("http://localhost:11434/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl(" http://127.0.0.1:1234/v1/ "), QStringLiteral("http://127.0.0.1:1234/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl("http://h:8080/v1/models"), QStringLiteral("http://h:8080/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl("http://h:8080/v1/chat/completions"), QStringLiteral("http://h:8080/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl("https://box.lan/api"), QStringLiteral("https://box.lan/api"));
+        QString err;
+        QVERIFY(LocalProvider::normalizeBaseUrl("ftp://x", &err).isEmpty());
+        QVERIFY(!err.isEmpty());
+        QVERIFY(LocalProvider::normalizeBaseUrl("", &err).isEmpty());
+    }
+
+    // Rick's case: a vLLM on another machine (not localhost), /v1/models in
+    // vLLM's shape. The connect page lists its model and connects Hermes to it
+    // through the confirm/backup flow.
+    void vllmShapedServerOnTheLanConnects() {
+        FakeOpenAi server;
+        server.mode = QStringLiteral("vllm");
+        server.models = QStringList{QStringLiteral("Qwen/Qwen2.5-7B-Instruct")};
+        // The box's LAN address stands in for 192.168.1.243.
+        QString lan;
+        for (const QHostAddress &a : QNetworkInterface::allAddresses())
+            if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback() && a.isInSubnet(QHostAddress("172.16.0.0"), 12)) lan = a.toString();
+        if (lan.isEmpty()) QSKIP("no LAN IPv4 address on this machine");
+        const QString url = QStringLiteral("http://%1:%2/v1").arg(lan).arg(server.port());
+        write(cfg(), userConfig());   // an existing config, so a backup is expected
+        LocalProviderPanel panel;
+        panel.setUrl(url);
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerCheck")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("Qwen/Qwen2.5-7B-Instruct"), 8000);
+        QVERIFY2(!panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"))->isVisible(), "65K window must not warn");
+        QStringList seen;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c, const QString &) {
+            for (const auto &ch : c) seen << ch.key + "=" + ch.newValue;
+            return true;
+        });
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerApply")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains("Qwen/Qwen2.5-7B-Instruct") && !HermesConfig::backups().isEmpty(), 15000);
+        HermesConfig::setConfirmHandler({});
+        QVERIFY(seen.contains("model.base_url=" + url));
+        QVERIFY(seen.contains("model.provider=custom"));
+        QCOMPARE(HermesConfig::backups().size(), 1);
+    }
+
+    // Provider QA BUG-02: a server that says it serves < 64K warns before use.
+    void smallContextServerIsFlaggedDuringValidation() {
+        FakeOpenAi server;
+        server.mode = QStringLiteral("vllm");
+        server.maxModelLen = 32768;
+        LocalProviderPanel panel;
+        panel.show();
+        panel.setUrl(server.base());
+        QTest::mouseClick(panel.findChild<QPushButton *>(QStringLiteral("providerCheck")), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.models().isEmpty(), 8000);
+        auto *warn = panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"));
+        QTRY_VERIFY_WITH_TIMEOUT(warn->isVisible(), 3000);
+        QVERIFY2(warn->text().contains("32,768-token"), qPrintable(warn->text()));
+        QVERIFY(warn->text().contains("64,000"));
+        QVERIFY(HermesConfig::backups().isEmpty());   // checking writes nothing
+    }
+
+    // Provider QA BUG-01: advertised terminal-auth args belong to `hermes acp`.
+    void providerSetupUsesAdvertisedAgentArgs() {
+        QCOMPARE(HermesCli::providerSetupArgs({{QStringLiteral("--setup")}}),
+                 (QStringList{QStringLiteral("acp"), QStringLiteral("--setup")}));
+        QCOMPARE(HermesCli::providerSetupArgs({}), QStringList{QStringLiteral("model")});
+        QCOMPARE(HermesCli::providerSetupArgs({{QStringLiteral("model")}}), QStringList{QStringLiteral("model")});
+    }
+
+    // Provider QA BUG-06: no hermes → refused with an explanation, no terminal.
+    void terminalActionsRefuseWhenHermesIsMissing() {
+#if defined(Q_OS_WIN)
+        QSKIP("POSIX");
+#else
+        const QByteArray savedBin = qgetenv("HERMES_BIN");
+        HermesCli::setRunExecutable(QDir::tempPath() + "/consiglio-nowhere/hermes");
+        QString error;
+        QVERIFY(!HermesCli::openInTerminal({"model"}, &error));
+        QVERIFY2(error.contains("isn't installed"), qPrintable(error));
+        QVERIFY(HermesCli::openInTerminalTracked({"model"}, &error).isEmpty());
+        QVERIFY2(error.contains("isn't installed"), qPrintable(error));
+        HermesCli::setRunExecutable(QString());
+        if (savedBin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", savedBin);
+#endif
+    }
+
+    void probeListsModelsAndExplainsFailures() {
+        FakeOpenAi server;
+        auto probe = [&](const QString &url, int timeout = 3000) {
+            LocalProvider::ProbeResult out;
+            bool done = false;
+            LocalProvider::probe(url, this, [&](const LocalProvider::ProbeResult &r) { out = r; done = true; }, timeout);
+            QTest::qWaitFor([&]() { return done; }, timeout + 3000);
+            return out;
+        };
+        auto r = probe(server.base());
+        QVERIFY2(r.ok(), qPrintable(r.message));
+        QCOMPARE(r.models, QStringList({"qwen-test", "llama-mini"}));
+        // Without /v1: a 404 that says to add it.
+        r = probe(server.base("/api"));
+        QCOMPARE(r.error, LocalProvider::ProbeError::NotFound);
+        QVERIFY2(r.message.contains("/v1"), qPrintable(r.message));
+        server.mode = "401";
+        r = probe(server.base());
+        QCOMPARE(r.error, LocalProvider::ProbeError::Unauthorized);
+        server.mode = "html";
+        r = probe(server.base());
+        QCOMPARE(r.error, LocalProvider::ProbeError::NotOpenAi);
+        server.mode = "empty";
+        r = probe(server.base());
+        QCOMPARE(r.error, LocalProvider::ProbeError::NoModels);
+        QVERIFY(r.message.contains("no models"));
+        server.mode = "hang";
+        r = probe(server.base(), 500);
+        QCOMPARE(r.error, LocalProvider::ProbeError::Timeout);
+        // Nothing listening.
+        QTcpServer closed;
+        closed.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = closed.serverPort();
+        closed.close();
+        r = probe(QStringLiteral("http://127.0.0.1:%1/v1").arg(port));
+        // A closed loopback port answers "connection refused" on Linux, but
+        // macOS/Qt can let the probe time out instead; both mean unreachable.
+        QVERIFY2(r.error == LocalProvider::ProbeError::Refused || r.error == LocalProvider::ProbeError::Timeout,
+                 qPrintable(r.message));
+        QVERIFY2(r.message.contains("Nothing is listening") || r.message.contains("No answer"),
+                 qPrintable(r.message));
+    }
+
+    // ── Config safety (steering requirements 2–4) ─────────────────────────
+
+    void cancelAtConfirmWritesNothing() {
+        write(cfg(), userConfig());
+        const auto before = snapshot();
+        QList<HermesConfig::Change> shown;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c, const QString &) {
+            shown = c;
+            return false;
+        });
+        const auto r = applyWait(LocalProvider::hermesSettings("http://127.0.0.1:11434/v1", "qwen2.5"));
+        QCOMPARE(r.outcome, HermesConfig::Outcome::Cancelled);
+        // The confirm step showed key, old value and new value for each change.
+        QCOMPARE(shown.size(), 3);
+        QCOMPARE(shown[0].key, QStringLiteral("model.provider"));
+        QVERIFY(shown[0].wasSet);
+        QCOMPARE(shown[0].oldValue, QStringLiteral("openrouter"));
+        QCOMPARE(shown[0].newValue, QStringLiteral("custom"));
+        QCOMPARE(shown[1].oldValue, QStringLiteral("https://openrouter.ai/api/v1"));
+        QCOMPARE(shown[2].oldValue, QStringLiteral("anthropic/claude-sonnet-4.5"));
+        QVERIFY(HermesConfig::describe(shown).contains("model.default: anthropic/claude-sonnet-4.5 → qwen2.5"));
+        QCOMPARE(snapshot(), before);   // not a byte changed, no backup made
+        QCOMPARE(bytes(cfg()), userConfig());
+        QVERIFY(HermesConfig::backups().isEmpty());
+    }
+
+    void backupExistsAfterWrite() {
+        write(cfg(), userConfig());
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        const auto r = applyWait({{"model.default", "qwen2.5"}, {"model.provider", "custom"}});
+        QCOMPARE(r.outcome, HermesConfig::Outcome::Applied);
+        QVERIFY(!r.backupPath.isEmpty());
+        QVERIFY(QRegularExpression("config\\.yaml\\.consiglio-bak-\\d{8}-\\d{6}$").match(r.backupPath).hasMatch());
+        QCOMPARE(bytes(r.backupPath), userConfig());   // the pre-write file, byte for byte
+        QCOMPARE(HermesConfig::backups().size(), 1);
+        QVERIFY(bytes(cfg()).contains("model.default: qwen2.5"));
+        QVERIFY(bytes(cfg()).contains("model.provider: custom"));
+        // A second write makes a second backup (same second → "-2" suffix).
+        const auto r2 = applyWait({{"model.default", "llama-mini"}});
+        QCOMPARE(r2.outcome, HermesConfig::Outcome::Applied);
+        QCOMPARE(HermesConfig::backups().size(), 2);
+        QVERIFY(r2.backupPath != r.backupPath);
+    }
+
+    void unchangedValuesWriteNothingAndAskNothing() {
+        write(cfg(), "model.default: qwen2.5\n");
+        int asked = 0;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &, const QString &) { ++asked; return true; });
+        const auto before = snapshot();
+        const auto r = applyWait({{"model.default", "qwen2.5"}});
+        QCOMPARE(r.outcome, HermesConfig::Outcome::Unchanged);
+        QCOMPARE(asked, 0);
+        QCOMPARE(snapshot(), before);
+    }
+
+    void failedWriteIsReportedAndBackupKept() {
+        write(cfg(), userConfig());
+        qputenv("FAKE_ACP_CONFIG_FAIL", "model.default");
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        const auto r = applyWait({{"model.default", "x"}});
+        qunsetenv("FAKE_ACP_CONFIG_FAIL");
+        QCOMPARE(r.outcome, HermesConfig::Outcome::Failed);
+        QVERIFY(r.error.contains("model.default"));
+        QCOMPARE(bytes(r.backupPath), userConfig());
+    }
+
+    // QA bug 10: backups are Consiglio's own, outside Hermes's rolling folder,
+    // and the first pre-Consiglio original is kept however many writes follow.
+    void originalBackupIsKeptOutsideHermesRotation() {
+        write(cfg(), userConfig());
+        const QString envPath = m_home + "/.env";
+        write(envPath, "OPENROUTER_API_KEY=sk-or-canary\n");
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        QString first;
+        for (int i = 0; i < 8; ++i) {
+            const auto r = applyWait(LocalProvider::hermesSettings("http://127.0.0.1:11434/v1", QStringLiteral("model-%1").arg(i)));
+            QVERIFY(r.outcome == HermesConfig::Outcome::Applied);
+            if (i == 0) first = r.backupPath;
+            QTest::qWait(20);
+        }
+        QVERIFY2(first.startsWith(HermesConfig::backupsDir() + "/"), qPrintable(first));
+        QVERIFY(!first.contains("/backups/config/"));
+        QVERIFY2(QFileInfo::exists(first), "the original backup must survive later writes");
+        QCOMPARE(bytes(first), userConfig());
+        const QFileInfo fi(first);
+        QCOMPARE(bytes(fi.dir().filePath(".env" + fi.fileName().mid(QStringLiteral("config.yaml").size()))),
+                 QByteArray("OPENROUTER_API_KEY=sk-or-canary\n"));
+        QVERIFY(HermesConfig::backups().size() >= 8);
+        // Hermes rotating its own copies away doesn't touch Consiglio's.
+        QDir(m_home + "/backups/config").removeRecursively();
+        // Change .env, then restore the original: both files come back byte-identical.
+        write(envPath, "OPENROUTER_API_KEY=changed\n");
+        QString safety, error;
+        QVERIFY2(HermesConfig::restore(first, &safety, &error), qPrintable(error));
+        QCOMPARE(bytes(cfg()), userConfig());
+        QCOMPARE(bytes(envPath), QByteArray("OPENROUTER_API_KEY=sk-or-canary\n"));
+        // Only Consiglio's backups can be restored.
+        write(m_home + "/other.yaml", "x: 1\n");
+        QVERIFY(!HermesConfig::restore(m_home + "/other.yaml", &safety, &error));
+    }
+
+    void rollbackRestoresByteIdenticalFiles() {
+        write(cfg(), userConfig());
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        const auto r = applyWait(LocalProvider::hermesSettings("http://127.0.0.1:11434/v1", "qwen2.5"));
+        QCOMPARE(r.outcome, HermesConfig::Outcome::Applied);
+        const QByteArray afterWrite = bytes(cfg());
+        QVERIFY(afterWrite != userConfig());
+
+        // Through the UI: the backups dialog lists it; Cancel restores nothing.
+        ConfigBackupsDialog dlg;
+        QCOMPARE(dlg.count(), 1);
+        dlg.select(0);
+        int asked = 0;
+        HermesConfig::setRestoreConfirmHandler([&](QWidget *, const HermesConfig::Backup &, const QString &) { ++asked; return false; });
+        QVERIFY(!dlg.restoreSelected());
+        QCOMPARE(asked, 1);
+        QCOMPARE(bytes(cfg()), afterWrite);
+        QCOMPARE(dlg.statusText(), QStringLiteral("Nothing was restored."));
+        // Confirm: byte-identical original back, and the replaced file kept.
+        QSignalSpy restored(&dlg, &ConfigBackupsDialog::restored);
+        HermesConfig::setRestoreConfirmHandler([](QWidget *, const HermesConfig::Backup &, const QString &) { return true; });
+        QVERIFY(dlg.restoreSelected());
+        QCOMPARE(restored.count(), 1);
+        QCOMPARE(bytes(cfg()), userConfig());
+        QCOMPARE(QCryptographicHash::hash(bytes(cfg()), QCryptographicHash::Sha256),
+                 QCryptographicHash::hash(userConfig(), QCryptographicHash::Sha256));
+        const auto list = HermesConfig::backups();
+        QCOMPARE(list.size(), 2);   // the original + the safety copy of what it replaced
+        bool safetyKept = false;
+        for (const auto &b : list) if (bytes(b.path) == afterWrite) safetyKept = true;
+        QVERIFY(safetyKept);
+        QCOMPARE(dlg.count(), 2);
+        // And Hermes reads the restored values.
+        QString err;
+        const auto now = HermesConfig::readSync({{"model.provider", QString()}}, &err);
+        QCOMPARE(now.value(0).oldValue, QStringLiteral("openrouter"));
+    }
+
+    void hermesWizardIsConfirmedAndBackedUpFirst() {
+        write(cfg(), userConfig());
+        QString shownCommand;
+        HermesConfig::setExternalEditConfirmHandler([&](QWidget *, const QString &c, const QString &) { shownCommand = c; return false; });
+        QString backup, err;
+        QVERIFY(!HermesConfig::prepareExternalEdit(nullptr, "hermes setup", &backup, &err));
+        QCOMPARE(shownCommand, QStringLiteral("hermes setup"));
+        QVERIFY(HermesConfig::backups().isEmpty());
+        HermesConfig::setExternalEditConfirmHandler([](QWidget *, const QString &, const QString &) { return true; });
+        QVERIFY(HermesConfig::prepareExternalEdit(nullptr, "hermes setup", &backup, &err));
+        QCOMPARE(bytes(backup), userConfig());
+    }
+
+    // ── The panel ─────────────────────────────────────────────────────────
+
+    void panelConnectsALocalServer() {
+        write(cfg(), userConfig());
+        FakeOpenAi server;
+        LocalProviderPanel panel;
+        panel.show();
+        QTest::qWait(100);                                      // let the automatic probe start
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 30000);   // the automatic probe finished
+        QVERIFY(panel.available());
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains("anthropic/claude-sonnet-4.5"), 10000);
+        auto *apply = panel.findChild<QPushButton *>("providerApply");
+        // If the automatic probe found nothing, Apply stays off until a check.
+        if (panel.models().isEmpty()) QVERIFY(!apply->isEnabled());
+        panel.setUrl(server.base());
+        panel.check();
+        QTRY_COMPARE_WITH_TIMEOUT(panel.models(), QStringList({"qwen-test", "llama-mini"}), 5000);
+        QVERIFY(apply->isEnabled());
+        QList<HermesConfig::Change> shown;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c, const QString &) { shown = c; return true; });
+        QSignalSpy applied(&panel, &LocalProviderPanel::applied);
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(applied.count(), 1, 15000);
+        QCOMPARE(applied.first().at(0).toString(), QStringLiteral("qwen-test"));
+        QCOMPARE(applied.first().at(1).toString(), server.base());
+        QCOMPARE(shown.size(), 3);
+        QVERIFY(bytes(cfg()).contains("model.base_url: " + server.base().toUtf8()));
+        QCOMPARE(HermesConfig::backups().size(), 1);
+        QCOMPARE(bytes(HermesConfig::backups().first().path), userConfig());
+        QVERIFY(panel.statusText().contains("Hermes now uses qwen-test"));
+    }
+
+    void panelWritesNothingWhenTheServerIsDownOr404() {
+        write(cfg(), userConfig());
+        const auto before = snapshot();
+        LocalProviderPanel panel;
+        panel.show();
+        QTest::qWait(100);                                      // let the automatic probe start
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 30000);   // the automatic probe finished
+        QTcpServer closed;
+        closed.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = closed.serverPort();
+        closed.close();
+        panel.setUrl(QStringLiteral("http://127.0.0.1:%1/v1").arg(port));
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 6000);
+        const QString unreachable = panel.statusText();
+        QVERIFY2(unreachable.contains("Nothing is listening") || unreachable.contains("No answer"),
+                 qPrintable(unreachable));
+        QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
+        panel.apply();   // even forced: nothing to apply
+        FakeOpenAi server;
+        panel.setUrl(server.base("/api"));
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 6000);
+        QVERIFY2(panel.statusText().contains("HTTP 404"), qPrintable(panel.statusText()));
+        QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
+        QTest::qWait(300);
+        QCOMPARE(snapshot(), before);
+    }
+
+    void panelOffersSetupWhenHermesIsMissing() {
+        qunsetenv("HERMES_BIN");
+        const QByteArray savedPath = qgetenv("PATH"), savedUserHome = qgetenv("HOME");
+        qputenv("PATH", m_dir->filePath("empty-bin").toUtf8());
+        qputenv("HOME", m_dir->filePath("empty-home").toUtf8());
+        {
+            LocalProviderPanel panel;
+            QVERIFY(panel.available());
+            QVERIFY(!panel.hermesReady());
+            auto *setup = panel.findChild<QPushButton *>("providerSetupHermes");
+            QVERIFY(setup && !setup->isHidden());
+            // Probing needs no Hermes install: the probe controls stay usable,
+            // only writing Hermes's config is disabled.
+            QVERIFY(panel.findChild<QPushButton *>("providerCheck")->isEnabled());
+            QVERIFY(!panel.findChild<QPushButton *>("providerApply")->isEnabled());
+            // No "Couldn't read Hermes's current model" error while Hermes is
+            // simply not installed: the current-model line is hidden.
+            QVERIFY(panel.findChild<QLabel *>("providerCurrent")->isHidden());
+            QSignalSpy wanted(&panel, &LocalProviderPanel::setupRequested);
+            QTest::mouseClick(setup, Qt::LeftButton);
+            QCOMPARE(wanted.count(), 1);
+        }
+        qputenv("PATH", savedPath);
+        qputenv("HOME", savedUserHome);
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+    }
+
+    // The environment probe also scans the LAN: a server on a host address
+    // (not loopback) on one of the candidate ports is found by TCP + HTTP.
+    void probeHostsFindsOpenAiServer() {
+        FakeOpenAi server;
+        QList<LocalProvider::ProbeResult> got;
+        bool done = false;
+        LocalProvider::probeHosts(QStringList{QStringLiteral("127.0.0.1")}, QList<quint16>{server.port()},
+                                  this, [&](const QList<LocalProvider::ProbeResult> &r) { got = r; done = true; },
+                                  500);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 8000);
+        QCOMPARE(got.size(), 1);
+        QVERIFY(got.first().ok());
+        QVERIFY(got.first().models.contains("qwen-test"));
+    }
+
+    // Rick's Ollama box: /v1/models lists every installed model, but only one
+    // is loaded (/api/ps). That one becomes the default selection.
+    void probeReportsRunningOllamaModelFirst() {
+        FakeOpenAi server;
+        server.models = QStringList{QStringLiteral("cold-model"), QStringLiteral("warm-model")};
+        server.runningModels = QStringList{QStringLiteral("warm-model:latest")};
+        server.maxModelLen = 262144;
+        LocalProviderPanel panel;
+        panel.setUrl(server.base());
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 8000);
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("warm-model"), QStringLiteral("cold-model")}));
+        QCOMPARE(panel.selectedModel(), QStringLiteral("warm-model"));
+        QVERIFY2(panel.statusText().contains(QStringLiteral("Loaded now: warm-model")), qPrintable(panel.statusText()));
+        QVERIFY(panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"))->isHidden());
+    }
+
+    // "If there isn't an environment the probe populates the models list
+    // automatically": opening the panel is enough — no click needed.
+    void panelAutoDetectsAndFillsModels() {
+        FakeOpenAi server(11434);   // Ollama's usual port
+        if (!server.listening()) QSKIP("port 11434 is busy on this machine");
+        LocalProviderPanel panel;
+        panel.show();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains("qwen-test"), 30000);
+        QVERIFY2(panel.statusText().contains("Found"), qPrintable(panel.statusText()));
+        QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
+    }
+};
+
+QTEST_MAIN(LocalProviderTest)
+#include "test_localprovider.moc"

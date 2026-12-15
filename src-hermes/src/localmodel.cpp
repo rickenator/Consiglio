@@ -1,3 +1,6 @@
+#include <QTcpSocket>
+#include <QProcessEnvironment>
+#include "appsandbox.h"
 #include "localmodel.h"
 
 #include <QCryptographicHash>
@@ -53,6 +56,7 @@ bool runCmd(const QString &program, const QStringList &args, QString *output, QS
 }
 
 QString userConfigHome() {
+    if (AppSandbox::isActive()) return QDir(AppSandbox::root()).filePath(QStringLiteral("config"));
     return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
 }
 
@@ -82,6 +86,8 @@ int LocalModel::contextLength() { return kContext; }
 QString LocalModel::baseUrl() { return QStringLiteral("http://%1:%2/v1").arg(host()).arg(kPort); }
 
 QString LocalModel::dir() {
+    // A sandbox keeps everything it downloads inside itself.
+    if (AppSandbox::isActive()) return QDir(AppSandbox::root()).filePath(QStringLiteral("localmodel"));
     const QString data = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     return QDir(data.isEmpty() ? QDir::homePath() : data).filePath(QStringLiteral("localmodel"));
 }
@@ -142,6 +148,45 @@ QList<QStringList> LocalModel::hermesConfigCommands() {
     };
 }
 
+QString pidFile() { return QDir(LocalModel::dir()).filePath(QStringLiteral("server.pid")); }
+
+bool userSystemdAvailable() {
+    QProcess p;
+    p.start(QStringLiteral("systemctl"), {QStringLiteral("--user"), QStringLiteral("show-environment")});
+    return p.waitForFinished(5000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+}
+
+qint64 childPid() {
+    QFile f(pidFile());
+    if (!f.open(QIODevice::ReadOnly)) return 0;
+    return QString::fromUtf8(f.readAll()).trimmed().toLongLong();
+}
+
+bool childRunning() {
+    const qint64 pid = childPid();
+    if (pid <= 0) return false;
+    QFile cmd(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    if (!cmd.open(QIODevice::ReadOnly)) return false;
+    return cmd.readAll().contains("llama-server");
+}
+
+// Something already listening on our port?
+bool portBusy() {
+    QTcpSocket sock;
+    sock.connectToHost(LocalModel::host(), quint16(kPort));
+    const bool busy = sock.waitForConnected(700);
+    sock.abort();
+    return busy;
+}
+
+bool healthy() {
+    QProcess curl;
+    curl.start(QStringLiteral("curl"),
+               {QStringLiteral("-fsS"), QStringLiteral("-m"), QStringLiteral("2"),
+                QStringLiteral("http://%1:%2/health").arg(LocalModel::host()).arg(LocalModel::port())});
+    return curl.waitForFinished(4000) && curl.exitCode() == 0;
+}
+
 // ─── Status ───────────────────────────────────────────────────────────────
 
 LocalModelStatus LocalModel::status() {
@@ -158,6 +203,7 @@ LocalModelStatus LocalModel::status() {
         s.running = QString::fromUtf8(p.readAllStandardOutput()).trimmed()
                     == QLatin1String("active");
     }
+    if (!s.running && childRunning() && healthy()) s.running = true;
     if (!s.serverKnown) {
         s.detail = QObject::tr("No llama.cpp server yet.");
     } else if (!s.modelInstalled) {
@@ -255,6 +301,44 @@ bool LocalModel::start(QString *error) {
         if (error) *error = QObject::tr("Install the server and the model first.");
         return false;
     }
+    if (healthy()) return true;
+    if (portBusy()) {
+        if (error) *error = QObject::tr("Port %1 on this computer is already used by another program, so the local "
+                                        "model can't start there. Stop that program, or connect the server you "
+                                        "already run from Settings › Model Provider.").arg(kPort);
+        return false;
+    }
+    if (!userSystemdAvailable()) {
+        // No systemd user session (containers, WSL, minimal installs): run the
+        // server as a background process instead.
+        const QString server = serverBinary();
+        QProcess proc;
+        proc.setProgram(server);
+        proc.setArguments({QStringLiteral("-m"), modelFile(), QStringLiteral("-c"), QString::number(kContext),
+                           QStringLiteral("--host"), host(), QStringLiteral("--port"), QString::number(port()),
+                           QStringLiteral("--jinja")});
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("LD_LIBRARY_PATH"), QFileInfo(server).absolutePath());
+        proc.setProcessEnvironment(env);
+        proc.setStandardOutputFile(QDir(dir()).filePath(QStringLiteral("server.log")));
+        proc.setStandardErrorFile(QDir(dir()).filePath(QStringLiteral("server.log")), QIODevice::Append);
+        qint64 pid = 0;
+        if (!proc.startDetached(&pid)) {
+            if (error) *error = QObject::tr("Couldn't start %1: %2").arg(server, proc.errorString());
+            return false;
+        }
+        QFile pf(pidFile());
+        if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) pf.write(QByteArray::number(pid));
+        pf.close();
+        for (int i = 0; i < 120; ++i) {
+            if (healthy()) return true;
+            if (!childRunning()) break;
+            QProcess::execute(QStringLiteral("sleep"), {QStringLiteral("1")});
+        }
+        if (error) *error = QObject::tr("The server didn't become ready; see %1.")
+                                .arg(QDir(dir()).filePath(QStringLiteral("server.log")));
+        return false;
+    }
     QDir().mkpath(QFileInfo(unitPath()).absolutePath());
     QFile f(unitPath());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -277,7 +361,7 @@ bool LocalModel::start(QString *error) {
         QProcess curl;
         curl.start(QStringLiteral("curl"),
                    {QStringLiteral("-fsS"), QStringLiteral("-m"), QStringLiteral("2"),
-                    QStringLiteral("http://%1:%2/health").arg(host()).arg(port())});
+                    QStringLiteral("http://%1:%2/health").arg(LocalModel::host()).arg(LocalModel::port())});
         if (curl.waitForFinished(4000) && curl.exitCode() == 0) return true;
         QProcess::execute(QStringLiteral("sleep"), {QStringLiteral("1")});
     }
@@ -289,6 +373,14 @@ bool LocalModel::start(QString *error) {
 }
 
 bool LocalModel::stop(QString *error) {
+    if (childRunning()) {
+        QProcess::execute(QStringLiteral("kill"), {QString::number(childPid())});
+        for (int i = 0; i < 50 && childRunning(); ++i)
+            QProcess::execute(QStringLiteral("sleep"), {QStringLiteral("0.1")});
+        if (childRunning()) QProcess::execute(QStringLiteral("kill"), {QStringLiteral("-9"), QString::number(childPid())});
+    }
+    QFile::remove(pidFile());
+    if (!userSystemdAvailable()) return true;
     QString out;
     runCmd(QStringLiteral("systemctl"),
            {QStringLiteral("--user"), QStringLiteral("disable"), QStringLiteral("--now"), unitName()},
@@ -306,16 +398,17 @@ void LocalModel::remove() {
 
 // ─── Point Hermes at it ───────────────────────────────────────────────────
 
-bool LocalModel::configureHermes(const QString &hermesExecutable, QString *error,
-                                 const std::function<void(const QString &)> &progress) {
-    if (hermesExecutable.trimmed().isEmpty()) {
-        if (error) *error = QObject::tr("No hermes executable to configure.");
-        return false;
-    }
-    for (const QStringList &args : hermesConfigCommands()) {
-        if (progress) progress(QStringLiteral("hermes %1").arg(args.join(QLatin1Char(' '))));
-        QString out;
-        if (!runCmd(hermesExecutable, args, &out, error, 60000)) return false;
-    }
-    return true;
+QList<QPair<QString, QString>> LocalModel::hermesSettings() {
+    QList<QPair<QString, QString>> out;
+    for (const QStringList &c : hermesConfigCommands())
+        if (c.size() == 4) out.append({c.at(2), c.at(3)});
+    return out;
+}
+
+bool LocalModel::supported() {
+#if defined(Q_OS_LINUX) && (defined(__x86_64__) || defined(_M_X64))
+    return true;   // without a systemd user session the server runs as a background process
+#else
+    return false;
+#endif
 }

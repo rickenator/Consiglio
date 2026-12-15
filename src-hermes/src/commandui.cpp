@@ -755,7 +755,7 @@ void CommandHostDialog::buildPickerBody() {
     m_list->setAlternatingRowColors(false);
     m_list->setUniformItemSizes(false);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_list->setMinimumHeight(t.px(220));
+    m_list->setMinimumHeight(t.px(140));
     ui::describe(m_list, tr("Choices"), tr("Select an item to preview it. Nothing is changed until you Save."));
     layout->addWidget(m_list, 1);
     connect(m_list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
@@ -1163,6 +1163,20 @@ void CommandHostDialog::rebuildPickerList() {
 
     if (m_list)
         m_list->setVisible(!m_items.isEmpty());
+    // Fit the list to its rows (bounded) so a two-item picker doesn't leave a
+    // large empty band under the list; long lists scroll at 320px.
+    if (m_list) {
+        auto &t = Theme::instance();
+        int total = 0;
+        for (int i = 0; i < m_list->count(); ++i)
+            total += qMax(t.px(28), m_list->sizeHintForIndex(m_list->model()->index(i, 0)).height());
+        const int want = qBound(t.px(96), total + t.px(10), t.px(320));
+        if (m_list->minimumHeight() != want) {
+            m_list->setMinimumHeight(want);
+            m_list->setMaximumHeight(want);
+            if (QWidget *w = window(); w && w->isVisible()) ui::refit(w);
+        }
+    }
     if (m_filter) {
         const bool needFilter = m_items.size() > 6 || !m_filter->text().isEmpty();
         m_filter->setVisible(needFilter);

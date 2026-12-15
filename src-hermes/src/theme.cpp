@@ -97,8 +97,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#262b38");
         t.borderStrong = QColor("#363c4d");
         t.text         = QColor("#e7e9ee");
-        t.textMuted    = QColor("#a0a7b6");
-        t.textFaint    = QColor("#6c7385");
+        t.textMuted    = QColor("#b5bccb");
+        t.textFaint    = QColor("#98a1b4");
         t.accent       = QColor("#7c6cff");
         t.accentHover  = QColor("#8f82ff");
         t.accentText   = QColor("#ffffff");
@@ -123,8 +123,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#e2e5eb");
         t.borderStrong = QColor("#cdd2db");
         t.text         = QColor("#1b1f2b");
-        t.textMuted    = QColor("#5a6274");
-        t.textFaint    = QColor("#8b93a3");
+        t.textMuted    = QColor("#3f4656");
+        t.textFaint    = QColor("#5b6374");
         t.accent       = QColor("#5b4bea");
         t.accentHover  = QColor("#4c3cdc");
         t.accentText   = QColor("#ffffff");
@@ -416,15 +416,15 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
 }
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus { border: 1px solid %focus; }
 QLineEdit:disabled, QPlainTextEdit:disabled { color: %textFaint; background: %surface; }
-QSpinBox, QDoubleSpinBox { padding-right: %p26px; }
+QSpinBox, QDoubleSpinBox { padding: %p8px %p26px %p8px %p10px; min-height: %p40px; }
 QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-    subcontrol-origin: border; width: %p22px; border: none; border-left: 1px solid %border; background: transparent;
+    subcontrol-origin: border; width: %p26px; border: none; border-left: 1px solid %border; background: transparent;
 }
 QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; border-top-right-radius: %rpx; }
 QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; border-bottom-right-radius: %rpx; }
 QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { background: %hover; }
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(%chevronUp); width: %p10px; height: %p10px; }
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(%chevron); width: %p10px; height: %p10px; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(%chevronUp); width: %p12px; height: %p12px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(%chevron); width: %p12px; height: %p12px; }
 QSlider::groove:horizontal { height: %p4px; background: %hover; border-radius: %p2px; }
 QSlider::sub-page:horizontal { background: %accent; border-radius: %p2px; }
 QSlider::handle:horizontal {
@@ -501,6 +501,8 @@ QLabel[role="section"] {
 }
 QLabel[role="muted"] { color: %textMuted; }
 QLabel[role="faint"] { color: %textFaint; }
+QLabel[role="error"] { color: %danger; }
+QLabel[role="warning"] { color: %warning; }
 QLabel[role="mono"] { font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
 QLabel[role="badge"] {
     background: %accentSoft; color: %text; border-radius: %p9px; padding: %p2px %p8px;
@@ -627,6 +629,7 @@ QPushButton#railWorkspace:hover { background: %hover; }
 QFrame#railActive { background: %raised; border: 1px solid %border; border-radius: %rlpx; }
 QLabel#railActiveTitle { font-weight: 600; color: %text; background: transparent; }
 QLineEdit#railFilter { background: %window; }
+QListWidget#railSessions { padding-bottom: %p10px; }
 QListWidget#railSessions::item { padding: %p8px %p10px; margin: 1px 0; }
 QLabel#statusDot { background: transparent; }
 QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent; }

@@ -1,4 +1,7 @@
 #include "mainwindow.h"
+#include <QFile>
+#include <QFileInfo>
+#include <QLocale>
 #include "appsandbox.h"
 
 #include "commanddialog.h"
@@ -8,6 +11,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include "hermessetup.h"
+#include "hermessetupdialog.h"
+#include "hermesconfig.h"
+#include "localproviderpanel.h"
+#include "localprovider.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
 #include "remotemount.h"
@@ -19,10 +27,12 @@
 
 #include <QAction>
 #include <QProcess>
+#include <QTimer>
 #include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QRegularExpression>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
@@ -190,6 +200,8 @@ void MainWindow::init(const Options &options) {
                                          : tr("Consiglio · Hermes"));
     setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
     m_executable = options.executable;
+    if (!m_executable.isEmpty()) HermesCli::setRunExecutable(m_executable);
+    m_offerProviderSetup = options.offerProviderSetup;
 
     const QScreen *screen = QGuiApplication::primaryScreen();
     const QSize available = screen ? screen->availableGeometry().size() : QSize(1440, 900);
@@ -395,7 +407,11 @@ void MainWindow::setupActions() {
     makeAction("app:refresh-commands", tr("Refresh Command &List"), "refresh-cw", QKeySequence(),
                tr("Re-read the command list from Hermes (after an update or new skills)"));
     makeAction("app:configure-provider", tr("Configure &Provider…"), "log-in", QKeySequence(),
-               tr("Run Hermes's provider setup in a terminal (API keys and logins stay in Hermes)"));
+               tr("Give Hermes a model: one running on this computer, or a cloud provider"));
+    makeAction("app:cloud-provider", tr("Cloud Provider Setup (Terminal)…"), "square-terminal", QKeySequence(),
+               tr("Run Hermes's own provider setup in a terminal (API keys and logins stay in Hermes)"));
+    makeAction("app:config-backups", tr("Config &Backups…"), "history", QKeySequence(),
+               tr("Hermes config backups Consiglio made; restore one to undo a change"));
     makeAction("app:configuration", tr("Hermes &Configuration…"), "sliders-horizontal", QKeySequence(),
                tr("View and change Hermes's configuration"));
     makeAction("app:check-updates", tr("Check for &Updates…"), "download", QKeySequence(),
@@ -787,6 +803,7 @@ void MainWindow::rebuildCommandMenus() {
     m_hermesMenu->addAction(m_actions.value("app:refresh-commands"));
     m_hermesMenu->addSeparator();
     m_hermesMenu->addAction(m_actions.value("app:configure-provider"));
+    m_hermesMenu->addAction(m_actions.value("app:config-backups"));
     m_hermesMenu->addAction(m_actions.value("app:configuration"));
     m_hermesMenu->addAction(m_actions.value("app:check-updates"));
     m_hermesMenu->addAction(m_actions.value("app:restart"));
@@ -856,6 +873,7 @@ void MainWindow::rebuildConfigCombos() {
     bool haveMode = false;
     for (const auto &o : options) {
         if (o.type != QLatin1String("select")) continue;
+        if (m_noProvider && (o.category == QLatin1String("model") || o.id == QLatin1String("model"))) continue;
         if (o.category == QLatin1String("mode")) haveMode = true;
         const QString id = o.id;
         addCombo(id, o.category, o.name.isEmpty() ? id : o.name, o.description, o.choices, o.currentValue,
@@ -903,7 +921,8 @@ void MainWindow::rebuildPalette() {
                            "app:theme-system", "app:shortcuts"})
         app(id, consiglio);
     const QString setup = tr("Hermes Setup");
-    for (const char *id : {"app:configure-provider", "app:configuration", "app:check-updates",
+    for (const char *id : {"app:configure-provider", "app:cloud-provider", "app:config-backups",
+                           "app:configuration", "app:check-updates",
                            "app:restart", "app:command-console", "app:refresh-commands", "app:docs"})
         app(id, setup);
 
@@ -1483,6 +1502,36 @@ void MainWindow::runCommandCli(CommandHostDialog *dialog, const CommandApplyRequ
     }, timeout);
 }
 
+HermesSetupDialog *MainWindow::openHermesSetup() {
+    if (m_setupDialog) { m_setupDialog->raise(); m_setupDialog->activateWindow(); return m_setupDialog; }
+    if (!HostManager::active().isLocal()) {
+        showToast(tr("Hermes runs on %1 — install it there, or switch to This Mac/PC in Settings → Connection.")
+                      .arg(HostManager::active().displayName()), 7000);
+        openSettings(QStringLiteral("connection"));
+        return nullptr;
+    }
+    const auto env = HermesSetup::Environment::current();
+    auto *dlg = new HermesSetupDialog(env, HermesSetup::detect(env), this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowModality(Qt::WindowModal);
+    connect(dlg, &QDialog::finished, this, [this, dlg](int) {
+        const HermesSetup::Choice choice = dlg->savedChoice();
+        if (dlg->installedNow()) m_offerProviderSetup = true;
+        if (choice != HermesSetup::Choice::None && choice != HermesSetup::Choice::Skipped) {
+            // The setup chose how to find hermes; an executable named on the
+            // command line no longer applies.
+            m_executable.clear();
+            HermesCli::setRunExecutable(QString());
+            if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
+            else onPaletteAction(QStringLiteral("app:restart"));
+        }
+        updateUiState();
+    });
+    m_setupDialog = dlg;
+    dlg->open();
+    return dlg;
+}
+
 void MainWindow::pumpPromptQueue() {
     if (m_promptQueue.isEmpty() || m_conn != Conn::Connected || m_opening) return;
     if (m_busy || m_client.isBusy()) return;   // onTurnCompleted pumps again
@@ -1504,6 +1553,8 @@ SettingsDialog *MainWindow::openSettings(const QString &page) {
             if (m_conn == Conn::Failed || !m_client.isConnected()) connectToHermes();
             else showToast(tr("The connection setting is used the next time the agent restarts."), 6000);
         });
+        connect(dlg, &SettingsDialog::providerChanged, this, &MainWindow::providerApplied);
+        connect(dlg, &SettingsDialog::configRestored, this, &MainWindow::configRestored);
         m_settings = dlg;
     }
     if (!page.isEmpty()) m_settings->showPage(page);
@@ -1616,10 +1667,20 @@ void MainWindow::onConnected() {
     m_conn = Conn::Connected;
     m_connError.clear();
     m_chat->hideBanner();
+    checkProvider();
     refreshSessionList();
     updateUiState();
     rebuildPalette();
     if (!m_pendingPrompt.isEmpty() && !m_client.isReady() && !m_opening) startNewSession();
+    // Just installed: the next step is a model. Open the connect-a-model dialog
+    // by itself — it probes this computer and the LAN and fills the model list
+    // — instead of leaving the user to find the banner.
+    if (m_offerProviderSetup && !m_client.isRemote()) {
+        QTimer::singleShot(300, this, [this]() {
+            if (m_offerProviderSetup && m_conn == Conn::Connected && !m_providerDialog && !m_client.isRemote())
+                openProviderSetup();
+        });
+    }
 }
 
 void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
@@ -1660,6 +1721,16 @@ void MainWindow::onReady() {
     SessionMetrics::instance().beginSession(m_client.sessionId());
     updateContextTrend();
     rebuildConfigCombos();
+    if (!m_client.isRemote()) {
+        // An unconfigured Hermes opens sessions fine but offers no model.
+        bool hasModelOption = false;
+        for (const auto &o : m_client.configOptions())
+            if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
+        // Only ever evidence of "no provider": Hermes 1.0 advertises a model
+        // option even when nothing is configured, so its presence proves
+        // nothing (hermes status decides that).
+        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
+    }
     startDiscovery(false);
     if (!m_pendingTitle.isEmpty()) {
         // A new branch: name it the way the Branch dialog asked.
@@ -1692,6 +1763,10 @@ void MainWindow::onError(const QString &message) {
 }
 
 void MainWindow::onMessageChunk(const QString &text) {
+    static const QRegularExpression noProvider(QStringLiteral("not connected to any (AI )?provider"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    if (!m_noProvider && text.contains(noProvider))
+        QMetaObject::invokeMethod(this, [this]() { setNoProvider(true); }, Qt::QueuedConnection);
     m_chat->appendAgentChunk(text);
     m_streamedChars += text.length();
 }
@@ -1790,6 +1865,8 @@ void MainWindow::onTurnCompleted(const QString &stopReason, qint64 inputTokens, 
     if (stopReason == QLatin1String("cancelled")) m_chat->appendNotice(tr("Stopped"), ChatBlock::Warning);
     else if (stopReason == QLatin1String("max_tokens")) m_chat->appendNotice(tr("Response cut short: the model hit its output limit."), ChatBlock::Warning);
     else if (stopReason == QLatin1String("refusal")) m_chat->appendNotice(tr("The model declined to answer."), ChatBlock::Warning);
+    // Hermes can end a failed turn "normally" after printing its own error text.
+    if (stopReason != QLatin1String("cancelled")) diagnoseTurnFailure(QString());
     m_lastCommand.clear();
     updateUiState();
     if (!m_promptQueue.isEmpty()) {
@@ -1816,9 +1893,98 @@ void MainWindow::onProcessExited(int code) {
 
 void MainWindow::onTurnFailed(const QString &message) {
     endTurnUi();
+    if (m_stallTimer) m_stallTimer->stop();
     m_lastCommand.clear();
     m_chat->appendNotice(ui::maskSecrets(message), ChatBlock::Error);
+    diagnoseTurnFailure(message);
     updateUiState();
+}
+
+namespace {
+QString hermesErrorsLog() { return QDir(HermesConfig::hermesHome()).filePath(QStringLiteral("logs/errors.log")); }
+
+// Lines Hermes logged to errors.log since `offset` (the whole tail when the
+// file was rotated).
+QString logSince(const QString &path, qint64 offset) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    if (offset < 0 || f.size() < offset) offset = qMax<qint64>(0, f.size() - 200000);
+    f.seek(offset);
+    return QString::fromUtf8(f.read(400000));
+}
+
+QString withThousands(const QString &n) {
+    QString digits = n; digits.remove(QLatin1Char(','));
+    return QLocale(QLocale::English).toString(digits.toLongLong());
+}
+} // namespace
+
+// Hermes reports most turn failures as a bare "Internal error" and writes the
+// real reason to its log. Read what it logged during this turn and say it.
+void MainWindow::diagnoseTurnFailure(const QString &shown) {
+    if (m_client.isRemote() || !HostManager::active().isLocal()) return;
+    const QString logged = logSince(hermesErrorsLog(), m_turnLogOffset);
+    static const QRegularExpression small(
+        QStringLiteral("Model (\\S+) has a context window of ([\\d,]+) tokens, which is below the minimum ([\\d,]+)"));
+    const auto m = small.match(logged);
+    if (m.hasMatch()) {
+        m_providerProblem = tr("The model %1 is served with a %2-token context window, and Hermes needs at least %3. "
+                               "Nothing was sent to the model. Give the server more context (vLLM: --max-model-len 65536; "
+                               "llama.cpp: -c 65536 with -np 1; Ollama: OLLAMA_CONTEXT_LENGTH=65536), then restart the "
+                               "agent: Hermes remembers the old window until it restarts.")
+                                .arg(m.captured(1), withThousands(m.captured(2)), withThousands(m.captured(3)));
+        m_providerProblemAction = QStringLiteral("app:restart");
+        m_chat->appendNotice(m_providerProblem, ChatBlock::Error);
+        updateUiState();
+        return;
+    }
+    static const QRegularExpression conn(QStringLiteral("APIConnectionError|APITimeoutError|Connection refused|"
+                                                        "ConnectError|Connection error"));
+    if (logged.contains(conn) || shown.contains(QLatin1String("respond in time"))
+        || shown.contains(QLatin1String("Connection error"))) {
+        checkEndpointDuringTurn();
+    }
+}
+
+// Ask the configured model server whether it answers at all.
+void MainWindow::checkEndpointDuringTurn() {
+    if (m_client.isRemote() || !HostManager::active().isLocal()) return;
+    const int seq = ++m_providerCheckSeq;
+    QPointer<MainWindow> self(this);
+    HermesConfig::read({QStringLiteral("model.base_url"), QStringLiteral("model.provider")}, this,
+        [self, seq](const QList<HermesConfig::Change> &values, const QString &) {
+            if (!self || seq != self->m_providerCheckSeq) return;
+            QString base, provider;
+            for (const auto &v : values) {
+                if (v.key == QLatin1String("model.base_url") && v.wasSet) base = v.oldValue.trimmed();
+                if (v.key == QLatin1String("model.provider") && v.wasSet) provider = v.oldValue.trimmed();
+            }
+            if (base.isEmpty() || base.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) return;
+            const QString url = LocalProvider::normalizeBaseUrl(base);
+            if (url.isEmpty()) return;
+            LocalProvider::probe(url, self, [self, seq, url, provider](const LocalProvider::ProbeResult &r) {
+                if (!self || seq != self->m_providerCheckSeq) return;
+                const bool unreachable = r.error == LocalProvider::ProbeError::Refused
+                                         || r.error == LocalProvider::ProbeError::Timeout
+                                         || r.error == LocalProvider::ProbeError::Network;
+                if (unreachable) {
+                    self->m_providerProblem = self->m_busy
+                        ? tr("Can't reach the model server at %1 (%2). Hermes keeps retrying for several minutes; "
+                             "you can press Stop. Start the server or fix the address in Connect a Model.")
+                              .arg(url, r.message)
+                        : tr("Can't reach the model server at %1 (%2). Start the server or fix the address, then "
+                             "send the message again.").arg(url, r.message);
+                    self->m_providerProblemAction = QStringLiteral("app:configure-provider");
+                } else if (r.ok() && self->m_busy) {
+                    return;   // reachable; Hermes is still working
+                } else {
+                    return;
+                }
+                Q_UNUSED(provider);
+                if (!self->m_busy) self->m_chat->appendNotice(self->m_providerProblem, ChatBlock::Error);
+                self->updateUiState();
+            }, 6000);
+        });
 }
 
 void MainWindow::onSessionFailed(const QString &message) {
@@ -1886,6 +2052,16 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
     updateContextTrend();
     m_chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
     rebuildConfigCombos();
+    if (!m_client.isRemote()) {
+        // An unconfigured Hermes opens sessions fine but offers no model.
+        bool hasModelOption = false;
+        for (const auto &o : m_client.configOptions())
+            if (o.id == QLatin1String("model") || o.category == QLatin1String("model")) hasModelOption = true;
+        // Only ever evidence of "no provider": Hermes 1.0 advertises a model
+        // option even when nothing is configured, so its presence proves
+        // nothing (hermes status decides that).
+        if (!hasModelOption && m_client.availableModels().isEmpty()) setNoProvider(true);
+    }
     startDiscovery(false);
     updateUiState();
 }
@@ -1925,18 +2101,29 @@ void MainWindow::onPaletteAction(const QString &id) {
         startDiscovery(true);
         showToast(tr("Refreshing the command list from Hermes…"), 2500);
     }
+    else if (id == QLatin1String("app:dismiss-provider-offer")) { m_offerProviderSetup = false; updateUiState(); }
     else if (id == QLatin1String("app:configure-provider")) {
-        QStringList args{QStringLiteral("setup")};
-        for (const auto &m : m_client.authMethods())
-            if (m.type == QLatin1String("terminal") && !m.args.isEmpty()) { args = m.args; break; }
-        QString error;
-        if (!HermesCli::openInTerminal(args, &error)) {
-            QMessageBox::information(this, tr("Configure Provider"),
-                tr("Couldn't open a terminal (%1).\n\nRun this yourself, then restart the agent:\n\n    hermes %2")
-                    .arg(error, args.join(QLatin1Char(' '))));
+        m_offerProviderSetup = false;
+        if (!m_client.isRemote() && HostManager::active().isLocal()) {
+            openProviderSetup();
         } else {
-            showToast(tr("Provider setup opened in a terminal. Restart the agent when it's done."), 8000);
+            openCloudProviderSetup();
         }
+        updateUiState();
+    }
+    else if (id == QLatin1String("app:cloud-provider")) openCloudProviderSetup();
+    else if (id == QLatin1String("app:config-backups")) {
+        ConfigBackupsDialog dlg(this);
+        connect(&dlg, &ConfigBackupsDialog::restored, this, [this]() { configRestored(); });
+        dlg.exec();
+    }
+    else if (id == QLatin1String("app:dismiss-provider-problem")) {
+        m_providerProblem.clear();
+        updateUiState();
+    }
+    else if (id == QLatin1String("app:terminal-setup-done")) {
+        m_awaitingTerminalSetup = false;
+        onPaletteAction(QStringLiteral("app:restart"));
     }
     else if (id == QLatin1String("app:configuration")) openSettings(QStringLiteral("config"));
     else if (id == QLatin1String("app:check-updates")) openSettings(QStringLiteral("agent"));
@@ -1968,7 +2155,8 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:theme-dark")) theme().setMode(Theme::Mode::Dark);
     else if (id == QLatin1String("app:help")) m_palette->open();
     else if (id == QLatin1String("app:docs")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kDocsUrl)));
-    else if (id == QLatin1String("app:install")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kInstallUrl)));
+    else if (id == QLatin1String("app:install")) openHermesSetup();
+    else if (id == QLatin1String("app:install-docs")) QDesktopServices::openUrl(QUrl(QString::fromLatin1(kInstallUrl)));
     else if (id == QLatin1String("app:shortcuts")) openSettings(QStringLiteral("shortcuts"));
     else if (id == QLatin1String("app:resume-last")) {
         for (QAction *a : m_recentMenu->actions()) {
@@ -1992,6 +2180,139 @@ void MainWindow::onPaletteAction(const QString &id) {
     }
 }
 
+// ─── Model provider ───────────────────────────────────────────────────────
+
+void MainWindow::checkProvider() {
+    if (m_client.isRemote() || !HostManager::active().isLocal()) {
+        setNoProvider(false);
+        return;
+    }
+    QPointer<MainWindow> self(this);
+    HermesCli::run({QStringLiteral("status")}, this, [self](int code, const QString &out) {
+        if (!self || code != 0) return;
+        static const QRegularExpression none(QStringLiteral("Providers:\\s*none connected"));
+        const bool missing = out.contains(none);
+        self->setNoProvider(missing);
+    }, 30000);
+}
+
+LocalProviderDialog *MainWindow::openProviderSetup() {
+    if (m_providerDialog) {
+        m_providerDialog->raise();
+        m_providerDialog->activateWindow();
+        return m_providerDialog;
+    }
+    auto *dlg = new LocalProviderDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowModality(Qt::WindowModal);
+    connect(dlg, &LocalProviderDialog::applied, this, &MainWindow::providerApplied);
+    connect(dlg, &LocalProviderDialog::restored, this, &MainWindow::configRestored);
+    connect(dlg, &LocalProviderDialog::cloudSetupRequested, this, [this]() {
+        QTimer::singleShot(0, this, &MainWindow::openCloudProviderSetup);
+    });
+    connect(dlg, &LocalProviderDialog::setupRequested, this, [this]() {
+        QTimer::singleShot(0, this, [this]() { openHermesSetup(); });
+    });
+    m_providerDialog = dlg;
+    dlg->show();
+    return dlg;
+}
+
+void MainWindow::openCloudProviderSetup() {
+    QList<QStringList> advertised;
+    for (const auto &m : m_client.authMethods())
+        if (m.type == QLatin1String("terminal") && !m.args.isEmpty()) advertised << m.args;
+    const QStringList args = HermesCli::providerSetupArgs(advertised);
+    const QString command = QStringLiteral("hermes ") + args.join(QLatin1Char(' '));
+    if (m_client.isRemote() || !HostManager::active().isLocal()) {
+        QMessageBox::information(this, tr("Configure Provider"),
+            tr("Hermes runs on %1. Run this there, then restart the agent:\n\n    %2")
+                .arg(HostManager::active().displayName(), command));
+        return;
+    }
+    QString backup, error;
+    if (!HermesConfig::prepareExternalEdit(this, command, &backup, &error)) {
+        if (!error.isEmpty()) QMessageBox::warning(this, tr("Configure Provider"), error);
+        return;
+    }
+    const QString statusFile = HermesCli::openInTerminalTracked(args, &error);
+    if (!error.isEmpty()) {
+        QMessageBox::information(this, tr("Configure Provider"),
+            tr("Couldn't open a terminal (%1).\n\nRun this yourself, then restart the agent:\n\n    %2")
+                .arg(error, command));
+        return;
+    }
+    m_awaitingTerminalSetup = true;
+    watchTerminalSetup(statusFile);
+    updateUiState();
+}
+
+// Watch how the wizard in the terminal ended, so a failure (an unknown
+// option, a crash) is reported instead of looking like success.
+void MainWindow::watchTerminalSetup(const QString &statusFile) {
+    m_terminalSetupStatus = statusFile;
+    if (statusFile.isEmpty()) return;
+    if (!m_terminalSetupPoll) {
+        m_terminalSetupPoll = new QTimer(this);
+        m_terminalSetupPoll->setInterval(1000);
+        connect(m_terminalSetupPoll, &QTimer::timeout, this, &MainWindow::checkTerminalSetup);
+    }
+    m_terminalSetupPoll->start();
+}
+
+void MainWindow::checkTerminalSetup() {
+    if (m_terminalSetupStatus.isEmpty() || !m_awaitingTerminalSetup) {
+        if (m_terminalSetupPoll) m_terminalSetupPoll->stop();
+        return;
+    }
+    QFile f(m_terminalSetupStatus);
+    if (!f.open(QIODevice::ReadOnly)) return;
+    bool ok = false;
+    const int code = QString::fromUtf8(f.readAll()).trimmed().toInt(&ok);
+    if (!ok) return;
+    m_terminalSetupPoll->stop();
+    QFile::remove(m_terminalSetupStatus);
+    m_terminalSetupStatus.clear();
+    if (code == 0) return;
+    m_awaitingTerminalSetup = false;
+    showToast(code == 129
+                  ? tr("The terminal running Hermes's provider setup was closed before it finished. "
+                       "Check Settings › Connect a Local Model, or run it again.")
+                  : tr("Hermes's provider setup stopped with an error (exit code %1), so nothing may have been "
+                       "configured. The terminal shows why.").arg(code), 10000);
+    checkProvider();
+    updateUiState();
+}
+
+void MainWindow::setNoProvider(bool none) {
+    if (none == m_noProvider) return;
+    m_noProvider = none;
+    rebuildConfigCombos();   // no model picker for a model that can't be used
+    updateUiState();
+}
+
+void MainWindow::providerApplied(const QString &model, const QString &baseUrl) {
+    setNoProvider(false);
+    m_offerProviderSetup = false;
+    if (m_conn == Conn::Connected && !m_busy) {
+        startSession(cwd());   // a new session reads the new config; the model list refreshes
+        showToast(tr("Using %1 @ %2 — started a new session.").arg(model, baseUrl), 6000);
+    } else {
+        showToast(tr("Using %1 @ %2 — new sessions use it.").arg(model, baseUrl), 6000);
+    }
+    updateUiState();
+}
+
+void MainWindow::configRestored() {
+    checkProvider();
+    if (m_conn == Conn::Connected && !m_busy) {
+        startSession(cwd());
+        showToast(tr("Restored Hermes's config — started a new session with it."), 6000);
+    } else {
+        showToast(tr("Restored Hermes's config — new sessions use it."), 6000);
+    }
+}
+
 // ─── UI state ─────────────────────────────────────────────────────────────
 
 QString MainWindow::stateText() const { return m_stateLabel ? m_stateLabel->text() : QString(); }
@@ -2008,6 +2329,7 @@ void MainWindow::updateUiState() {
     case Conn::Connected:
         if (m_opening) { dot = "busy"; label = tr("Opening session…"); }
         else if (m_busy) { dot = "busy"; label = m_lastCommand.isEmpty() ? tr("Hermes is working…") : tr("Running %1…").arg(m_lastCommand.section(' ', 0, 0)); }
+        else if (session && m_noProvider) { dot = "warn"; label = tr("Ready · no model"); }
         else if (session) { dot = "ok"; label = tr("Ready"); }
         else { dot = "ok"; label = tr("Connected"); }
         break;
@@ -2019,10 +2341,41 @@ void MainWindow::updateUiState() {
     m_stateDot->setState(dot);
     m_stateLabel->setText(label);
 
-    if (m_conn == Conn::Failed) {
+    // Not installed is a setup step, not a crash: say so and offer the
+    // installer. Only for the local host and automatic resolution.
+    m_hermesMissing = m_conn == Conn::Failed && m_executable.isEmpty() && HostManager::active().isLocal()
+                      && !HermesSetup::executableResolves(HermesSetup::Environment::current());
+    if (m_conn == Conn::Failed && m_hermesMissing) {
+        m_chat->showBanner(QStringLiteral("warning"), tr("Hermes isn't installed"),
+                           tr("Consiglio needs Hermes Agent on this computer. Install it from here: the official "
+                              "installer takes a few minutes, and nothing is installed until you confirm."),
+                           {{QStringLiteral("app:install"), tr("Install Hermes…"), true},
+                            {QStringLiteral("app:agent-settings"), tr("Settings…"), false}});
+    } else if (m_conn == Conn::Failed) {
         m_chat->showBanner(QStringLiteral("error"), tr("Hermes isn't running"),
                            m_connError.isEmpty() ? tr("Consiglio couldn't connect to the Hermes agent.") : ui::maskSecrets(m_connError),
                            {{QStringLiteral("app:retry"), tr("Retry"), true}, {QStringLiteral("app:agent-settings"), tr("Settings…"), false}});
+    } else if (m_conn == Conn::Connected && m_awaitingTerminalSetup) {
+        m_chat->showBanner(QStringLiteral("info"), tr("Finish provider setup in the terminal"),
+                           tr("When Hermes's setup is done, reconnect so new sessions use the provider you chose."),
+                           {{QStringLiteral("app:terminal-setup-done"), tr("Done — Reconnect"), true},
+                            {QStringLiteral("app:config-backups"), tr("Undo…"), false}});
+    } else if (m_conn == Conn::Connected && m_offerProviderSetup && !m_client.isRemote()) {
+        m_chat->showBanner(QStringLiteral("info"), tr("Hermes is installed"),
+                           tr("Next, give it a model to talk to: a cloud provider or a model running on this computer."),
+                           {{QStringLiteral("app:configure-provider"), tr("Configure Provider…"), true},
+                            {QStringLiteral("app:dismiss-provider-offer"), tr("Later"), false}});
+    } else if (m_conn == Conn::Connected && m_noProvider && !m_client.isRemote()) {
+        m_chat->showBanner(QStringLiteral("warning"), tr("Hermes has no model yet"),
+                           tr("Hermes is running, but it isn't connected to an AI provider, so it can't answer. "
+                              "Connect a model running on this computer or your network (no key needed), or set up a cloud provider."),
+                           {{QStringLiteral("app:configure-provider"), tr("Connect a Model…"), true},
+                            {QStringLiteral("app:cloud-provider"), tr("Cloud Provider…"), false}});
+    } else if (m_conn == Conn::Connected && !m_providerProblem.isEmpty()) {
+        const bool restart = m_providerProblemAction == QLatin1String("app:restart");
+        m_chat->showBanner(QStringLiteral("error"), tr("The model server isn't usable yet"), m_providerProblem,
+                           {{m_providerProblemAction, restart ? tr("Restart Agent") : tr("Connect a Model…"), true},
+                            {QStringLiteral("app:dismiss-provider-problem"), tr("Dismiss"), false}});
     } else if (m_conn == Conn::Reconnecting) {
         m_chat->showBanner(QStringLiteral("warning"), tr("Reconnecting to Hermes"),
                            tr("Hermes restarted (an update, or it exited). Your session will be reopened automatically."));
@@ -2054,11 +2407,21 @@ void MainWindow::updateEmptyState() {
         m_chat->setEmptyState(tr("Reconnecting…"), tr("Hermes restarted. Your session will be reopened automatically."), {}, true);
         return;
     case Conn::Failed:
+        if (m_hermesMissing) {
+            m_chat->setEmptyState(tr("Hermes isn't installed"),
+                                  tr("Consiglio is a desktop client for Hermes Agent. Install Hermes to get started, "
+                                     "or point Consiglio at a hermes you already have."),
+                                  {QA{"app:install", tr("Install Hermes"), tr("Run the official installer from here"), "download", QString()},
+                                   QA{"app:agent-settings", tr("Hermes Settings"), tr("Use a different hermes executable"), "settings", sc("app:settings")},
+                                   QA{"app:retry", tr("Try Again"), tr("Look for Hermes again"), "refresh-cw", sc("app:restart")},
+                                   QA{"app:install-docs", tr("Install Guide"), tr("Hermes's install docs in your browser"), "book-open", QString()}});
+            return;
+        }
         m_chat->setEmptyState(tr("Hermes isn't running"),
                               tr("Check that Hermes is installed and on your PATH, or point Consiglio at it in Settings."),
                               {QA{"app:retry", tr("Try Again"), tr("Reconnect to Hermes"), "refresh-cw", sc("app:restart")},
                                QA{"app:agent-settings", tr("Hermes Settings"), tr("Executable, setup and diagnostics"), "settings", sc("app:settings")},
-                               QA{"app:install", tr("Install Hermes"), tr("Official installer and instructions"), "download", QString()},
+                               QA{"app:install", tr("Set Up Hermes"), tr("Install, or choose another hermes"), "download", QString()},
                                QA{"app:docs", tr("Documentation"), tr("Hermes docs in your browser"), "book-open", QString()}});
         return;
     case Conn::Connected:
@@ -2095,6 +2458,12 @@ void MainWindow::updateEmptyState() {
 }
 
 void MainWindow::updateModelLabel() {
+    if (m_noProvider && m_client.isReady()) {
+        m_modelLabel->setText(tr("No model"));
+        m_modelLabel->setToolTip(tr("Hermes isn't connected to an AI provider yet. Configure Provider… gives it one."));
+        m_modelLabel->setVisible(true);
+        return;
+    }
     QString model;
     for (const auto &o : m_client.configOptions()) {
         if (o.category != QLatin1String("model") && o.id != QLatin1String("model")) continue;
@@ -2139,10 +2508,24 @@ void MainWindow::beginTurnUi() {
     m_tokensLabel->clear();
     m_turnTimer->start();
     m_chat->setBusy(true, m_lastCommand.isEmpty() ? tr("Thinking") : tr("Running %1").arg(m_lastCommand.section(' ', 0, 0)));
+    m_turnLogOffset = QFileInfo(hermesErrorsLog()).exists() ? QFileInfo(hermesErrorsLog()).size() : 0;
+    ++m_providerCheckSeq;
+    if (!m_providerProblem.isEmpty()) m_providerProblem.clear();
+    if (!m_stallTimer) {
+        m_stallTimer = new QTimer(this);
+        m_stallTimer->setSingleShot(true);
+        m_stallTimer->setInterval(20000);
+        connect(m_stallTimer, &QTimer::timeout, this, [this]() {
+            // Nothing from the model yet: see whether its server answers.
+            if (m_busy && m_streamedChars == 0) checkEndpointDuringTurn();
+        });
+    }
+    m_stallTimer->start();
     updateUiState();
 }
 
 void MainWindow::endTurnUi() {
+    if (m_stallTimer) m_stallTimer->stop();
     m_chat->finalizeTurn();
     m_chat->setBusy(false);
     m_busy = false;

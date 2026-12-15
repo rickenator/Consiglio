@@ -26,8 +26,13 @@ data folder (`$HERMES_HOME`, `%LOCALAPPDATA%\hermes`, `~/.hermes`) for `config.y
 | Found | Default | Other choices |
 | --- | --- | --- |
 | an executable | **Use this Hermes as it is**: nothing stored, pinned or changed | a different executable; a separate copy |
-| data but no executable | a different executable | a separate copy; the official installer *with* the existing data, only after ticking a consent box |
-| nothing | open the official installer in a terminal | a different executable; **Skip for now** |
+| data but no executable | a different executable | a separate copy (never the installer over that data) |
+| nothing, or only leftovers of an unfinished install | the official installer, after a confirm: in a terminal when there is one, else in-app (`--non-interactive`, live output, Cancel) | a different executable; **Skip for now** (asks again next launch) |
+
+"Data" means `config.yaml`, `.env`, `state.db`, `sessions/`, `skills/` or `auth.json`. The install
+scripts check for `curl` and `git` first and refuse to run if any Hermes is already there (exit 3).
+A terminal run writes its exit status to a file the dialog watches, so a failure shows its reason
+and **Try again**, and Hermes is only taken once the installer has finished.
 
 A separate copy (Linux and macOS) runs the official `install.sh` with `HOME` and
 `HERMES_HOME` pointed into its own folder, so it can't touch `~/.hermes`, `~/.local/bin/hermes`
@@ -40,13 +45,39 @@ The packages themselves (the `.deb` has no maintainer scripts) never install or 
 `QT_QPA_PLATFORM=offscreen ./setuptour --out DIR [--theme light|dark] [--real]`
 (`--real` adds the two screens for the Hermes really installed on this machine, detected read-only).
 
+### API keys and provider: shown, then asked about
+
+When an existing environment has API keys or provider settings, the setup dialog shows the
+key variable **names** from `.env` and the process environment (values are never read into the
+result, shown or logged) together with `model.provider`, `model.default` and `model.base_url`
+from `config.yaml`. It then asks whether to include them:
+
+- **Use this Hermes as it is**: its keys and provider stay in place; nothing is copied or changed.
+- **Install a separate copy**: off by default; when ticked, `.env` is copied into the copy's
+  `HERMES_HOME` (mode 0600) and the three `model.*` keys are written with the copy's own
+  `hermes config set` after the install.
+- **Fresh install with API-key variables exported**: ticked = inherited; unticked = those
+  variable names are removed from every Hermes process Consiglio starts.
+
+### Connecting a model: the probe runs by itself and scans the LAN
+
+After an install the connect-a-model dialog opens by itself (and the "Hermes has no model
+yet" banner opens it too). The probe runs on open with no click: it checks Ollama, LM Studio,
+llama.cpp and the common 8000/8081/8084 ports on this computer **and sweeps the attached LAN
+subnets** (one /24 per interface; a TCP connect sweep first, then `GET /v1/models`), and fills
+the model list from the best answer. Probing does not need Hermes installed — only applying
+the setting does. When the server is Ollama, `GET /api/ps` supplies the model that is actually
+loaded (and the context it runs with): loaded models are listed first and selected by default,
+so a fresh session uses the warm model instead of waiting on a cold load.
+
 ## Testing safely
 
 `ConsiglioHermes --sandbox` (or `CONSIGLIO_SANDBOX=1`, or `--sandbox=DIR`) runs the client
 against a throwaway folder for both Consiglio settings and `HERMES_HOME`. It does not read
-or write `~/.hermes`. A **Sandbox** badge is shown in the status bar. `HERMES_BIN` /
-`HERMES_HOME` and `--hermes` also work for a lighter override. See the top-level
-[README](../README.md#testing-safely).
+or write `~/.hermes`; Hermes child processes get `HOME` inside the sandbox too, so launcher
+shims Hermes writes stay there instead of the real `~/.local/bin`. A **Sandbox** badge is
+shown in the status bar. `HERMES_BIN` / `HERMES_HOME` and `--hermes` also work for a lighter
+override. See the top-level [README](../README.md#testing-safely).
 
 The session sidebar lists **current** Hermes sessions from `$HERMES_HOME/state.db` (and
 from `session/list`), newest first, read-only. It is not a separate Consiglio transcript
@@ -58,7 +89,7 @@ store.
   (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash` on Linux, macOS and WSL2;
   `iex (irm https://hermes-agent.nousresearch.com/install.ps1)` on Windows). Then configure a
   provider with `hermes setup` or `hermes model`, and check it with `hermes doctor`.
-- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
+- **CMake 3.16+, a C++17 compiler and Qt 5** (Core, Gui, Widgets, Svg, Network, Test). On Debian/Ubuntu: `sudo apt install build-essential cmake qtbase5-dev libqt5svg5-dev`.
   On macOS: `brew install cmake qt@5`, then pass `-DCMAKE_PREFIX_PATH="$(brew --prefix qt@5)"`
   to CMake. On Windows: Qt 5.15 for MSVC and Visual Studio 2019+. CI builds and tests it on
   Linux, Windows, macOS Intel and Apple Silicon.
@@ -169,8 +200,8 @@ code until it exits, and work interrupted by a restart is not replayed. Saved se
 
 - **No pinned path or version.** The executable is resolved on every launch: an explicit
   path, else `$HERMES_BIN`, else `PATH`, else the standard install locations
-  (`~/.local/bin`, `~/.hermes/hermes-agent/venv/bin`, `/usr/local/bin`, `/opt/homebrew/bin`,
-  `~/bin`). Nothing about a particular version is stored.
+  (`~/.local/bin`, `~/.hermes/hermes-agent/.hermes/bin`, `/usr/local/bin`, `/opt/homebrew/bin`,
+  `~/bin`, and the older `~/.hermes/hermes-agent/venv/bin`). Nothing about a particular version is stored.
 - **Negotiated, not assumed.** `initialize` offers ACP v1, `clientInfo` and no client-side
   `fs`/`terminal` methods. The client records whatever `protocolVersion`, `agentInfo` and
   `agentCapabilities` the agent returns. It lists sessions only when

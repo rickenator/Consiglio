@@ -2,6 +2,10 @@
 #include <QStylePainter>
 #include "uiutil.h"
 
+#include <QGuiApplication>
+#include <QScreen>
+#include <QWindow>
+
 #include "theme.h"
 
 #include <QAction>
@@ -86,6 +90,21 @@ public:
     }
 };
 } // namespace
+
+void refit(QWidget *w) {
+    if (!w) return;
+    QLayout *l = w->layout();
+    if (!l) return;
+    l->invalidate();
+    l->activate();
+    const int width = qMax(w->minimumWidth(), w->width());
+    int h = l->hasHeightForWidth() ? l->totalHeightForWidth(width) : l->totalSizeHint().height();
+    h = qMax(h, l->totalMinimumSize().height());
+    if (const QScreen *screen = w->windowHandle() ? w->windowHandle()->screen() : QGuiApplication::primaryScreen())
+        h = qMin(h, qRound(screen->availableGeometry().height() * 0.92));
+    w->setMinimumHeight(h);
+    w->resize(width, h);
+}
 
 void fitOnShow(QWidget *dialog) {
     if (!dialog || dialog->property("fitOnShow").toBool()) return;
