@@ -121,7 +121,8 @@ live test against a real `hermes` runs only when one is on `PATH`.
   like any other command, the config pickers, Stop and the disconnected state, and
   multi-session tabs: background streaming, preserved transcripts/drafts, per-tab
   session ids and config pickers, resuming from the rail, busy-close confirmation,
-  tab shortcuts and background permission routing.
+  tab shortcuts and background permission routing, renaming through `/title`,
+  tab tooltips/status descriptions, and persisted open tabs across restarts.
 - `test_hermessetup` builds a fake `HOME` and checks detection order (`HERMES_BIN`, `PATH`,
   standard folders), that detection is read-only, that an existing Hermes is offered first and
   **Use as it is** leaves every file, `HERMES_HOME` and the stored path untouched, that the
@@ -138,8 +139,9 @@ live test against a real `hermes` runs only when one is on `PATH`.
 
 `uitour` is a screenshot tour, not a test:
 `QT_QPA_PLATFORM=offscreen ./uitour --out DIR [--theme light|dark] [--real]`. Without
-`--real` it uses the fake agent; the tour includes `two-tabs` and `two-tabs-switch`
-screens. With `--real` it uses the `hermes` on `PATH`, which
+`--real` it uses the fake agent; the tour includes `two-tabs`, `two-tabs-switch`,
+`tabs-context-menu` and `tab-rename-dialog` screens. `--size WxH` sets the main
+window size (default 1280x820). With `--real` it uses the `hermes` on `PATH`, which
 needs a configured model provider.
 
 ## The interface
@@ -152,16 +154,28 @@ needs a configured model provider.
  status:   ● state · Hermes version … model · context bar · turn timer · tokens
 ```
 
-- **Session tabs.** Each tab is its own Hermes session with its own `hermes acp`
-  process and conversation pane. Hidden tabs stay mounted: a background tab keeps
-  streaming, and switching back preserves its transcript, scroll position, composer
-  draft and any turn in flight. **New Session** (Ctrl+N), the tab strip's **+** and
+- **Session tabs.** The strip under the toolbar lists your open Hermes sessions,
+  one per tab (with a small "Sessions" caption and a **+** button). Each tab is its
+  own Hermes session with its own `hermes acp` process and conversation pane. A
+  tab shows its Hermes session title once one is set, or **New session** before
+  that. Rename a tab by double-clicking it or right-clicking → **Rename…**; this
+  opens the real `/title` command dialog prefilled with the current title and
+  updates the tab when Hermes reports the new title. Tab tooltips and accessible
+  descriptions say what the tab is (`Open session: <title> · <cwd> — click to
+  switch, × to close`), and the status dot names its state (Working / Needs
+  approval / Idle). Hidden tabs stay mounted: a background tab keeps streaming,
+  and switching back preserves its transcript, scroll position, composer draft
+  and any turn in flight. **New Session** (Ctrl+N), the tab strip's **+** and
   Ctrl+T open a new tab (a fresh window's first empty tab is reused for the first
   session); resuming a saved session from the rail or File → Recent Sessions opens
   it in a new tab, or switches to its tab if that Hermes session id is already open.
+  Open tab session ids (in order) and the active tab are remembered in settings
+  (`tabs/open`, `tabs/active`) and restored on the next launch after the client
+  connects; ids Hermes no longer knows are dropped, an empty "New session" tab is
+  never saved, and a restore never fights a session the user already started.
   Closing the last tab closes the window. A busy tab asks before closing/stopping.
-  Right-clicking a tab offers Close / Close Other Tabs / Close All Tabs; each tab
-  shows a status dot (busy, needs approval, error, ready). The toolbar's config
+  Right-clicking a tab offers Rename… / Close / Close Other Tabs / Close All Tabs;
+  the active tab has an accent border. The toolbar's config
   pickers and the status bar follow the active tab; approval prompts from a
   background tab are routed to that tab's agent and mark its dot.
 
@@ -199,6 +213,7 @@ needs a configured model provider.
 | New Session (new tab) | Ctrl+N |
 | New Tab | Ctrl+T |
 | Close Tab | Ctrl+W |
+| Rename tab | Double-click the tab, or right-click → Rename… |
 | Next / previous tab | Ctrl+Tab / Ctrl+Shift+Tab |
 | Jump to tab 1…9 | Ctrl+1 … Ctrl+9 |
 | Command palette | Ctrl+K (also Ctrl+Shift+P) |

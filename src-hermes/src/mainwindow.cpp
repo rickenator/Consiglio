@@ -207,6 +207,7 @@ public:
     }
     std::function<void()> onActivate;
     std::function<void()> onCloseRequested;
+    std::function<void()> onRename;
     std::function<void(const QPoint &)> onContextMenu;
 
 protected:
@@ -214,6 +215,14 @@ protected:
         if (e->button() == Qt::LeftButton && onActivate) onActivate();
         else if (e->button() == Qt::MiddleButton && onCloseRequested) onCloseRequested();
         QFrame::mousePressEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton && onRename) {
+            onRename();
+            e->accept();
+            return;
+        }
+        QFrame::mouseDoubleClickEvent(e);
     }
     void contextMenuEvent(QContextMenuEvent *e) override {
         if (onContextMenu) onContextMenu(e->globalPos());
@@ -459,6 +468,14 @@ void MainWindow::setupTabStrip() {
     sl->setContentsMargins(t.px(8), t.px(4), t.px(8), t.px(4));
     sl->setSpacing(t.px(6));
 
+    m_tabCaption = new QLabel(tr("Sessions"), strip);
+    m_tabCaption->setObjectName(QStringLiteral("tabStripCaption"));
+    m_tabCaption->setProperty("role", QStringLiteral("section"));
+    m_tabCaption->setContentsMargins(t.px(4), 0, t.px(10), 0);
+    ui::describe(m_tabCaption, tr("Sessions"),
+                 tr("Open Hermes sessions, one per tab — click a tab to switch, × to close"));
+    sl->addWidget(m_tabCaption, 0, Qt::AlignVCenter);
+
     auto *scroll = new TabScrollArea(strip);
     scroll->setObjectName(QStringLiteral("tabScroll"));
     scroll->setFrameShape(QFrame::NoFrame);
@@ -482,8 +499,8 @@ void MainWindow::setupTabStrip() {
     m_newTabBtn->setIconSize(QSize(t.px(16), t.px(16)));
     m_newTabBtn->setFixedSize(t.px(34), t.px(34));
     m_newTabBtn->setCursor(Qt::PointingHandCursor);
-    ui::describe(m_newTabBtn, tr("New Tab"),
-                 ui::withShortcut(tr("Open a new session in a new tab"), QKeySequence(Qt::CTRL | Qt::Key_T)));
+    ui::describe(m_newTabBtn, tr("New session tab"),
+                 ui::withShortcut(tr("New session tab"), QKeySequence(Qt::CTRL | Qt::Key_T)));
     connect(m_newTabBtn, &QToolButton::clicked, this, [this]() { newTab(); });
     sl->addWidget(m_newTabBtn, 0, Qt::AlignVCenter);
 
@@ -826,18 +843,19 @@ void MainWindow::updateTabChrome(Tab *tab) {
     if (!tab || !tab->alive) return;
     const QString title = tab->title.isEmpty() ? tr("New session") : tab->title;
     const QString dot = tabDotState(tab);
-    QString status;
-    if (tab->approvals > 0) status = tr("Needs approval");
-    else if (tab->conn == Conn::Failed) status = tr("Not connected");
-    else if (tab->conn == Conn::Connecting) status = tr("Connecting…");
-    else if (tab->conn == Conn::Reconnecting) status = tr("Reconnecting…");
-    else if (tab->busy) status = tr("Working…");
-    else if (tab->opening) status = tr("Opening session…");
-    else if (tab->active && tab->noProvider) status = tr("Ready · no model");
-    else if (tab->active) status = tr("Ready");
-    else status = tr("Connected");
+    // The dot's own label is deliberately plain: Working / Needs approval / Idle.
+    QString dotText;
+    if (tab->approvals > 0) dotText = tr("Needs approval");
+    else if (tab->conn == Conn::Failed) dotText = tr("Not connected");
+    else if (tab->conn == Conn::Connecting || tab->conn == Conn::Reconnecting
+             || tab->busy || tab->opening) dotText = tr("Working");
+    else if (tab->active && tab->noProvider) dotText = tr("No model");
+    else dotText = tr("Idle");
 
-    if (auto *d = qobject_cast<ui::StatusDot *>(tab->dot.data())) d->setState(dot);
+    if (auto *d = qobject_cast<ui::StatusDot *>(tab->dot.data())) {
+        d->setState(dot);
+        ui::describe(d, tr("Status: %1").arg(dotText), tr("Status: %1").arg(dotText));
+    }
     if (auto *el = qobject_cast<ui::ElidedLabel *>(tab->label.data())) el->setFullText(title);
     if (auto *frame = tab->button.data()) {
         const bool active = isActiveTab(tab);
@@ -847,15 +865,16 @@ void MainWindow::updateTabChrome(Tab *tab) {
             frame->style()->polish(frame);
             frame->update();
         }
-        QString tip = tr("%1 — %2").arg(title, status);
-        if (!tab->cwd.isEmpty()) tip += QStringLiteral("\n") + QDir::toNativeSeparators(tab->cwd);
+        const QString where = tab->cwd.isEmpty() ? QString() : QDir::toNativeSeparators(tab->cwd);
+        const QString summary = where.isEmpty()
+            ? tr("Open session: %1 — click to switch, × to close").arg(title)
+            : tr("Open session: %1 · %2 — click to switch, × to close").arg(title, where);
+        QString tip = summary + QLatin1Char('\n') + tr("Status: %1").arg(dotText);
         if (tab->client && !tab->client->sessionId().isEmpty())
-            tip += QStringLiteral("\n") + tr("Session %1").arg(tab->client->sessionId());
-        tip += QStringLiteral("\n") + tr("Click to switch · middle-click or Ctrl+W to close");
-        ui::describe(frame, tr("Session tab: %1 (%2)").arg(title, status), tip);
-        frame->setAccessibleDescription(status);
+            tip += QLatin1Char('\n') + tr("Session %1").arg(tab->client->sessionId());
+        ui::describe(frame, tr("Open session: %1").arg(title), tip);
         if (auto *closeBtn = frame->findChild<QToolButton *>(QStringLiteral("tabClose")))
-            ui::describe(closeBtn, tr("Close tab: %1").arg(title),
+            ui::describe(closeBtn, tr("Close session: %1").arg(title),
                          ui::withShortcut(tr("Close this session tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
     }
 }
@@ -1001,6 +1020,10 @@ void MainWindow::addTabButton(const std::shared_ptr<Tab> &tab) {
         if (i >= 0) closeTab(i);
     });
     frame->onContextMenu = [this, tab](const QPoint &pos) { showTabMenu(tab, pos); };
+    frame->onRename = [this, tab]() {
+        const int i = indexOfTab(tab.get());
+        if (i >= 0) renameTab(i);
+    };
 
     tab->button = frame;
     tab->dot = dot;
@@ -1009,26 +1032,253 @@ void MainWindow::addTabButton(const std::shared_ptr<Tab> &tab) {
     m_tabRow->adjustSize();
 }
 
+QMenu *MainWindow::createTabMenu(int index) {
+    const auto tab = tabAt(index);
+    if (!tab) return nullptr;
+    auto *menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("tabContextMenu"));
+    menu->setToolTipsVisible(true);
+    QAction *rename = menu->addAction(theme().icon(QStringLiteral("pencil")), tr("Rename…"));
+    ui::describe(rename, tr("Rename this Hermes session (double-click the tab)"));
+    connect(rename, &QAction::triggered, this, [this, index]() { renameTab(index); });
+    menu->addSeparator();
+    QAction *close = menu->addAction(theme().icon(QStringLiteral("x")), tr("Close Tab"));
+    ui::describe(close, ui::withShortcut(tr("Close this tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
+    QAction *others = menu->addAction(tr("Close Other Tabs"));
+    QAction *all = menu->addAction(tr("Close All Tabs"));
+    connect(close, &QAction::triggered, this, [this, index]() { closeTab(index); });
+    connect(others, &QAction::triggered, this, [this, index]() {
+        for (int i = m_tabs.size() - 1; i >= 0; --i)
+            if (i != index) closeTab(i);
+    });
+    connect(all, &QAction::triggered, this, [this]() {
+        for (int i = m_tabs.size() - 1; i >= 0; --i) closeTab(i);
+    });
+    return menu;
+}
+
+void MainWindow::renameTab(int index) {
+    if (index < 0 || index >= m_tabs.size()) return;
+    if (index != m_activeTab) activateTab(index);
+    if (m_conn != Conn::Connected) {
+        showToast(tr("Hermes isn't connected yet."));
+        return;
+    }
+    // The real /title command UI, prefilled with this tab's current title.
+    triggerCommand(QStringLiteral("title"));
+}
+
 void MainWindow::showTabMenu(const std::shared_ptr<Tab> &tab, const QPoint &globalPos) {
     if (!tab) return;
     const int index = indexOfTab(tab.get());
     if (index < 0) return;
-    QMenu menu(this);
-    menu.setToolTipsVisible(true);
-    QAction *close = menu.addAction(theme().icon(QStringLiteral("x")), tr("Close Tab"));
-    ui::describe(close, ui::withShortcut(tr("Close this tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
-    QAction *others = menu.addAction(tr("Close Other Tabs"));
-    QAction *all = menu.addAction(tr("Close All Tabs"));
-    QAction *picked = menu.exec(globalPos);
-    if (!picked) return;
-    if (picked == close) {
-        closeTab(index);
-    } else if (picked == others) {
-        for (int i = m_tabs.size() - 1; i >= 0; --i)
-            if (i != index) closeTab(i);
-    } else if (picked == all) {
-        for (int i = m_tabs.size() - 1; i >= 0; --i) closeTab(i);
+    QScopedPointer<QMenu> menu(createTabMenu(index));
+    if (!menu) return;
+    menu->exec(globalPos);
+}
+
+// ─── Persisted tabs ───────────────────────────────────────────────────────
+// Remember open session ids in order and which one was active. An empty
+// "New session" tab has no Hermes session id and is never persisted.
+
+void MainWindow::persistTabs() {
+    if (m_restoring) return;
+    QSettings s;
+    QStringList ids, cwds, titles;
+    int activeSaved = -1;
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        const auto &t = m_tabs.at(i);
+        if (!t || !t->alive || !t->client) continue;
+        const QString id = t->client->sessionId();
+        if (id.isEmpty()) continue;
+        if (i == m_activeTab) activeSaved = ids.size();
+        ids << id;
+        QString dir = t->cwd.isEmpty() ? t->client->sessionCwd() : t->cwd;
+        cwds << dir;
+        QString title = t->title;
+        if (i == m_activeTab && !m_sessionTitle.isEmpty()) title = m_sessionTitle;
+        titles << title;
     }
+    if (ids.isEmpty()) {
+        s.remove(QStringLiteral("tabs/open"));
+        s.remove(QStringLiteral("tabs/cwds"));
+        s.remove(QStringLiteral("tabs/titles"));
+        s.setValue(QStringLiteral("tabs/active"), -1);
+        return;
+    }
+    s.setValue(QStringLiteral("tabs/open"), ids);
+    s.setValue(QStringLiteral("tabs/cwds"), cwds);
+    s.setValue(QStringLiteral("tabs/titles"), titles);
+    s.setValue(QStringLiteral("tabs/active"), activeSaved);
+}
+
+void MainWindow::clearPersistedTabs() {
+    QSettings s;
+    s.remove(QStringLiteral("tabs/open"));
+    s.remove(QStringLiteral("tabs/cwds"));
+    s.remove(QStringLiteral("tabs/titles"));
+    s.setValue(QStringLiteral("tabs/active"), -1);
+}
+
+void MainWindow::maybeRestoreTabs() {
+    if (m_restoreDone) return;
+    m_restoreDone = true;
+    if (m_restoring || m_conn != Conn::Connected) return;
+    QSettings s;
+    const QStringList ids = s.value(QStringLiteral("tabs/open")).toStringList();
+    if (ids.isEmpty()) return;
+    // A command-line/rail action that already started a session wins; never
+    // fight the user's explicit choice.
+    if (!isPristine(activeTab())) return;
+    if (m_client && !m_client->canResumeSessions()) return;
+    const QStringList cwds = s.value(QStringLiteral("tabs/cwds")).toStringList();
+    const QStringList titles = s.value(QStringLiteral("tabs/titles")).toStringList();
+    const int active = s.value(QStringLiteral("tabs/active"), -1).toInt();
+    const QString ws = QSettings().value(QStringLiteral("session/workspace")).toString();
+    const QString fallbackDir = (!ws.isEmpty() && QDir(ws).exists()) ? ws : QDir::homePath();
+    for (int i = 0; i < ids.size(); ++i) {
+        const QString id = ids.at(i).trimmed();
+        if (id.isEmpty()) continue;
+        bool duplicate = false;
+        for (const auto &e : qAsConst(m_restoreQueue))
+            if (e.id == id) duplicate = true;
+        if (duplicate) continue;
+        QString dir = i < cwds.size() ? cwds.at(i) : QString();
+        if (dir.isEmpty() || !QDir(dir).exists()) dir = fallbackDir;
+        const QString title = i < titles.size() ? titles.at(i) : QString();
+        m_restoreQueue.append(RestoreEntry{id, dir, title});
+        if (i == active) m_restoreActiveId = id;
+    }
+    if (m_restoreQueue.isEmpty()) {
+        persistTabs();
+        return;
+    }
+    m_restoring = true;
+    restoreNextTab();
+}
+
+void MainWindow::restoreNextTab() {
+    if (m_restoreQueue.isEmpty()) {
+        finishRestoreTabs();
+        return;
+    }
+    const RestoreEntry e = m_restoreQueue.takeFirst();
+    auto *cur = activeTab();
+    if (!cur) {
+        m_restoring = false;
+        return;
+    }
+    if (isPristine(cur)) {
+        // Reuse the pristine initial tab for the first session that opens.
+        auto shared = activeTabShared();
+        shared->restoring = true;
+        shared->restoreId = e.id;
+        shared->resumeTitle = e.title;
+        openResumeOnTab(shared, e.id, e.cwd);
+        // openResumeOnTab clears title for a fresh open; restore the saved one.
+        shared->restoring = true;
+        shared->restoreId = e.id;
+        shared->resumeTitle = e.title;
+        shared->title = e.title;
+        m_sessionTitle = e.title;
+        m_cwd = shared->cwd;
+        updateTabChrome(shared.get());
+        if (m_rail) m_rail->setSessionActive(false, e.title.isEmpty() ? tr("New session") : e.title,
+                                              e.cwd, QString());
+    } else {
+        auto tab = createTab(e.cwd);
+        tab->restoring = true;
+        tab->restoreId = e.id;
+        tab->resumeTitle = e.title;
+        tab->title = e.title;
+        tab->pendingOpen = 2;
+        tab->pendingResumeId = e.id;
+        tab->pendingCwd = e.cwd;
+        updateTabChrome(tab.get());
+        startTabClient(tab);
+    }
+}
+
+void MainWindow::handleRestoreSuccess(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->restoring) return;
+    tab->restoring = false;
+    restoreNextTab();
+}
+
+void MainWindow::resetTabToPristine(const std::shared_ptr<Tab> &tab) {
+    if (!tab) return;
+    tab->opening = false;
+    tab->active = false;
+    tab->busy = false;
+    tab->title.clear();
+    tab->restoreId.clear();
+    tab->resumeTitle.clear();
+    tab->restoring = false;
+    tab->everOpened = false;
+    tab->pendingOpen = 0;
+    tab->pendingResumeId.clear();
+    tab->pendingCwd.clear();
+    tab->pendingPrompt.clear();
+    tab->pendingTitle.clear();
+    tab->noProvider = false;
+    QString ws = QSettings().value(QStringLiteral("session/workspace")).toString();
+    if (ws.isEmpty() || !QDir(ws).exists()) ws = QDir::homePath();
+    tab->cwd = ws;
+    tab->conn = (tab->client && tab->client->isConnected()) ? Conn::Connected : Conn::Failed;
+    tab->connError.clear();
+    if (tab->chat) {
+        tab->chat->clearConversation();
+        tab->chat->hideBanner();
+        tab->chat->setComposerEnabled(true, tr("Message Hermes…   / for commands"));
+    }
+    if (isActiveTab(tab.get())) {
+        m_sessionTitle.clear();
+        m_conn = tab->conn;
+        m_connError.clear();
+        loadTabState(tab.get());
+        updateUiState();
+    }
+    updateTabChrome(tab.get());
+}
+
+void MainWindow::handleRestoreFailure(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->restoring) return;
+    ++m_restoreDropped;
+    const bool wasActive = isActiveTab(tab.get());
+    tab->restoring = false;
+    if (wasActive) {
+        resetTabToPristine(tab);
+    } else {
+        const int idx = indexOfTab(tab.get());
+        if (idx >= 0) closeTab(idx);
+    }
+    restoreNextTab();
+}
+
+void MainWindow::finishRestoreTabs() {
+    m_restoring = false;
+    m_restoreQueue.clear();
+    int target = -1;
+    int firstRestored = -1;
+    for (int i = 0; i < m_tabs.size(); ++i) {
+        const auto &t = m_tabs.at(i);
+        if (!t || !t->alive || !t->client) continue;
+        if (t->client->sessionId().isEmpty()) continue;
+        if (firstRestored < 0) firstRestored = i;
+        if (target < 0 && !m_restoreActiveId.isEmpty() && t->restoreId == m_restoreActiveId)
+            target = i;
+    }
+    if (target < 0) target = firstRestored;
+    if (target >= 0) {
+        if (target != m_activeTab) activateTab(target);
+    }
+    updateAllTabChromes();
+    persistTabs();
+    if (m_restoreDropped > 0) {
+        showToast(tr("%n saved session(s) were no longer available.", nullptr, m_restoreDropped), 6000);
+    }
+    m_restoreDropped = 0;
+    m_restoreActiveId.clear();
 }
 
 bool MainWindow::isPristine(const Tab *tab) const {
@@ -1096,6 +1346,7 @@ void MainWindow::activateTab(int index) {
     updateAllTabChromes();
     if (tab->button && m_tabScroll) m_tabScroll->ensureWidgetVisible(tab->button.data(), theme().px(24), 0);
     emit activeTabChanged(index);
+    persistTabs();
 }
 
 void MainWindow::startTabClient(const std::shared_ptr<Tab> &tab) {
@@ -1220,6 +1471,7 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         else {
             tab->title = title;
             updateTabChrome(tab.get());
+            persistTabs();
         }
     });
     connect(c, &AcpClient::commandsUpdated, this, [this, tab, alive, active]() {
@@ -1378,13 +1630,17 @@ void MainWindow::onTabConnected(const std::shared_ptr<Tab> &tab) {
         } else {
             tab->opening = true;
             tab->active = false;
-            tab->title.clear();
+            tab->title = kind == 2 ? tab->resumeTitle : QString();
             tab->cwd = dir;
             tab->everOpened = true;
             if (tab->chat) tab->chat->clearConversation();
             const bool ok = kind == 1 ? tab->client->newSession(dir) : tab->client->resumeSession(sid, dir);
             if (!ok) {
                 tab->opening = false;
+                if (tab->restoring) {
+                    handleRestoreFailure(tab);
+                    return;
+                }
                 if (tab->chat) tab->chat->appendNotice(tr("Couldn't open the session in this tab."), ChatBlock::Error);
             }
             updateTabChrome(tab.get());
@@ -1435,6 +1691,8 @@ void MainWindow::onTabReady(const std::shared_ptr<Tab> &tab) {
         }
     }
     updateTabChrome(tab.get());
+    if (tab->restoring) handleRestoreSuccess(tab);
+    else persistTabs();
 }
 
 void MainWindow::onTabError(const std::shared_ptr<Tab> &tab, const QString &message) {
@@ -1516,6 +1774,10 @@ void MainWindow::onTabTurnFailed(const std::shared_ptr<Tab> &tab, const QString 
 
 void MainWindow::onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QString &message) {
     if (!tab || !tab->alive) return;
+    if (tab->restoring) {
+        handleRestoreFailure(tab);
+        return;
+    }
     tab->opening = false;
     tab->active = false;
     if (tab->chat) {
@@ -1529,6 +1791,10 @@ void MainWindow::onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QStri
 
 void MainWindow::onTabProcessExited(const std::shared_ptr<Tab> &tab, int code) {
     if (!tab || !tab->alive) return;
+    if (tab->restoring) {
+        handleRestoreFailure(tab);
+        return;
+    }
     if (tab->busy) {
         tab->busy = false;
         if (tab->chat) { tab->chat->finalizeTurn(); tab->chat->setBusy(false); }
@@ -1582,6 +1848,7 @@ void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QSt
         if (!hasModelOption && tab->client->availableModels().isEmpty()) tab->noProvider = true;
     }
     updateTabChrome(tab.get());
+    persistTabs();
 }
 
 void MainWindow::openNewSessionOnTab(const std::shared_ptr<Tab> &tab, const QString &dir) {
@@ -1589,6 +1856,8 @@ void MainWindow::openNewSessionOnTab(const std::shared_ptr<Tab> &tab, const QStr
     tab->opening = true;
     tab->active = false;
     tab->title.clear();
+    tab->resumeTitle.clear();
+    tab->restoreId.clear();
     tab->cwd = dir;
     tab->everOpened = true;
     if (tab->chat) tab->chat->clearConversation();
@@ -1605,6 +1874,8 @@ void MainWindow::openResumeOnTab(const std::shared_ptr<Tab> &tab, const QString 
     tab->opening = true;
     tab->active = false;
     tab->title.clear();
+    tab->resumeTitle.clear();
+    tab->restoreId.clear();
     tab->cwd = dir;
     tab->everOpened = true;
     if (tab->chat) tab->chat->clearConversation();
@@ -1717,6 +1988,8 @@ bool MainWindow::closeTab(int index) {
     }
     if (m_tabs.size() == 1) {
         // The last tab closing means the window closes, as in a tabbed editor.
+        clearPersistedTabs();
+        m_suppressPersist = true;
         close();
         return true;
     }
@@ -1741,6 +2014,7 @@ bool MainWindow::closeTab(int index) {
         --m_activeTab;
     }
     emit tabCountChanged(m_tabs.size());
+    persistTabs();
     return true;
 }
 
@@ -2780,6 +3054,7 @@ void MainWindow::onConnected() {
                 openProviderSetup();
         });
     }
+    maybeRestoreTabs();
 }
 
 void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
@@ -2816,6 +3091,10 @@ void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {
 
 void MainWindow::onReady() {
     m_opening = false;
+    if (auto *t = activeTab(); t && t->restoring && !t->resumeTitle.isEmpty()) {
+        m_sessionTitle = t->resumeTitle;
+        t->title = t->resumeTitle;
+    }
     setActive(true);
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
@@ -2847,6 +3126,8 @@ void MainWindow::onReady() {
     }
     updateUiState();
     refreshSessionList();
+    if (auto tab = activeTabShared(); tab && tab->restoring) handleRestoreSuccess(tab);
+    else persistTabs();
 }
 
 void MainWindow::onError(const QString &message) {
@@ -2958,7 +3239,12 @@ void MainWindow::updateContextTrend() {
 
 void MainWindow::onSessionTitle(const QString &title) {
     m_sessionTitle = title;
+    if (auto *t = activeTab()) {
+        t->title = title;
+        updateTabChrome(t);
+    }
     if (m_active) setActive(true);
+    persistTabs();
 }
 
 void MainWindow::onCommandsUpdated() {
@@ -3105,6 +3391,12 @@ void MainWindow::checkEndpointDuringTurn() {
 }
 
 void MainWindow::onSessionFailed(const QString &message) {
+    if (auto tab = activeTabShared()) {
+        if (tab->restoring) {
+            handleRestoreFailure(tab);
+            return;
+        }
+    }
     m_opening = false;
     setActive(false);
     if (!m_pendingPrompt.isEmpty() && m_chat->composerText().isEmpty()) m_chat->setComposerText(m_pendingPrompt);
@@ -3215,6 +3507,7 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
     }
     startDiscovery(false);
     updateUiState();
+    persistTabs();
 }
 
 // ─── App actions ──────────────────────────────────────────────────────────
@@ -3823,6 +4116,7 @@ void MainWindow::updateResponsive() {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    if (!m_suppressPersist) persistTabs();
     for (const auto &tab : qAsConst(m_tabs))
         if (tab && tab->client) tab->client->shutdown();
     event->accept();

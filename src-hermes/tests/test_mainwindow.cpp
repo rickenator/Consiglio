@@ -13,10 +13,12 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QMenuBar>
@@ -24,6 +26,7 @@
 #include <QStatusBar>
 #include <QAbstractButton>
 #include <QMessageBox>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QToolButton>
@@ -141,6 +144,7 @@ private slots:
         QFile::remove(m_log);
         writeWrapper();
         CommandCatalog::clearCache();
+        QSettings().remove(QStringLiteral("tabs"));
     }
 
     // Commands come from Hermes (ACP + /commands pages), quietly.
@@ -996,6 +1000,228 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(tabChatText(w.data(), 1).contains(QStringLiteral("permission:selected/opt-yes-7f3")), 8000);
         QVERIFY(!tabChatText(w.data(), 0).contains(QStringLiteral("permission:selected")));
         QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(1), QStringLiteral("ok"), 8000);
+    }
+
+    // ── Tab UX: rename, clarity, persistence ─────────────────────────────
+    void tabRenameUsesTitleCommandAndUpdatesLabel() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->runCommand(QStringLiteral("/title Original")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Original"), 5000);
+
+        // Right-click menu keeps Close / Close Others / Close All and adds Rename….
+        QScopedPointer<QMenu> menu(w->createTabMenu(0));
+        QVERIFY(menu);
+        QStringList texts;
+        for (QAction *a : menu->actions()) if (!a->isSeparator()) texts << a->text();
+        QVERIFY2(texts.contains(QStringLiteral("Rename…")), qPrintable(texts.join('|')));
+        QVERIFY2(texts.contains(QStringLiteral("Close Tab")), qPrintable(texts.join('|')));
+        QVERIFY2(texts.contains(QStringLiteral("Close Other Tabs")), qPrintable(texts.join('|')));
+        QVERIFY2(texts.contains(QStringLiteral("Close All Tabs")), qPrintable(texts.join('|')));
+
+        // Double-click opens the real /title command UI, prefilled.
+        QString seenPrefill;
+        bool answered = false;
+        QTimer::singleShot(80, this, [&]() {
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 8000) {
+                for (QWidget *top : QApplication::topLevelWidgets()) {
+                    auto *host = qobject_cast<CommandHostDialog *>(top);
+                    if (!host || !host->isVisible() || host->plan().name != QLatin1String("title")) continue;
+                    seenPrefill = host->textArgument();
+                    host->setTextArgument(QStringLiteral("Renamed tab"));
+                    answered = true;
+                    QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+                    return;
+                }
+                QTest::qWait(30);
+            }
+        });
+        QWidget *btn = w->tabButton(0);
+        QVERIFY(btn);
+        QTest::mouseDClick(btn, Qt::LeftButton, Qt::NoModifier, QPoint(btn->width() / 2, btn->height() / 2));
+        QVERIFY2(answered, "the /title dialog never opened");
+        QCOMPARE(seenPrefill, QStringLiteral("Original"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Renamed tab"), 8000);
+        QVERIFY(w->tabButton(0)->accessibleName().contains(QStringLiteral("Renamed tab")));
+        bool loggedTitle = false;
+        for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+            for (const auto &b : o.value("params").toObject().value("prompt").toArray())
+                if (b.toObject().value("text").toString() == QLatin1String("/title Renamed tab")) loggedTitle = true;
+        }
+        QVERIFY2(loggedTitle, "rename must go through Hermes /title");
+    }
+
+    void backgroundSessionTitleUpdatesItsTabLabel() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+        // A title update arriving on a background tab must relabel that tab.
+        QVERIFY(w->tabClient(0)->runQuietCommand(QStringLiteral("/title Background notes")) != 0);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Background notes"), 8000);
+        QVERIFY(w->tabTitle(1) != QLatin1String("Background notes"));
+        // Same for the active tab.
+        QVERIFY(w->tabClient(1)->runQuietCommand(QStringLiteral("/title Active notes")) != 0);
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(1), QStringLiteral("Active notes"), 8000);
+        QCOMPARE(w->tabTitle(0), QStringLiteral("Background notes"));
+    }
+
+    void tabStripTooltipsAndStatusDotDescribeState() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->runCommand(QStringLiteral("/title Alpha")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Alpha"), 5000);
+        QWidget *btn = w->tabButton(0);
+        QVERIFY(btn);
+        QVERIFY2(btn->toolTip().contains(QStringLiteral("Open session: Alpha")), qPrintable(btn->toolTip()));
+        QVERIFY(btn->toolTip().contains(QStringLiteral("click to switch")));
+        QVERIFY(btn->toolTip().contains(QString::fromUtf8("× to close")));
+        QVERIFY(btn->accessibleName().contains(QStringLiteral("Open session")));
+        QVERIFY(btn->accessibleDescription().contains(QStringLiteral("Open session: Alpha")));
+        QVERIFY(btn->accessibleDescription().contains(QStringLiteral("click to switch")));
+        QCOMPARE(btn->property("active").toBool(), true);
+        auto *dot = btn->findChild<QWidget *>(QStringLiteral("statusDot"));
+        QVERIFY(dot);
+        QVERIFY2(dot->toolTip().contains(QStringLiteral("Idle")), qPrintable(dot->toolTip()));
+        QVERIFY(dot->accessibleName().contains(QStringLiteral("Idle")));
+
+        // Working while a turn is in flight.
+        QVERIFY(w->runCommand(QStringLiteral("slow")));
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("busy"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(dot->toolTip().contains(QStringLiteral("Working")), 5000);
+        QVERIFY(dot->accessibleName().contains(QStringLiteral("Working")));
+        w->action(QStringLiteral("app:stop"))->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(dot->toolTip().contains(QStringLiteral("Idle")), 5000);
+
+        // Needs approval while an approval prompt is open.
+        QVERIFY(w->runCommand(QStringLiteral("permission")));
+        QDialog *perm = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((perm = [&]() -> QDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<QDialog *>(t);
+                    d && d->isVisible() && d->objectName() == QLatin1String("permissionDialog"))
+                    return d;
+            }
+            return nullptr;
+        }()) != nullptr, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(dot->toolTip().contains(QStringLiteral("Needs approval")), 5000);
+        QVERIFY(dot->accessibleName().contains(QStringLiteral("Needs approval")));
+        perm->reject();
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabStatus(0), QStringLiteral("ok"), 8000);
+
+        // New-tab affordance explains itself, and the strip carries a caption.
+        QToolButton *plus = w->tabStrip()->findChild<QToolButton *>(QStringLiteral("newTabButton"));
+        QVERIFY(plus);
+        QCOMPARE(plus->toolTip(), QStringLiteral("New session tab (Ctrl+T)"));
+        QLabel *caption = w->tabStrip()->findChild<QLabel *>(QStringLiteral("tabStripCaption"));
+        QVERIFY(caption);
+        QCOMPARE(caption->text(), QStringLiteral("Sessions"));
+
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        QCOMPARE(w->tabButton(0)->property("active").toBool(), false);
+        QCOMPARE(w->tabButton(1)->property("active").toBool(), true);
+    }
+
+    void tabsPersistAndRestoreAcrossWindows() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QSettings().remove(QStringLiteral("tabs"));
+        QString id0, id1;
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QVERIFY(waitDiscovered(w.data()));
+            QVERIFY(w->runCommand(QStringLiteral("/title Alpha")));
+            QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Alpha"), 5000);
+            id0 = w->tabClient(0)->sessionId();
+            QVERIFY(!id0.isEmpty());
+            QVERIFY(w->newTab());
+            QVERIFY(waitTabReady(w.data(), 1));
+            QVERIFY(w->runCommand(QStringLiteral("/title Beta")));
+            QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(1), QStringLiteral("Beta"), 5000);
+            id1 = w->tabClient(1)->sessionId();
+            QVERIFY(id1 != id0);
+            w->activateTab(0);
+            QCOMPARE(QSettings().value(QStringLiteral("tabs/open")).toStringList(), (QStringList{id0, id1}));
+            QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 0);
+            w->close();
+        }
+        QScopedPointer<MainWindow> w2(makeWindow());
+        QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(waitTabReady(w2.data(), 0) && waitTabReady(w2.data(), 1), 15000);
+        QCOMPARE(w2->tabClient(0)->sessionId(), id0);
+        QCOMPARE(w2->tabClient(1)->sessionId(), id1);
+        QCOMPARE(w2->tabTitle(0), QStringLiteral("Alpha"));
+        QCOMPARE(w2->tabTitle(1), QStringLiteral("Beta"));
+        QCOMPARE(w2->activeTabIndex(), 0);
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/open")).toStringList(), (QStringList{id0, id1}));
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 0);
+    }
+
+    void closingTabClearsItsPersistedId() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QSettings().remove(QStringLiteral("tabs"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        const QString id0 = w->tabClient(0)->sessionId();
+        QVERIFY(!id0.isEmpty());
+        QVERIFY(w->newTab());
+        QVERIFY(waitTabReady(w.data(), 1));
+        const QString id1 = w->tabClient(1)->sessionId();
+        QVERIFY(!id1.isEmpty() && id1 != id0);
+        QTRY_VERIFY_WITH_TIMEOUT(QSettings().value(QStringLiteral("tabs/open")).toStringList().contains(id1), 5000);
+        QVERIFY(w->closeTab(1));
+        QTRY_COMPARE_WITH_TIMEOUT(QSettings().value(QStringLiteral("tabs/open")).toStringList(),
+                                  QStringList{id0}, 5000);
+        QVERIFY(!QSettings().value(QStringLiteral("tabs/open")).toStringList().contains(id1));
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 0);
+    }
+
+    void unknownPersistedTabIsDropped() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint' "
+                                    "FAKE_ACP_BAD_SESSIONS=S-missing"));
+        QSettings s;
+        s.remove(QStringLiteral("tabs"));
+        s.setValue(QStringLiteral("tabs/open"), QStringList{QStringLiteral("S-missing"), QStringLiteral("S-keep")});
+        s.setValue(QStringLiteral("tabs/cwds"), QStringList{QStringLiteral("/tmp"), QStringLiteral("/tmp")});
+        s.setValue(QStringLiteral("tabs/titles"), QStringList{QStringLiteral("Gone"), QStringLiteral("Kept")});
+        s.setValue(QStringLiteral("tabs/active"), 1);
+        QScopedPointer<MainWindow> w(makeWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabCount() == 1 && w->tabClient(0)->sessionId() == QLatin1String("S-keep")
+                                 && waitTabReady(w.data(), 0), 15000);
+        QCOMPARE(w->tabTitle(0), QStringLiteral("Kept"));
+        QCOMPARE(w->activeTabIndex(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(QSettings().value(QStringLiteral("tabs/open")).toStringList(),
+                                  QStringList{QStringLiteral("S-keep")}, 5000);
+        QVERIFY(!QSettings().value(QStringLiteral("tabs/open")).toStringList().contains(QStringLiteral("S-missing")));
+    }
+
+    void emptyNewSessionTabIsNeverPersisted() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QSettings s;
+        s.remove(QStringLiteral("tabs"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isConnected(), 15000);
+        QCOMPARE(w->tabTitle(0), QStringLiteral("New session"));
+        w->close();
+        QVERIFY(QSettings().value(QStringLiteral("tabs/open")).toStringList().isEmpty());
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/active"), -1).toInt(), -1);
+
+        // A blank/empty saved id is skipped, not turned into a session.
+        QSettings().setValue(QStringLiteral("tabs/open"), QStringList{QString()});
+        QSettings().setValue(QStringLiteral("tabs/active"), 0);
+        QScopedPointer<MainWindow> w2(makeWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(w2->client()->isConnected(), 15000);
+        QTest::qWait(300);
+        QCOMPARE(w2->tabCount(), 1);
+        QCOMPARE(w2->tabTitle(0), QStringLiteral("New session"));
+        QVERIFY(w2->tabClient(0)->sessionId().isEmpty());
     }
 };
 

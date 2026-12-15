@@ -846,7 +846,12 @@ def main():
             forks.append(params.get("sessionId"))
             respond(rid, {"sessionId": "S-fork-%d" % len(forks)})
         elif method == "session/resume":
-            respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
+            bad = [x for x in os.environ.get("FAKE_ACP_BAD_SESSIONS", "").split(",") if x]
+            if params.get("sessionId") in bad:
+                send({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32602, "message": "unknown session: %s" % params.get("sessionId")}})
+            else:
+                respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
         elif method == "session/load":
             chunk(params.get("sessionId"), "replayed")
             respond(rid, {})

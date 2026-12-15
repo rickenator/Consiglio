@@ -78,6 +78,11 @@ public:
     // Close a tab (asks first when its turn is running). Closing the last tab
     // closes the window.
     bool closeTab(int index);
+    // Rename a tab's Hermes session through the real /title command UI
+    // (prefilled with its current title).
+    void renameTab(int index);
+    // The tab's right-click menu (Rename…, Close, Close Other Tabs, Close All Tabs).
+    QMenu *createTabMenu(int index);
     FilePane *filesPane() const { return m_files; }
     SessionRail *rail() const { return m_rail; }
     CommandPalette *palette() const { return m_palette; }
@@ -205,6 +210,10 @@ private:
         int approvals = 0;              // pending permission prompts for this tab
         bool everOpened = false;
         bool alive = true;
+        // Persisted-session restore (one launch only).
+        bool restoring = false;
+        QString restoreId;
+        QString resumeTitle;
     };
 
     void init(const Options &options);
@@ -251,6 +260,15 @@ private:
     void onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QString &sessionId);
     void cancelTabPermission(AcpClient *client, const QString &key);
     void showTabMenu(const std::shared_ptr<Tab> &tab, const QPoint &globalPos);
+    // Open tabs' Hermes session ids, order and active tab survive a restart.
+    void persistTabs();
+    void clearPersistedTabs();
+    void maybeRestoreTabs();
+    void restoreNextTab();
+    void finishRestoreTabs();
+    void handleRestoreSuccess(const std::shared_ptr<Tab> &tab);
+    void handleRestoreFailure(const std::shared_ptr<Tab> &tab);
+    void resetTabToPristine(const std::shared_ptr<Tab> &tab);
     void updateContextDisplay(int used, int size);
     void clearContextDisplay();
     QString permKey(AcpClient *client, const QString &requestKey) const;
@@ -303,6 +321,7 @@ private:
     QList<std::shared_ptr<Tab>> m_tabs;
     int m_activeTab = -1;
     QWidget *m_tabStrip = nullptr;
+    QLabel *m_tabCaption = nullptr;
     QScrollArea *m_tabScroll = nullptr;
     QWidget *m_tabRow = nullptr;
     QHBoxLayout *m_tabRowLayout = nullptr;
@@ -395,5 +414,13 @@ private:
     bool m_pendingKeepOpen = false;
     bool m_pendingReseedAfter = true;
     enum class CommandUiWait { None, Seed, Apply, Persist } m_commandUiWait = CommandUiWait::None;
+
+    struct RestoreEntry { QString id, cwd, title; };
+    QList<RestoreEntry> m_restoreQueue;
+    QString m_restoreActiveId;
+    int m_restoreDropped = 0;
+    bool m_restoreDone = false;
+    bool m_restoring = false;
+    bool m_suppressPersist = false;
 };
 

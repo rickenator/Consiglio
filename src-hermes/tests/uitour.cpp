@@ -19,6 +19,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QMenu>
 #include <QMenuBar>
@@ -36,6 +37,7 @@
 static QString g_out;
 static QString g_prefix;
 static int g_n = 0;
+static QSize g_size(1280, 820);
 static QTextStream g_log(stdout);
 
 static bool waitFor(const std::function<bool()> &pred, int ms) {
@@ -283,6 +285,10 @@ int main(int argc, char **argv) {
     };
     const bool real = args.contains(QStringLiteral("--real"));
     const QString themeName = arg(QStringLiteral("--theme"), QStringLiteral("dark"));
+    const QString sizeArg = arg(QStringLiteral("--size"), QStringLiteral("1280x820"));
+    const QStringList wh = sizeArg.split(QLatin1Char('x'));
+    if (wh.size() == 2 && wh.at(0).toInt() > 0 && wh.at(1).toInt() > 0)
+        g_size = QSize(wh.at(0).toInt(), wh.at(1).toInt());
     g_out = QDir(arg(QStringLiteral("--out"), QStringLiteral("screenshots"))).absolutePath();
     g_prefix = (real ? QStringLiteral("real-") : QStringLiteral("mock-")) + themeName;
     QDir().mkpath(g_out);
@@ -309,6 +315,7 @@ int main(int argc, char **argv) {
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     QSettings().setValue(QStringLiteral("appearance/theme"), themeName);
     QSettings().setValue(QStringLiteral("session/workspace"), QDir::currentPath());
+    QSettings().remove(QStringLiteral("tabs"));
     Theme::instance().setMode(Theme::modeFromName(themeName));
     Theme::instance().apply(&app);
 
@@ -317,7 +324,7 @@ int main(int argc, char **argv) {
     MainWindow::Options opts;
     opts.centerOnScreen = false;
     MainWindow w(opts);
-    w.resize(1280, 820);
+    w.resize(g_size);
     w.move(0, 0);
     w.show();
     QTest::qWait(30);
@@ -360,6 +367,24 @@ int main(int argc, char **argv) {
         shot(&w, "two-tabs-switch");
         w.activateTab(1);
         settle(300);
+        // Tab context menu and the real /title rename dialog (prefilled).
+        if (QMenu *tabMenu = w.createTabMenu(1)) {
+            QWidget *tabBtn = w.tabButton(1);
+            const QPoint at = tabBtn ? tabBtn->mapTo(&w, QPoint(0, tabBtn->height() + 2))
+                                     : QPoint(300, 56);
+            tabMenu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{tabMenu, at}}, "tabs-context-menu");
+            tabMenu->hide();
+            tabMenu->deleteLater();
+        }
+        if (QDialog *rename = w.createCommandDialog(QStringLiteral("title"))) {
+            rename->show();
+            rename->resize(rename->sizeHint().expandedTo(QSize(560, 360)));
+            settle(200);
+            shot(rename, "tab-rename-dialog");
+            rename->deleteLater();
+        }
         w.runCommand(QStringLiteral("slow"));
         settle(1200);
         shot(&w, "busy");
@@ -411,7 +436,7 @@ int main(int argc, char **argv) {
     w.resize(800, 720);
     settle(400);
     shot(&w, "narrow");
-    w.resize(1280, 820);
+    w.resize(g_size);
     settle(300);
 
     if (!real) {
@@ -427,7 +452,7 @@ int main(int argc, char **argv) {
         bad.executable = QStringLiteral("/nonexistent/hermes");
         bad.centerOnScreen = false;
         MainWindow failed(bad);
-        failed.resize(1280, 820);
+        failed.resize(g_size);
         failed.show();
         waitFor([&]() { return failed.stateText() == QObject::tr("Not connected"); }, 8000);
         settle(500);
