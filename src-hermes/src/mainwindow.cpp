@@ -344,6 +344,11 @@ void MainWindow::init(const Options &options) {
     }
 }
 
+QString MainWindow::currentLocalExecutable() const {
+    if (!m_executable.isEmpty()) return m_executable;
+    return HermesSetup::launchExecutable();
+}
+
 void MainWindow::connectToHermes() {
     if (!m_client) return;
     m_conn = Conn::Connecting;
@@ -401,7 +406,7 @@ void MainWindow::connectToHermes() {
     m_remoteOpts.clear();
     m_remoteExe.clear();
     m_client->clearRemote();
-    const QString exe = !m_executable.isEmpty() ? m_executable : HermesSetup::launchExecutable();
+    const QString exe = currentLocalExecutable();
     m_launchExe = exe;
     if (!m_client->launch(exe)) {
         m_conn = Conn::Failed;
@@ -1284,6 +1289,7 @@ void MainWindow::resetTabToPristine(const std::shared_ptr<Tab> &tab) {
 
 void MainWindow::handleRestoreFailure(const std::shared_ptr<Tab> &tab) {
     if (!tab || !tab->restoring) return;
+    if (tab->chat) tab->chat->cancelRestoreReplay();
     ++m_restoreDropped;
     const bool wasActive = isActiveTab(tab.get());
     tab->restoring = false;
@@ -1481,21 +1487,28 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     });
     connect(c, &AcpClient::messageChunk, this, [this, tab, alive, active](const QString &text) {
         if (!alive()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) {
+            tab->chat->appendRestoreReplayAgentChunk(text);
+            return;
+        }
         if (active()) onMessageChunk(text);
         else onTabMessageChunk(tab, text);
     });
     connect(c, &AcpClient::thoughtChunk, this, [this, tab, alive, active](const QString &text) {
         if (!alive()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) return;
         if (active()) onThoughtChunk(text);
         else if (tab->chat) tab->chat->appendThoughtChunk(text);
     });
     connect(c, &AcpClient::toolCallStarted, this, [this, tab, alive, active](const QString &id, const QString &title, const QString &kind) {
         if (!alive()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) return;
         if (active()) onToolCallStarted(id, title, kind);
         else onTabToolCallStarted(tab, id, title, kind);
     });
     connect(c, &AcpClient::toolCallUpdated, this, [this, tab, alive, active](const QString &id, const QString &status, const QString &output) {
         if (!alive()) return;
+        if (tab->chat && tab->chat->isRestoringReplay()) return;
         if (active()) onToolCallUpdated(id, status, output);
         else if (tab->chat) tab->chat->updateToolCall(id, status, output);
     });
@@ -1582,6 +1595,15 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         if (!alive()) return;
         if (active()) onSessionRestored(sessionId);
         else onTabSessionRestored(tab, sessionId);
+    });
+    connect(c, &AcpClient::sessionRestoreStarted, this, [this, tab, alive](const QString &) {
+        if (!alive()) return;
+        if (tab->chat) tab->chat->beginRestoreReplay();
+    });
+    connect(c, &AcpClient::userMessageChunk, this, [this, tab, alive](const QString &text) {
+        if (!alive()) return;
+        if (tab->chat && tab->chat->isRestoringReplay())
+            tab->chat->appendRestoreReplayUserChunk(text);
     });
     connect(c, &AcpClient::quietCommandFinished, this, [this, alive, active](const QString &command, const QString &output, bool ok, int token) {
         if (alive() && active()) onQuietCommandFinished(command, output, ok, token);
@@ -1841,6 +1863,7 @@ void MainWindow::onTabTurnFailed(const std::shared_ptr<Tab> &tab, const QString 
 
 void MainWindow::onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QString &message) {
     if (!tab || !tab->alive) return;
+    if (tab->chat) tab->chat->cancelRestoreReplay();
     if (tab->restoring) {
         handleRestoreFailure(tab);
         return;
@@ -1858,6 +1881,7 @@ void MainWindow::onTabSessionFailed(const std::shared_ptr<Tab> &tab, const QStri
 
 void MainWindow::onTabProcessExited(const std::shared_ptr<Tab> &tab, int code) {
     if (!tab || !tab->alive) return;
+    if (tab->chat) tab->chat->cancelRestoreReplay();
     if (tab->restoring) {
         handleRestoreFailure(tab);
         return;
@@ -1906,6 +1930,7 @@ void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QSt
     SessionMetrics::instance().beginSession(tab->client->sessionId());
     if (tab->chat) {
         tab->chat->hideBanner();
+        tab->chat->finishRestoreReplay();
         tab->chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
     }
     if (!tab->client->isRemote()
@@ -3292,6 +3317,14 @@ SettingsDialog *MainWindow::openSettings(const QString &page) {
                 if (tab && tab->client) tab->client->setAutoRestart(on);
         });
         connect(dlg, &SettingsDialog::executableChanged, this, [this]() {
+            const bool local = HostManager::active().isLocal();
+            if (local) {
+                const QString exe = currentLocalExecutable();
+                m_launchExe = exe;
+                for (const auto &tab : qAsConst(m_tabs))
+                    if (tab && tab->client && !tab->client->isRemote())
+                        tab->client->setRequestedExecutable(exe);
+            }
             if (m_conn == Conn::Failed) connectToHermes();
             else showToast(tr("The new Hermes executable is used the next time the agent restarts."), 6000);
         });
@@ -3723,6 +3756,7 @@ void MainWindow::onTurnCompleted(const QString &stopReason, qint64 inputTokens, 
 }
 
 void MainWindow::onProcessExited(int code) {
+    if (m_chat) m_chat->cancelRestoreReplay();
     if (m_busy) endTurnUi();
     m_opening = false;
     setActive(false);
@@ -3833,6 +3867,7 @@ void MainWindow::checkEndpointDuringTurn() {
 }
 
 void MainWindow::onSessionFailed(const QString &message) {
+    if (m_chat) m_chat->cancelRestoreReplay();
     if (auto tab = activeTabShared()) {
         if (tab->restoring) {
             handleRestoreFailure(tab);
@@ -3943,6 +3978,7 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
     setActive(true);
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
+    m_chat->finishRestoreReplay();
     m_chat->appendNotice(tr("Reconnected — session restored"), ChatBlock::Success);
     if (auto t = activeTabShared()) applyRememberedConfig(t);
     rebuildConfigCombos();
@@ -4047,6 +4083,15 @@ void MainWindow::onPaletteAction(const QString &id) {
         m_turnError = false;
         m_turnErrorText.clear();
         if (m_conn == Conn::Failed && !m_client->isConnected()) { connectToHermes(); return; }
+        if (HostManager::active().isLocal() && !m_client->isRemote()) {
+            // Restart Agent re-reads the saved executable override: a new
+            // Settings path (or clearing it) applies now, not only on relaunch.
+            const QString exe = currentLocalExecutable();
+            m_launchExe = exe;
+            for (const auto &tab : qAsConst(m_tabs))
+                if (tab && tab->client && !tab->client->isRemote())
+                    tab->client->setRequestedExecutable(exe);
+        }
         m_conn = Conn::Reconnecting;
         m_connError = tr("Restarting Hermes…");
         updateUiState();
@@ -4291,8 +4336,10 @@ void MainWindow::updateUiState() {
     m_stateLabel->setText(label);
 
     // Not installed is a setup step, not a crash: say so and offer the
-    // installer. Only for the local host and automatic resolution.
-    m_hermesMissing = m_conn == Conn::Failed && m_executable.isEmpty() && HostManager::active().isLocal()
+    // installer. Only for the local host and automatic resolution (a pinned
+    // override that doesn't resolve is a path error, not a missing install).
+    const bool pinnedOverride = !m_executable.isEmpty() || !HermesSetup::launchExecutable().isEmpty();
+    m_hermesMissing = m_conn == Conn::Failed && !pinnedOverride && HostManager::active().isLocal()
                       && !HermesSetup::executableResolves(HermesSetup::Environment::current());
     if (m_conn == Conn::Failed && m_hermesMissing) {
         m_chat->showBanner(QStringLiteral("warning"), tr("Hermes isn't installed"),

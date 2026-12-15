@@ -212,23 +212,36 @@ void HermesSetupDialog::build() {
 
     const auto &d = m_detection;
     QString subtitle;
-    if (sandboxed() && !d.executableFound())
+    QString title;
+    QString icon;
+    if (sandboxed() && !d.executableFound()) {
         subtitle = tr("Sandbox mode: no hermes was found. An install goes inside %1 and touches nothing "
                       "outside it.").arg(QDir::toNativeSeparators(m_env.sandboxRoot));
-    else if (d.workingHermesFound())
-        subtitle = tr("Consiglio found a Hermes Agent on this computer. Choose how to use it — nothing is "
-                      "installed or changed until you continue.");
-    else if (d.dataExists)
-        subtitle = tr("Consiglio found Hermes data but no hermes executable. Nothing is installed or changed "
-                      "until you continue.");
-    else if (!d.brokenExecutable.isEmpty())
-        subtitle = tr("A previous Hermes install didn't finish: the hermes it left behind doesn't run. "
-                      "Installing again finishes it; nothing of yours is there to replace.");
-    else
-        subtitle = tr("Consiglio talks to Hermes Agent, which isn't installed yet.");
-    l->addWidget(header(d.anythingFound() ? "shield-check" : "download",
-                        d.workingHermesFound() ? tr("Existing Hermes found") : tr("Set up Hermes Agent"),
-                        subtitle, this));
+        title = d.workingHermesFound() ? tr("Existing Hermes found") : tr("Set up Hermes Agent");
+        icon = d.anythingFound() ? "shield-check" : "download";
+    } else if (!d.executableProblem.isEmpty()) {
+        title = tr("Hermes executable not found");
+        icon = "triangle-alert";
+        subtitle = d.workingHermesFound()
+            ? tr("%1 Choose another hermes executable, or continue with the Hermes found on this "
+                 "computer instead (that clears the invalid path).").arg(d.executableProblem)
+            : tr("%1 Choose another hermes executable, or install a fresh copy.").arg(d.executableProblem);
+    } else {
+        if (d.workingHermesFound())
+            subtitle = tr("Consiglio found a Hermes Agent on this computer. Choose how to use it — nothing is "
+                          "installed or changed until you continue.");
+        else if (d.dataExists)
+            subtitle = tr("Consiglio found Hermes data but no hermes executable. Nothing is installed or changed "
+                          "until you continue.");
+        else if (!d.brokenExecutable.isEmpty())
+            subtitle = tr("A previous Hermes install didn't finish: the hermes it left behind doesn't run. "
+                          "Installing again finishes it; nothing of yours is there to replace.");
+        else
+            subtitle = tr("Consiglio talks to Hermes Agent, which isn't installed yet.");
+        title = d.workingHermesFound() ? tr("Existing Hermes found") : tr("Set up Hermes Agent");
+        icon = d.anythingFound() ? "shield-check" : "download";
+    }
+    l->addWidget(header(icon, title, subtitle, this));
 
     // What was found.
     m_details = new QWidget(this);
@@ -421,6 +434,7 @@ void HermesSetupDialog::build() {
     else if (sandboxed()) selectOption(Option::InstallSeparate);
     else if (!d.dataExists) selectOption(Option::InstallOfficial);
     else selectOption(Option::ChooseExecutable);
+    if (!d.executableProblem.isEmpty()) setStatus(d.executableProblem, true);
 }
 
 void HermesSetupDialog::rebuildDetails() {
@@ -428,7 +442,7 @@ void HermesSetupDialog::rebuildDetails() {
     auto *dl = qobject_cast<QVBoxLayout *>(m_details->layout());
     while (QLayoutItem *it = dl->takeAt(0)) { if (it->widget()) it->widget()->deleteLater(); delete it; }
     const auto &d = m_detection;
-    if (!d.anythingFound() && d.hermesBinProblem.isEmpty()) return;
+    if (!d.anythingFound() && d.hermesBinProblem.isEmpty() && d.executableProblem.isEmpty()) return;
     QVBoxLayout *cl = nullptr;
     auto *c = card(m_details, &cl);
     auto *grid = new QGridLayout();
@@ -443,11 +457,21 @@ void HermesSetupDialog::rebuildDetails() {
         grid->addWidget(v, row, 1);
         ++row;
     };
+    if (!d.pinnedExecutable.isEmpty()) {
+        addRow(tr("Configured"),
+               mono(d.executableProblem.isEmpty() ? d.pinnedExecutable
+                                                  : tr("%1  (invalid)").arg(d.pinnedExecutable), c));
+    }
     if (d.executableFound()) {
         addRow(tr("Version"), mono(d.version.isEmpty() ? tr("unknown (hermes --version gave no answer)") : d.version, c));
         const QString src = d.source == QLatin1String("HERMES_BIN") ? tr("from $HERMES_BIN")
                           : d.source == QLatin1String("PATH") ? tr("on PATH") : tr("in a standard install folder");
         addRow(tr("Executable"), mono(QStringLiteral("%1\n(%2)").arg(d.executable, src), c));
+    }
+    if (!d.executableProblem.isEmpty()) {
+        auto *prob = text(d.executableProblem, "error", c);
+        prob->setObjectName(QStringLiteral("setupExecutableProblem"));
+        addRow(tr("Problem"), prob);
     }
     if (!d.hermesBinProblem.isEmpty()) addRow(tr("Note"), text(d.hermesBinProblem, "faint", c));
     if (d.dataExists) {

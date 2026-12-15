@@ -316,6 +316,9 @@ private:
     // visibly, each time a turn finishes normally.
     void pumpPromptQueue();
     QStringList m_promptQueue;
+    // The executable a local launch/restart should use right now: --hermes
+    // when given, else the latest saved Settings override (or automatic).
+    QString currentLocalExecutable() const;
     // /branch through ACP session/fork.
     QPointer<CommandHostDialog> m_forkDialog;
     QString m_forkTitle;

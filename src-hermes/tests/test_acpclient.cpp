@@ -39,6 +39,7 @@ private slots:
     void relaunchWorksAfterAgentExit();
     void agentUpdateAndRestartRestoresSession();
     void manualRestartRestoresSession();
+    void restartUsesUpdatedExecutableAndReportsBadOverride();
     void restartGivesUpAfterMaxAttempts();
     void protocolDriftIsTolerated();
     void resumeFallsBackToLoadSession();
@@ -519,6 +520,64 @@ void AcpClientTest::manualRestartRestoresSession() {
     QTRY_COMPARE_WITH_TIMEOUT(restored.count(), 1, 10000);
     QCOMPARE(client.sessionId(), sid);
     QCOMPARE(versionChanged.count(), 1);
+}
+
+void AcpClientTest::restartUsesUpdatedExecutableAndReportsBadOverride() {
+    REQUIRE_PYTHON();
+    QVERIFY(writeWrapper("1.0.0", "full"));
+    const QString pathA = m_dir->filePath("hermes");
+    const QString pathB = m_dir->filePath("alt/hermes");
+    QDir().mkpath(QFileInfo(pathB).absolutePath());
+    {
+        QFile f(pathB);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QString("#!/bin/sh\nexport FAKE_ACP_VERSION='2.0.0' FAKE_ACP_CAPS='full' "
+                        "FAKE_ACP_LOG='%1'\nexec '%2' '%3' \"$@\"\n")
+                    .arg(m_dir->filePath("alt-agent.log"), m_python, QStringLiteral(FAKE_ACP_SCRIPT))
+                    .toUtf8());
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+
+    AcpClient client;
+    QSignalSpy connected(&client, &AcpClient::connected);
+    QSignalSpy ready(&client, &AcpClient::ready);
+    QVERIFY(client.launch(pathA));
+    QTRY_COMPARE_WITH_TIMEOUT(connected.count(), 1, 10000);
+    QVERIFY(client.newSession(m_dir->path()));
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 10000);
+    const QString sid = client.sessionId();
+    QCOMPARE(client.resolvedExecutable(), pathA);
+
+    // A newly saved executable path is used on the next restart.
+    QSignalSpy restored(&client, &AcpClient::sessionRestored);
+    client.setRequestedExecutable(pathB);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(restored.count(), 1, 10000);
+    QCOMPARE(client.resolvedExecutable(), pathB);
+    QCOMPARE(client.agentVersion(), QStringLiteral("2.0.0"));
+    QCOMPARE(client.sessionId(), sid);
+
+    // A bogus override surfaces a clear error (never silently falls back to
+    // the old executable), and fixing it recovers.
+    const QString bogus = m_dir->filePath("missing/hermes-bogus");
+    QSignalSpy errors(&client, &AcpClient::errorOccurred);
+    client.setRequestedExecutable(bogus);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(errors.count(), 1, 5000);
+    const QString err = errors.first().at(0).toString();
+    QVERIFY2(err.contains(bogus), qPrintable(err));
+    QVERIFY2(err.contains("can't be used"), qPrintable(err));
+    QVERIFY(!client.isConnected());
+    QCOMPARE(client.resolvedExecutable(), bogus);
+
+    client.setRequestedExecutable(pathB);
+    QSignalSpy recovered(&client, &AcpClient::sessionRestored);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(recovered.count(), 1, 10000);
+    QCOMPARE(client.resolvedExecutable(), pathB);
+    QCOMPARE(client.sessionId(), sid);
+    QCOMPARE(client.agentVersion(), QStringLiteral("2.0.0"));
 }
 
 void AcpClientTest::restartGivesUpAfterMaxAttempts() {

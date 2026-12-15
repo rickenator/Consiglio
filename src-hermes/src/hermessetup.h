@@ -75,6 +75,10 @@ public:
         // next to it: what an install that failed part-way leaves behind.
         // Not a working Hermes; installing again may finish it.
         QString brokenExecutable;
+        // An explicit executable pinned in Settings (or by the first-run
+        // "use a different hermes" choice), and why it can't be used.
+        QString pinnedExecutable;
+        QString executableProblem;
 
         // A Hermes that is really there (runs, or has the user's data).
         bool workingHermesFound() const { return executableFound() && brokenExecutable.isEmpty(); }
@@ -119,6 +123,10 @@ public:
     // an explicit path (Settings / "use a different hermes" / --hermes), the
     // separate copy's launcher, else $HERMES_BIN, PATH and the standard folders.
     static bool executableResolves(const Environment &env);
+    // Why `exe` can't be used as the hermes executable ("" when it can): a
+    // path must exist, be a file and be executable; a bare name must resolve
+    // on PATH.
+    static QString executableProblem(const QString &exe);
     // The hermes this run of Consiglio was launched with (--hermes PATH),
     // shared with HermesCli; not persisted.
     static void setRunExecutable(const QString &path);

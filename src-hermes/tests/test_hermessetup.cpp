@@ -445,6 +445,33 @@ private slots:
         QCOMPARE(HermesSetup::launchExecutable(), other);
     }
 
+    // #139: a bogus override saved in Settings is called out explicitly in the
+    // first-run setup screen, not hidden behind the generic "Existing Hermes
+    // found"; continuing with the existing Hermes clears it and recovers.
+    void bogusOverrideShowsInvalidPathErrorInSetup() {
+        makeExistingInstall();
+        const QString bogus = QDir(m_root->path()).filePath("nonexistent/hermes-bogus");
+        HermesCli::setExecutableOverride(bogus);
+        QVERIFY(HermesSetup::shouldPrompt(env()));
+        const auto d = HermesSetup::detect(env());
+        QVERIFY2(!d.executableProblem.isEmpty(), "detection missed the invalid override");
+        QVERIFY2(d.executableProblem.contains(bogus), qPrintable(d.executableProblem));
+
+        HermesSetupDialog dlg(env(), d);
+        dlg.setConfirmHandler([](const QString &, const QString &) { return true; });
+        QVERIFY(dialogShows(dlg, bogus));
+        QVERIFY(dialogShows(dlg, QStringLiteral("can't be used")));
+        QVERIFY(!dialogShows(dlg, QStringLiteral("Existing Hermes found")));
+        QVERIFY2(dlg.statusText().contains(bogus), qPrintable(dlg.statusText()));
+        // Continuing with the discovered Hermes clears the invalid override.
+        QCOMPARE(dlg.selectedOption(), HermesSetupDialog::Option::UseExisting);
+        QTest::mouseClick(button(dlg, "setupContinue"), Qt::LeftButton);
+        QCOMPARE(dlg.result(), int(QDialog::Accepted));
+        QCOMPARE(HermesSetup::savedChoice(), HermesSetup::Choice::UseExisting);
+        QCOMPARE(HermesSetup::launchExecutable(), QString());
+        QVERIFY(HermesSetup::executableResolves(env()));
+    }
+
     // ── First run without a terminal (DIAGNOSIS issue 1) ─────────────────
     void inAppScriptIsNonInteractiveAndChecksPrerequisites() {
         if (isWindows()) QSKIP("The in-app installer is POSIX-only (Windows always has PowerShell)");

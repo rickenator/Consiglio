@@ -171,6 +171,10 @@ public:
     // Restart the agent process (e.g. after `hermes update`) and re-open the
     // active session if the agent supports resuming it.
     void restartAgent();
+    // Change the executable used for subsequent launch()/restartAgent() calls
+    // without disturbing the running agent (e.g. a Settings override edit).
+    void setRequestedExecutable(const QString &executable);
+    QString requestedExecutable() const { return m_requestedExecutable; }
 
     // Relaunch automatically when the agent exits unexpectedly (default on).
     void setAutoRestart(bool enabled);
@@ -250,6 +254,7 @@ signals:
     void sessionForked(const QString &childId, const QString &parentId);
     void forkFailed(const QString &message);
     void messageChunk(const QString &text);   // streamed final answer
+    void userMessageChunk(const QString &text); // replayed/echoed user message
     void thoughtChunk(const QString &text);   // streamed reasoning
     void toolCallStarted(const QString &id, const QString &title, const QString &kind);
     void toolCallUpdated(const QString &id, const QString &status, const QString &output);
@@ -276,6 +281,9 @@ signals:
     void agentVersionChanged(const QString &oldVersion, const QString &newVersion);
     // After a relaunch, the previously active session was re-opened.
     void sessionRestored(const QString &sessionId);
+    // The agent is about to replay the session history for a reconnect restore
+    // (emitted before session/resume or session/load is sent).
+    void sessionRestoreStarted(const QString &sessionId);
     // A runQuietCommand() finished: `output` is the agent's reply text.
     void quietCommandFinished(const QString &command, const QString &output, bool ok, int token);
     void configOptionsChanged();
