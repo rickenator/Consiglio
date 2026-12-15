@@ -1068,6 +1068,145 @@ private slots:
         QTest::qWait(50);
     }
 
+    // #146: Update Hermes states what exists, defaults to Cancel, backs up
+    // config.yaml/.env only on explicit confirmation, and never updates on
+    // cancel.
+    void updateHermesProtectsExistingEnvironment() {
+        const QString savedOverride = QSettings().value("hermes/executable").toString();
+        struct RestoreOverride {
+            QString saved;
+            ~RestoreOverride() {
+                if (saved.isEmpty()) QSettings().remove("hermes/executable");
+                else QSettings().setValue("hermes/executable", saved);
+            }
+        } restore{savedOverride};
+
+        const QString hermesHome = m_dir.filePath("hermes-home");
+        QDir(hermesHome).removeRecursively();
+        QVERIFY(QDir().mkpath(hermesHome));
+        const QString cfgBytes = "model:\n  default: qwen2.5\n";
+        const QString envBytes = "OPENROUTER_API_KEY=sk-or-secret\n";
+        {
+            QFile cfg(QDir(hermesHome).filePath("config.yaml"));
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            cfg.write(cfgBytes.toUtf8());
+            QFile env(QDir(hermesHome).filePath(".env"));
+            QVERIFY(env.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            env.write(envBytes.toUtf8());
+            QFile db(QDir(hermesHome).filePath("state.db"));
+            QVERIFY(db.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            db.write(QByteArray(4096, 'x'));
+        }
+        const QString backups = QDir(hermesHome).filePath("consiglio-backups");
+        QDir(backups).removeRecursively();
+        QSettings().setValue("hermes/executable", m_wrapper);
+
+        auto sawCli = [this](const QStringList &want) {
+            QFile f(m_log);
+            if (!f.open(QIODevice::ReadOnly)) return false;
+            for (const QByteArray &line : f.readAll().split('\n')) {
+                const QJsonObject o = QJsonDocument::fromJson(line).object();
+                if (!o.contains(QStringLiteral("cli"))) continue;
+                QStringList args;
+                for (const auto &v : o.value(QStringLiteral("cli")).toArray()) args << v.toString();
+                if (args == want) return true;
+            }
+            return false;
+        };
+
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        SettingsDialog *dlg = w->openSettings(QStringLiteral("agent"));
+        QVERIFY(dlg);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->isVisible(), 3000);
+        auto *updateBtn = dlg->findChild<QPushButton *>(QStringLiteral("settingsUpdateHermes"));
+        QVERIFY(updateBtn);
+        // The update path emits restartRequested on success; this test checks
+        // the confirmation/backup, not the later agent restart.
+        QObject::disconnect(dlg, &SettingsDialog::restartRequested, nullptr, nullptr);
+
+        QString capturedText, capturedDefault, capturedAccept;
+        auto arm = [&](bool accept) {
+            auto *timer = new QTimer(dlg);
+            timer->setInterval(20);
+            connect(timer, &QTimer::timeout, dlg, [&, timer, accept]() {
+                for (QWidget *t : QApplication::topLevelWidgets()) {
+                    auto *box = qobject_cast<QMessageBox *>(t);
+                    if (!box || !box->isVisible()) continue;
+                    capturedText = box->text();
+                    if (QAbstractButton *db = box->defaultButton())
+                        capturedDefault = db->text().remove(QLatin1Char('&'));
+                    QAbstractButton *target = nullptr;
+                    if (accept) {
+                        for (QAbstractButton *b : box->buttons()) {
+                            if (box->buttonRole(b) == QMessageBox::AcceptRole) {
+                                target = b;
+                                capturedAccept = b->text().remove(QLatin1Char('&'));
+                                break;
+                            }
+                        }
+                    } else {
+                        target = box->defaultButton() ? box->defaultButton() : box->button(QMessageBox::Cancel);
+                    }
+                    if (target) {
+                        timer->stop();
+                        timer->deleteLater();
+                        target->click();
+                    }
+                    return;
+                }
+            });
+            timer->start();
+        };
+
+        // Cancel is the safe default: no backup, no update, environment untouched.
+        arm(false);
+        QTest::mouseClick(updateBtn, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!capturedText.isEmpty(), 5000);
+        QVERIFY2(capturedText.contains(m_wrapper), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral("Hermes Agent v0.23.3")), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(hermesHome), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral("config.yaml: yes")), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral(".env (API keys): yes")), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral("sessions (state.db): yes")), qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral("overwritten")) || capturedText.contains(QStringLiteral("replaced")),
+                 qPrintable(capturedText));
+        QVERIFY2(capturedText.contains(QStringLiteral("back up")), qPrintable(capturedText));
+        QCOMPARE(capturedDefault, QStringLiteral("Cancel"));
+        QVERIFY(!QFileInfo::exists(backups));
+        QVERIFY(!sawCli({QStringLiteral("update"), QStringLiteral("--yes")}));
+
+        // Explicit confirmation: config.yaml and .env are backed up before the update runs.
+        capturedText.clear();
+        capturedDefault.clear();
+        capturedAccept.clear();
+        arm(true);
+        QTest::mouseClick(updateBtn, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(sawCli({QStringLiteral("update"), QStringLiteral("--yes")}), 8000);
+        QVERIFY2(capturedAccept.contains(QStringLiteral("Back Up")) || capturedAccept.contains(QStringLiteral("Update")),
+                 qPrintable(capturedAccept));
+        const QDir bdir(backups);
+        const QStringList cfgBackups = bdir.entryList({QStringLiteral("config.yaml.consiglio-bak-*")}, QDir::Files);
+        const QStringList envBackups = bdir.entryList({QStringLiteral(".env.consiglio-bak-*")},
+                                                      QDir::Files | QDir::Hidden);
+        QCOMPARE(cfgBackups.size(), 1);
+        QCOMPARE(envBackups.size(), 1);
+        {
+            QFile f(bdir.filePath(cfgBackups.first()));
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(f.readAll()), cfgBytes);
+            QFile e(bdir.filePath(envBackups.first()));
+            QVERIFY(e.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(e.readAll()), envBytes);
+        }
+        auto *out = dlg->findChild<QPlainTextEdit *>(QStringLiteral("settingsCliOutput"));
+        QVERIFY(out);
+        QTRY_VERIFY_WITH_TIMEOUT(out->toPlainText().contains(QStringLiteral("Backed up config.yaml, .env")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(out->toPlainText().contains(QStringLiteral("Updated Hermes Agent")), 5000);
+        dlg->close();
+        QDir(hermesHome).removeRecursively();
+    }
+
     // #132: Hermes > Check for Updates… actually runs `hermes update --check`
     // on the Hermes Agent page instead of only opening Settings.
     void checkForUpdatesMenuRunsHermesCheck() {
@@ -1925,6 +2064,62 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 5000);
     }
 
+    // #148: the compress preview area is shown in full inside the dialog (not
+    // clipped under the footer) at normal and high interface scale.
+    void compressPreviewIsNotClipped() {
+        const double oldScale = Theme::instance().scale();
+        const Theme::Mode oldMode = Theme::instance().mode();
+        Theme::instance().setMode(Theme::Mode::Dark);
+        const QStringList report = {
+            QStringLiteral("Preview — no changes made"),
+            QStringLiteral("Would compress 12 of 20 message(s) (48% of the context) into 4 summary message(s)."),
+            QStringLiteral("Estimated tokens: 18,432 → 6,120 (saved 12,312)."),
+            QStringLiteral("Remaining after compression: 8 messages kept verbatim."),
+            QStringLiteral("Older turns are summarized; recent turns and the current goal stay intact."),
+        };
+        const QString text = report.join(QLatin1Char('\n'));
+        for (double scale : {1.0, 1.49}) {
+            Theme::instance().setScale(scale);
+            CommandCatalog::Command cmd;
+            cmd.name = QStringLiteral("compress");
+            cmd.label = QStringLiteral("Compress context");
+            CommandHostDialog d(CommandUi::planFor(QStringLiteral("compress")), cmd);
+            d.show();
+            QTest::qWait(80);
+            const int before = d.height();
+            d.setBodyText(text);
+            QCoreApplication::processEvents();
+            QTest::qWait(80);
+            auto *edit = d.findChild<QTextEdit *>(QStringLiteral("commandInfoBodyText"));
+            QVERIFY(edit);
+            QVERIFY(edit->isVisible());
+            QVERIFY2(d.height() > before,
+                     qPrintable(QStringLiteral("preview dialog did not grow at scale %1: %2")
+                                    .arg(scale).arg(d.height())));
+            QVERIFY2(edit->height() >= edit->minimumHeight(),
+                     qPrintable(QStringLiteral("preview clipped at scale %1: %2 < %3")
+                                    .arg(scale).arg(edit->height()).arg(edit->minimumHeight())));
+            // The preview's bottom edge sits above the dialog buttons (footer).
+            const QPoint editBottom = edit->mapTo(&d, QPoint(0, edit->height()));
+            QWidget *save = d.saveButton();
+            QVERIFY(save);
+            const QPoint btnTop = save->mapTo(&d, QPoint(0, 0));
+            QVERIFY2(editBottom.y() <= btnTop.y(),
+                     qPrintable(QStringLiteral("preview overlaps footer at scale %1: edit bottom %2, buttons top %3")
+                                    .arg(scale).arg(editBottom.y()).arg(btnTop.y())));
+            QVERIFY(edit->viewport()->height() >= edit->fontMetrics().lineSpacing() * 3);
+            // Full text is in the widget and either visible or scrollable.
+            QCOMPARE(edit->toPlainText(), text);
+            if (edit->viewport()->height() < edit->document()->size().height()) {
+                QVERIFY(edit->verticalScrollBarPolicy() != Qt::ScrollBarAlwaysOff);
+                QVERIFY(edit->verticalScrollBar()->maximum() > 0);
+            }
+            d.reject();
+        }
+        Theme::instance().setScale(oldScale);
+        Theme::instance().setMode(oldMode);
+    }
+
     // #139: Restart Agent uses the latest saved executable override; a bogus
     // override surfaces a clear error instead of falling back to the old path.
     void restartAgentUsesSavedExecutableOverrideAndReportsBadPath() {
@@ -1992,6 +2187,53 @@ private slots:
         QCOMPARE(w->client()->resolvedExecutable(), pathB);
         QVERIFY(w->client()->isReady());
         QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+    }
+
+    // #149: the Settings Hermes Agent card updates in place when Restart Agent
+    // fails with a bogus override (no stale green Connected until reopen).
+    void settingsAgentStatusReflectsFailedRestart() {
+        const QString savedOverride = QSettings().value("hermes/executable").toString();
+        struct RestoreOverride {
+            QString saved;
+            ~RestoreOverride() {
+                if (saved.isEmpty()) QSettings().remove("hermes/executable");
+                else QSettings().setValue("hermes/executable", saved);
+            }
+        } restore{savedOverride};
+
+        writeWrapper();
+        const QString bogus = m_dir.filePath("missing/hermes-bogus");
+        QSettings().setValue("hermes/executable", m_wrapper);
+        MainWindow::Options o;
+        o.centerOnScreen = false;
+        QScopedPointer<MainWindow> w(new MainWindow(o));
+        w->resize(1280, 820);
+        w->show();
+        QVERIFY(waitDiscovered(w.data()));
+        SettingsDialog *dlg = w->openSettings(QStringLiteral("agent"));
+        QVERIFY(dlg);
+        QTRY_VERIFY_WITH_TIMEOUT(dlg->isVisible(), 3000);
+        auto *status = dlg->findChild<QLabel *>(QStringLiteral("settingsAgentStatus"));
+        auto *detail = dlg->findChild<QLabel *>(QStringLiteral("settingsAgentDetail"));
+        auto *restart = dlg->findChild<QPushButton *>(QStringLiteral("settingsRestartAgent"));
+        QVERIFY(status);
+        QVERIFY(detail);
+        QVERIFY(restart);
+        QTRY_VERIFY_WITH_TIMEOUT(status->text().startsWith(QStringLiteral("Connected to")), 5000);
+
+        QLineEdit *override = nullptr;
+        for (auto *e : dlg->findChildren<QLineEdit *>())
+            if (e->accessibleName() == QStringLiteral("Hermes executable override")) override = e;
+        QVERIFY(override);
+        override->setText(bogus);
+        emit override->editingFinished();
+        QTest::mouseClick(restart, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(status->text(), QStringLiteral("Not connected"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(detail->text().contains(bogus), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText() == QStringLiteral("Not connected"), 5000);
+        // The dialog stays open and reflects the failure without reopening.
+        QVERIFY(dlg->isVisible());
+        dlg->close();
     }
 
     // #140: session/resume replay on Restart Agent rebuilds the transcript

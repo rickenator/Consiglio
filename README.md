@@ -266,7 +266,7 @@ Consiglio · Hermes starts `hermes acp` as a child process with an argument list
 
 **Where are the downloads?** On the [releases page](https://github.com/rickenator/Consiglio/releases/latest). The filename must contain **`Consiglio-Hermes-`** for the native Hermes client shown in the screenshots (see [Download](#1-download-consiglio--hermes)). Files named only `Consiglio-<version>-…` (no `Hermes`) are the [classic Electron app](#optional-and-legacy-backends); they do not run Hermes.
 
-**Will Consiglio change my existing Hermes setup?** No. It detects Hermes read-only and, by default, uses it as it is. It only runs an installer when you choose one in first-run setup, and writing into an existing Hermes data folder needs an explicit tick-box.
+**Will Consiglio change my existing Hermes setup?** No. It detects Hermes read-only and, by default, uses it as it is. It only runs an installer when you choose one in first-run setup, and writing into an existing Hermes data folder needs an explicit tick-box. **Settings → Hermes Agent → Update Hermes…** identifies the existing executable, version, data folder and config/keys/sessions first, defaults to Cancel, and backs up `config.yaml` and `.env` before running `hermes update` only after you explicitly confirm.
 
 ## Optional And Legacy Backends
 

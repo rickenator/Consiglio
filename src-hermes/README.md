@@ -45,6 +45,20 @@ The packages themselves (the `.deb` has no maintainer scripts) never install or 
 `QT_QPA_PLATFORM=offscreen ./setuptour --out DIR [--theme light|dark] [--real]`
 (`--real` adds the two screens for the Hermes really installed on this machine, detected read-only).
 
+### Updating Hermes (an existing environment is protected)
+
+**Settings → Hermes Agent → Update Hermes…** first detects the existing environment read-only
+and shows what it will modify: the executable path, its reported version, the data folder and
+whether `config.yaml`, `.env` (API keys) and `state.db` (sessions) exist. The dialog warns that
+`hermes update` may replace the checkout, virtual environment and installed dependencies (and
+that custom changes or extra packages may be lost), defaults to **Cancel**, and only runs the
+update after an explicit confirmation. Before updating it backs up `config.yaml` and `.env` to
+`<HERMES_HOME>/consiglio-backups/` under one timestamp and reports the backup in the output
+pane; if that backup fails the update is cancelled. Fresh installs and separate copies keep
+their existing guards: `HermesSetupDialog` never offers `InstallIntoExistingData`, the install
+scripts refuse to run over an existing Hermes, and a separate copy refuses a folder that already
+holds one.
+
 ### API keys and provider: shown, then asked about
 
 When an existing environment has API keys or provider settings, the setup dialog shows the

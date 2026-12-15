@@ -10,6 +10,7 @@
 #include "hermesremote.h"
 #include "hostmanager.h"
 #include "localmodel.h"
+#include "hermessetup.h"
 #include "hermessetupdialog.h"
 #include "theme.h"
 #include "uiutil.h"
@@ -187,8 +188,20 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         connect(m_client, &AcpClient::modesChanged, this, &SettingsDialog::rebuildSession);
         connect(m_client, &AcpClient::ready, this, &SettingsDialog::rebuildSession);
         connect(m_client, &AcpClient::sessionStopped, this, &SettingsDialog::rebuildSession);
-        connect(m_client, &AcpClient::connected, this, &SettingsDialog::refreshAgent);
+        connect(m_client, &AcpClient::connected, this, [this]() {
+            m_agentError.clear();
+            refreshAgent();
+        });
+        connect(m_client, &AcpClient::errorOccurred, this, [this](const QString &message) {
+            m_agentError = message;
+            refreshAgent();
+        });
         connect(m_client, &AcpClient::processExited, this, &SettingsDialog::refreshAgent);
+        connect(m_client, &AcpClient::agentRestartFailed, this, [this](const QString &message) {
+            m_agentError = message;
+            refreshAgent();
+        });
+        connect(m_client, &AcpClient::agentRestarting, this, &SettingsDialog::refreshAgent);
     }
     m_nav->setCurrentRow(0);
     m_scaleAtLayout = th().scale();
@@ -501,15 +514,18 @@ QWidget *SettingsDialog::buildAgent() {
     m_agentDot = new ui::StatusDot(status);
     top->addWidget(m_agentDot);
     m_agentStatus = new QLabel(status);
+    m_agentStatus->setObjectName(QStringLiteral("settingsAgentStatus"));
     m_agentStatus->setProperty("role", "heading");
     m_agentStatus->setWordWrap(true);
     top->addWidget(m_agentStatus, 1);
     auto *restart = button(tr("Restart Agent"), "refresh-cw",
                            tr("Relaunch Hermes (picks up a new version) and reopen the session"), status);
+    restart->setObjectName(QStringLiteral("settingsRestartAgent"));
     connect(restart, &QPushButton::clicked, this, [this]() { emit restartRequested(); });
     top->addWidget(restart);
     cl->addLayout(top);
     m_agentDetail = label(QString(), "muted", status);
+    m_agentDetail->setObjectName(QStringLiteral("settingsAgentDetail"));
     cl->addWidget(m_agentDetail);
     m_capsRow = new QWidget(status);
     new ui::FlowLayout(m_capsRow, th().px(6), th().px(6));
@@ -523,6 +539,7 @@ QWidget *SettingsDialog::buildAgent() {
     hrow->setContentsMargins(0, 0, 0, 0);
     auto *check = button(tr("Check for Updates"), "download", tr("hermes update --check"), health);
     auto *update = button(tr("Update Hermes…"), "rocket", tr("Run hermes update, then restart the agent"), health);
+    update->setObjectName(QStringLiteral("settingsUpdateHermes"));
     auto *doctor = button(tr("Run Doctor"), "heart-pulse", tr("hermes doctor — diagnose the install"), health);
     auto *statusBtn = button(tr("Status"), "activity", tr("hermes status"), health);
     for (auto *b : {check, update, doctor, statusBtn}) {
@@ -533,17 +550,7 @@ QWidget *SettingsDialog::buildAgent() {
     connect(check, &QPushButton::clicked, this, &SettingsDialog::checkForUpdates);
     connect(doctor, &QPushButton::clicked, this, [this]() { runToOutput(tr("Running hermes doctor…"), {"doctor"}); });
     connect(statusBtn, &QPushButton::clicked, this, [this]() { runToOutput(tr("hermes status"), {"status"}); });
-    connect(update, &QPushButton::clicked, this, [this]() {
-        const auto answer = QMessageBox::question(
-            this, tr("Update Hermes"),
-            tr("Run “hermes update” now? Hermes pulls the latest version and reinstalls its dependencies. "
-               "Consiglio restarts the agent afterwards and reopens your session."),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
-        if (answer != QMessageBox::Yes) return;
-        runToOutput(tr("Updating Hermes…"), {"update", "--yes"}, 20 * 60 * 1000, [this](int code) {
-            if (code == 0) emit restartRequested();
-        });
-    });
+    connect(update, &QPushButton::clicked, this, &SettingsDialog::confirmAndUpdateHermes);
 
     m_outputCard = new QWidget(health);
     auto *ol = new QVBoxLayout(m_outputCard);
@@ -686,7 +693,9 @@ void SettingsDialog::refreshAgent() {
                                    .arg(m_client->isReady() ? tr("session active") : tr("no session")));
     } else {
         m_agentStatus->setText(tr("Not connected"));
-        m_agentDetail->setText(tr("Consiglio couldn't reach Hermes. Check that it's installed, then restart the agent."));
+        m_agentDetail->setText(m_agentError.isEmpty()
+                                   ? tr("Consiglio couldn't reach Hermes. Check that it's installed, then restart the agent.")
+                                   : m_agentError);
     }
     // Capabilities as badges.
     auto *flow = m_capsRow->layout();
@@ -728,13 +737,91 @@ void SettingsDialog::refreshAgent() {
                              : auth);
 }
 
+void SettingsDialog::confirmAndUpdateHermes() {
+    // Detect what already exists before changing anything: an update runs
+    // Hermes's own installer over this environment, so the user must see what
+    // is there and choose explicitly. Detection is read-only.
+    HermesSetup::Environment env = HermesSetup::Environment::current();
+    const QString effectiveHome = HermesConfig::hermesHome();
+    if (!effectiveHome.isEmpty()) env.hermesHome = effectiveHome;
+    const QString launchExe = HermesSetup::launchExecutable();
+    const QString launchProblem = launchExe.isEmpty() ? QString() : HermesSetup::executableProblem(launchExe);
+    const bool launchUsable = !launchExe.isEmpty() && launchProblem.isEmpty();
+    if (launchUsable) env.hermesBin = launchExe;
+    else if (!launchExe.isEmpty()) env.hermesBin.clear();
+    const HermesSetup::Detection detected = HermesSetup::detect(env, 4000);
+
+    QString executable = !launchExe.isEmpty() ? launchExe : detected.executable;
+    if (executable.isEmpty()) executable = HermesCli::executable();
+    const bool executableUsable = !executable.isEmpty() && HermesSetup::executableProblem(executable).isEmpty();
+    QString version = (launchExe.isEmpty() || launchUsable) ? detected.version : QString();
+    if (version.isEmpty())
+        version = executableUsable ? tr("unknown (couldn't read --version)") : tr("unknown (executable not usable)");
+    const QString dataDir = !effectiveHome.isEmpty() ? effectiveHome : detected.dataDir;
+    const QString dataLine = tr("config.yaml: %1 · .env (API keys): %2 · sessions (state.db): %3")
+                                 .arg(detected.hasConfig ? tr("yes") : tr("no"),
+                                      detected.hasKeys ? tr("yes") : tr("no"),
+                                      detected.hasSessions ? tr("yes") : tr("no"));
+    const bool canBackup = detected.hasConfig || detected.hasKeys;
+
+    QStringList lines;
+    lines << tr("Consiglio found an existing Hermes environment. Continuing modifies it in place.")
+          << QString()
+          << tr("Executable: %1").arg(executable.isEmpty() ? tr("not found") : executable);
+    if (!launchProblem.isEmpty()) lines << tr("Executable problem: %1").arg(launchProblem);
+    if (!detected.hermesBinProblem.isEmpty()) lines << detected.hermesBinProblem;
+    lines << tr("Version: %1").arg(version)
+          << tr("Data folder: %1").arg(dataDir.isEmpty() ? tr("not found") : dataDir)
+          << tr("Existing data: %1").arg(dataLine)
+          << QString()
+          << tr("“hermes update” upgrades Hermes in place: it may replace its checkout, virtual "
+                "environment and installed dependencies. Custom changes, patches or extra packages "
+                "in that environment may be overwritten or lost. Custom settings in config.yaml are "
+                "preserved by Hermes where possible.")
+          << QString()
+          << (canBackup
+                  ? tr("Before updating, Consiglio will back up your config.yaml and .env to %1.")
+                        .arg(HermesConfig::backupsDir())
+                  : tr("No config.yaml or .env was found to back up."))
+          << QString()
+          << tr("Continue and update Hermes?");
+
+    QMessageBox box(QMessageBox::Warning, tr("Update Hermes?"), lines.join(QLatin1Char('\n')),
+                    QMessageBox::Cancel, this);
+    box.setTextFormat(Qt::PlainText);
+    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+    QPushButton *go = box.addButton(canBackup ? tr("Back Up and Update") : tr("Update Hermes"),
+                                    QMessageBox::AcceptRole);
+    box.setDefaultButton(QMessageBox::Cancel);
+    box.setEscapeButton(QMessageBox::Cancel);
+    box.exec();
+    if (box.clickedButton() != go) return;
+
+    QStringList backedUp;
+    QString backupError;
+    HermesConfig::backupForUpdate(&backedUp, &backupError);
+    if (!backupError.isEmpty()) {
+        QMessageBox::warning(this, tr("Hermes update cancelled"),
+                             tr("Consiglio couldn't back up the existing Hermes configuration, so the "
+                                "update was cancelled.\n\n%1").arg(backupError));
+        return;
+    }
+    const QString note = backedUp.isEmpty()
+        ? tr("No config.yaml or .env existed to back up.")
+        : tr("Backed up %1 to %2").arg(backedUp.join(QStringLiteral(", ")), HermesConfig::backupsDir());
+    runToOutput(tr("Updating Hermes…"), {"update", "--yes"}, 20 * 60 * 1000, [this](int code) {
+        if (code == 0) emit restartRequested();
+    }, note);
+}
+
 void SettingsDialog::runToOutput(const QString &title, const QStringList &args, int timeoutMs,
-                                 std::function<void(int)> after) {
+                                 std::function<void(int)> after, const QString &note) {
     m_outputCard->setVisible(true);
     m_outputTitle->setText(title);
     m_outputSpinner->setVisible(true);
     m_outputSpinner->setRunning(true);
-    m_output->setPlainText(QStringLiteral("$ hermes %1\n").arg(args.join(' ')));
+    m_output->setPlainText((note.isEmpty() ? QString() : note + QLatin1Char('\n'))
+                           + QStringLiteral("$ hermes %1\n").arg(args.join(' ')));
     for (auto *b : m_cliButtons) b->setEnabled(false);
     QPointer<SettingsDialog> self(this);
     HermesCli::run(args, this,
