@@ -582,6 +582,19 @@ QToolButton#blockToggle {
 QToolButton#blockToggle:hover { color: %text; background: transparent; }
 QToolButton#blockAction { background: transparent; border: none; padding: %p3px; border-radius: %p6px; }
 QToolButton#blockAction:hover { background: %hover; }
+QFrame#selectionBubble { background: %raised; border: 1px solid %borderStrong; border-radius: %p12px; }
+QPushButton#selectionBubbleQuote, QPushButton#selectionBubbleCopy {
+    background: transparent; border: none; color: %text;
+    padding: %p6px %p10px; border-radius: %p8px; font-weight: 500; text-align: left;
+}
+QPushButton#selectionBubbleQuote:hover, QPushButton#selectionBubbleCopy:hover { background: %hover; }
+QPushButton#selectionBubbleQuote[primary="true"] { background: %accentSoft; }
+QPushButton#selectionBubbleQuote[primary="true"]:hover { background: %accent; color: %accentText; }
+QFrame#composerQuote { background: %surface; border: 1px solid %border; border-left: 3px solid %accent; border-radius: %p8px; }
+QLabel#quoteAttribution { color: %textMuted; font-size: %p11px; font-weight: 600; background: transparent; }
+QLabel#quotePreview { color: %text; background: transparent; }
+QToolButton#quoteRemove { background: transparent; border: none; padding: %p3px; border-radius: %p6px; }
+QToolButton#quoteRemove:hover { background: %hover; }
 )QSS"
 R"QSS(QLabel#toolTitle { color: %text; background: transparent;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
@@ -662,7 +675,7 @@ QPushButton#emptyAction:focus, QPushButton#railWorkspace:focus {
 }
 QToolButton:focus, QToolButton#tabClose:focus, QToolButton#newTabButton:focus,
 QToolButton#sendButton:focus, QToolButton#composerTool:focus, QToolButton#blockToggle:focus,
-QToolButton#blockAction:focus {
+QToolButton#blockAction:focus, QToolButton#quoteRemove:focus {
     border: 2px solid %focusRing;
 }
 QCheckBox:focus, QRadioButton:focus {

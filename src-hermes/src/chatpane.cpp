@@ -18,6 +18,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFrame>
+#include <QTextLayout>
 #include <QTextTable>
 #include <QtMath>
 
@@ -278,6 +279,100 @@ void ChatBlock::build() {
         }
     }
     applyFontSizes(m_chatPx, m_thinkingPx, m_toolPx);
+    watchSelection();
+}
+
+void ChatBlock::watchSelection() {
+    if (!m_body) return;
+    if (auto *te = qobject_cast<QTextEdit *>(m_body)) {
+        te->viewport()->installEventFilter(this);
+        connect(te, &QTextEdit::selectionChanged, this, [this]() { reportSelection(); });
+    } else if (m_body->inherits("QLabel")) {
+        m_body->installEventFilter(this);
+    }
+}
+
+void ChatBlock::reportSelection() {
+    QString text;
+    QRect rect;
+    if (auto *te = qobject_cast<QTextEdit *>(m_body)) {
+        const QTextCursor c = te->textCursor();
+        if (c.hasSelection()) {
+            text = c.selectedText();
+            text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+            text.replace(QChar::LineSeparator, QLatin1Char('\n'));
+            const int start = c.selectionStart();
+            const int end = c.selectionEnd();
+            QTextCursor cs(te->document());
+            cs.setPosition(start);
+            QTextCursor ce(te->document());
+            ce.setPosition(end);
+            const QRect r1 = te->cursorRect(cs);
+            const QRect r2 = te->cursorRect(ce);
+            QRect vr;
+            if (qAbs(r1.top() - r2.top()) <= r1.height()) {
+                const int l = qMin(r1.left(), r2.left());
+                const int rr = qMax(r1.left() + 2, r2.left());
+                vr = QRect(l, r1.top(), qMax(2, rr - l), qMax(r1.height(), 4));
+            } else {
+                const int l = qMin(r1.left(), r2.left());
+                const int rr = qMax(r1.left() + te->fontMetrics().averageCharWidth(), r2.left());
+                const int top = qMin(r1.top(), r2.top());
+                const int bottom = qMax(r1.bottom(), r2.bottom());
+                vr = QRect(l, top, qMax(2, rr - l), qMax(4, bottom - top));
+            }
+            rect = QRect(te->viewport()->mapTo(this, vr.topLeft()), vr.size());
+            if (!text.isEmpty() && rect.width() < 2) rect.setWidth(2);
+        }
+    } else if (auto *label = qobject_cast<QLabel *>(m_body)) {
+        const QString sel = label->selectedText();
+        if (!sel.isEmpty()) {
+            text = sel;
+            const int start = label->selectionStart();
+            const int end = start + sel.size();
+            const QString full = label->text();
+            QTextLayout layout(full, label->font());
+            QTextOption opt;
+            opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+            opt.setAlignment(label->alignment());
+            layout.setTextOption(opt);
+            layout.beginLayout();
+            qreal y = 0;
+            const int wrapW = qMax(1, label->contentsRect().width());
+            for (;;) {
+                QTextLine line = layout.createLine();
+                if (!line.isValid()) break;
+                line.setLineWidth(wrapW);
+                line.setPosition(QPointF(0, y));
+                y += line.height();
+            }
+            layout.endLayout();
+            const QTextLine l1 = layout.lineForTextPosition(qBound(0, start, full.size()));
+            const QTextLine l2 = layout.lineForTextPosition(qBound(0, end, full.size()));
+            if (l1.isValid()) {
+                const qreal x1 = l1.cursorToX(qBound(l1.textStart(), start, l1.textStart() + l1.textLength()));
+                const qreal x2 = l2.isValid()
+                    ? l2.cursorToX(qBound(l2.textStart(), end, l2.textStart() + l2.textLength()))
+                    : x1;
+                QRectF r;
+                if (l2.isValid() && l2.lineNumber() == l1.lineNumber()) {
+                    r = QRectF(QPointF(qMin(x1, x2), l1.y()),
+                               QPointF(qMax(x1, x2), l1.y() + l1.height()));
+                } else {
+                    const qreal bottom = l2.isValid() ? l2.y() + l2.height() : l1.y() + l1.height();
+                    r = QRectF(QPointF(qMin(x1, qreal(0)), l1.y()),
+                               QPointF(qMax(x2, qreal(wrapW)), bottom));
+                }
+                const QRect ir = r.toAlignedRect();
+                rect = QRect(label->mapTo(this, label->contentsRect().topLeft() + ir.topLeft()),
+                             ir.size());
+            }
+        }
+    }
+    if (text == m_lastSelectionText && rect == m_lastSelectionRect) return;
+    m_lastSelectionText = text;
+    m_lastSelectionRect = rect;
+    emit textSelectionChanged(text, rect);
 }
 
 bool ChatBlock::eventFilter(QObject *obj, QEvent *event) {
@@ -285,6 +380,16 @@ bool ChatBlock::eventFilter(QObject *obj, QEvent *event) {
         auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton) setExpanded(m_collapsed);
         return true;
+    }
+    if (m_body && (obj == m_body || (qobject_cast<QTextEdit *>(m_body)
+                                     && obj == static_cast<QTextEdit *>(m_body)->viewport()))) {
+        if (event->type() == QEvent::MouseButtonRelease
+            || event->type() == QEvent::MouseButtonDblClick) {
+            reportSelection();
+        } else if (event->type() == QEvent::MouseMove) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->buttons() & Qt::LeftButton) reportSelection();
+        }
     }
     return QWidget::eventFilter(obj, event);
 }
@@ -628,6 +733,11 @@ ChatPane::ChatPane(QWidget *parent) : QWidget(parent) {
     setObjectName("chatPane");
     setupUI();
     connect(&Theme::instance(), &Theme::changed, this, &ChatPane::restyle);
+    if (qApp) qApp->installEventFilter(this);
+}
+
+ChatPane::~ChatPane() {
+    if (qApp) qApp->removeEventFilter(this);
 }
 
 void ChatPane::setupUI() {
@@ -740,6 +850,7 @@ void ChatPane::setupUI() {
     connect(m_scroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         auto *vbar = m_scroll->verticalScrollBar();
         m_followingBottom = (value >= vbar->maximum() - 4); // small tolerance
+        hideSelectionBubble();
     });
     connect(m_scroll->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int max) {
         if (m_followingBottom) m_scroll->verticalScrollBar()->setValue(max);
@@ -775,6 +886,39 @@ void ChatPane::setupUI() {
     auto *cl = new QVBoxLayout(m_composerCard);
     cl->setContentsMargins(t.px(14), t.px(12), t.px(10), t.px(10));
     cl->setSpacing(t.px(8));
+
+    // Quote/context block: shown above the input when transcript text is
+    // quoted ("Add to chat"). Removable; sent with the next prompt.
+    m_quoteBar = new QFrame(m_composerCard);
+    m_quoteBar->setObjectName(QStringLiteral("composerQuote"));
+    m_quoteBar->setVisible(false);
+    m_quoteBar->setAccessibleName(tr("Quoted text"));
+    auto *qbl = new QHBoxLayout(m_quoteBar);
+    qbl->setContentsMargins(t.px(10), t.px(7), t.px(6), t.px(7));
+    qbl->setSpacing(t.px(8));
+    m_quoteIcon = new QLabel(m_quoteBar);
+    m_quoteIcon->setFixedSize(t.px(16), t.px(16));
+    m_quoteIcon->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qbl->addWidget(m_quoteIcon, 0, Qt::AlignTop);
+    auto *qcol = new QVBoxLayout();
+    qcol->setContentsMargins(0, 0, 0, 0);
+    qcol->setSpacing(t.px(1));
+    m_quoteAttribution = new QLabel(tr("Quoted"), m_quoteBar);
+    m_quoteAttribution->setObjectName(QStringLiteral("quoteAttribution"));
+    m_quoteAttribution->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qcol->addWidget(m_quoteAttribution);
+    m_quotePreview = new ui::ElidedLabel(m_quoteBar, Qt::ElideRight);
+    m_quotePreview->setObjectName(QStringLiteral("quotePreview"));
+    m_quotePreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_quotePreview->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qcol->addWidget(m_quotePreview);
+    qbl->addLayout(qcol, 1);
+    m_quoteRemoveBtn = ui::iconButton(QStringLiteral("x"), tr("Remove quoted text"), m_quoteBar,
+                                      QStringLiteral("quoteRemove"), 14);
+    m_quoteRemoveBtn->setFocusPolicy(Qt::TabFocus);
+    qbl->addWidget(m_quoteRemoveBtn, 0, Qt::AlignVCenter);
+    connect(m_quoteRemoveBtn, &QToolButton::clicked, this, [this]() { clearQuote(); });
+    cl->addWidget(m_quoteBar);
 
     m_input = new QPlainTextEdit(m_composerCard);
     m_input->setObjectName("composerInput");
@@ -830,6 +974,37 @@ void ChatPane::setupUI() {
         else submit();
     });
     connect(m_commandsBtn, &QToolButton::clicked, this, &ChatPane::commandsButtonClicked);
+
+    // ── Selection action bubble (floating over the transcript) ──
+    m_selBubble = new QFrame(this);
+    m_selBubble->setObjectName(QStringLiteral("selectionBubble"));
+    m_selBubble->setAccessibleName(tr("Selection actions"));
+    m_selBubble->setVisible(false);
+    auto *sbl = new QHBoxLayout(m_selBubble);
+    sbl->setContentsMargins(t.px(4), t.px(4), t.px(4), t.px(4));
+    sbl->setSpacing(t.px(2));
+    m_selQuoteBtn = new QPushButton(tr("Add to chat"), m_selBubble);
+    m_selQuoteBtn->setObjectName(QStringLiteral("selectionBubbleQuote"));
+    m_selQuoteBtn->setProperty("primary", true);
+    m_selQuoteBtn->setCursor(Qt::PointingHandCursor);
+    m_selQuoteBtn->setFocusPolicy(Qt::NoFocus);
+    m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), t.tokens().accent));
+    m_selQuoteBtn->setIconSize(QSize(t.px(15), t.px(15)));
+    m_selQuoteBtn->setMinimumHeight(t.px(34));
+    ui::describe(m_selQuoteBtn, tr("Add to chat"),
+                 tr("Quote the selected text in your message"));
+    sbl->addWidget(m_selQuoteBtn);
+    m_selCopyBtn = new QPushButton(tr("Copy"), m_selBubble);
+    m_selCopyBtn->setObjectName(QStringLiteral("selectionBubbleCopy"));
+    m_selCopyBtn->setCursor(Qt::PointingHandCursor);
+    m_selCopyBtn->setFocusPolicy(Qt::NoFocus);
+    m_selCopyBtn->setIcon(t.icon(QStringLiteral("copy")));
+    m_selCopyBtn->setIconSize(QSize(t.px(15), t.px(15)));
+    m_selCopyBtn->setMinimumHeight(t.px(34));
+    ui::describe(m_selCopyBtn, tr("Copy"), tr("Copy the selected text"));
+    sbl->addWidget(m_selCopyBtn);
+    connect(m_selQuoteBtn, &QPushButton::clicked, this, [this]() { addSelectionToChat(); });
+    connect(m_selCopyBtn, &QPushButton::clicked, this, [this]() { copySelection(); });
     connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
         updateComposerHeight();
         updateSendButton();
@@ -856,6 +1031,12 @@ void ChatPane::restyle() {
     const auto &tk = t.tokens();
     m_emptyLogo->setPixmap(QIcon(QStringLiteral(":/logo.svg")).pixmap(m_emptyLogo->size()));
     m_commandsBtn->setIcon(t.icon("command"));
+    if (m_quoteIcon) m_quoteIcon->setPixmap(t.pixmap(QStringLiteral("message-square-plus"), t.px(15), tk.accent));
+    if (m_quoteRemoveBtn) m_quoteRemoveBtn->setIcon(t.icon(QStringLiteral("x")));
+    if (m_selQuoteBtn) m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), tk.accent));
+    if (m_selCopyBtn) m_selCopyBtn->setIcon(t.icon(QStringLiteral("copy")));
+    if (m_selBubble) repolish(m_selBubble);
+    if (m_quoteBar) repolish(m_quoteBar);
     updateSendButton();
     if (!m_bannerLevel.isEmpty()) {
         const QString icon = m_bannerLevel == "error" ? "wifi-off"
@@ -1017,6 +1198,7 @@ bool ChatPane::hasConversation() const { return blockCount() > 0; }
 void ChatPane::resizeEvent(QResizeEvent *e) {
     QWidget::resizeEvent(e);
     updateCompactEmpty();
+    hideSelectionBubble();
 }
 
 void ChatPane::updateCompactEmpty() {
@@ -1087,7 +1269,8 @@ void ChatPane::updateSendButton() {
         ui::describe(m_sendBtn, tr("Stop"), ui::withShortcut(tr("Stop the current turn"), QKeySequence(Qt::Key_Escape)));
     } else {
         m_sendBtn->setProperty("mode", "send");
-        const bool canSend = m_composerEnabled && !m_input->toPlainText().trimmed().isEmpty();
+        const bool canSend = m_composerEnabled
+            && (!m_input->toPlainText().trimmed().isEmpty() || hasQuote());
         // A disabled QIcon mode would wash white-on-grey out; tint explicitly.
         m_sendBtn->setIcon(t.icon("arrow-up", canSend ? tk.accentText : tk.textFaint));
         m_sendBtn->setEnabled(canSend);
@@ -1096,9 +1279,25 @@ void ChatPane::updateSendButton() {
     repolish(m_sendBtn);
 }
 
+QString ChatPane::outgoingPrompt(const QString &typed) const {
+    if (!hasQuote()) return typed;
+    QString out = QStringLiteral("> %1").arg(m_quotedAttribution.isEmpty() ? QStringLiteral("Quoted") : m_quotedAttribution);
+    if (!out.endsWith(QLatin1Char(':'))) out += QLatin1Char(':');
+    const QStringList lines = m_quotedText.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        out += QLatin1Char('\n');
+        out += line.isEmpty() ? QStringLiteral(">") : (QStringLiteral("> ") + line);
+    }
+    if (!typed.isEmpty()) out += QStringLiteral("\n\n") + typed;
+    return out;
+}
+
 void ChatPane::submit() {
-    const QString text = m_input->toPlainText().trimmed();
-    if (text.isEmpty() || m_busy || !m_composerEnabled) return;
+    const QString typed = m_input->toPlainText().trimmed();
+    if ((typed.isEmpty() && !hasQuote()) || m_busy || !m_composerEnabled) return;
+    const QString text = outgoingPrompt(typed);
+    m_lastSubmittedTyped = typed;
+    m_lastSubmittedPrompt = text;
     if (m_history.isEmpty() || m_history.last() != text) m_history << text;
     m_historyPos = -1;
     emit promptSubmitted(text);
@@ -1106,7 +1305,182 @@ void ChatPane::submit() {
     // (a rejected prompt stays in the composer so nothing is lost).
 }
 
+void ChatPane::setQuote(const QString &text, const QString &attribution) {
+    QString clean = text;
+    clean.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+    clean.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    clean.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    clean.replace(QChar::LineSeparator, QLatin1Char('\n'));
+    clean = clean.trimmed();
+    if (clean.isEmpty()) return;
+    const QString attr = attribution.isEmpty() ? tr("Quoted text") : attribution;
+    if (m_quotedText == clean && m_quotedAttribution == attr) {
+        updateQuoteUi();
+        return;
+    }
+    m_quotedText = clean;
+    m_quotedAttribution = attr;
+    updateQuoteUi();
+    emit quoteChanged();
+}
+
+void ChatPane::clearQuote() {
+    if (m_quotedText.isEmpty() && m_quotedAttribution.isEmpty()) {
+        updateQuoteUi();
+        return;
+    }
+    m_quotedText.clear();
+    m_quotedAttribution.clear();
+    updateQuoteUi();
+    emit quoteChanged();
+}
+
+void ChatPane::updateQuoteUi() {
+    auto &t = theme();
+    const bool has = hasQuote();
+    m_quoteBar->setVisible(has);
+    if (has) {
+        m_quoteAttribution->setText(m_quotedAttribution);
+        QString preview = m_quotedText;
+        preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        while (preview.contains(QStringLiteral("  "))) preview.replace(QStringLiteral("  "), QStringLiteral(" "));
+        m_quotePreview->setFullText(preview);
+        m_quoteBar->setAccessibleDescription(m_quotedAttribution + QStringLiteral(": ") + m_quotedText);
+        m_quoteBar->setToolTip(m_quotedAttribution + QStringLiteral("\n") + m_quotedText);
+        m_quoteIcon->setPixmap(t.pixmap(QStringLiteral("message-square-plus"), t.px(15), t.tokens().accent));
+    }
+    updateSendButton();
+    if (m_composerCard && m_composerCard->layout()) m_composerCard->layout()->activate();
+    updatePlaceholder();
+}
+
+void ChatPane::showSelectionBubble(const QString &text, const QRect &rectInPane,
+                                   const QString &attribution, ChatBlock *block) {
+    if (text.trimmed().isEmpty()) {
+        hideSelectionBubble();
+        return;
+    }
+    auto &t = theme();
+    m_selText = text;
+    m_selAttribution = attribution;
+    m_selBlock = block;
+    m_selRect = rectInPane;
+    if (m_selQuoteBtn)
+        ui::describe(m_selQuoteBtn, tr("Add to chat"),
+                     attribution.isEmpty() ? tr("Quote the selected text in your message")
+                                           : tr("Quote this selection (%1) in your message").arg(attribution));
+    m_selBubble->ensurePolished();
+    m_selBubble->resize(m_selBubble->sizeHint());
+    const int w = m_selBubble->width();
+    const int h = m_selBubble->height();
+    const int gap = t.px(8);
+    const int margin = t.px(6);
+    const QRect r = rectInPane;
+    int x = r.center().x() - w / 2;
+    int y = 0;
+    const int below = r.bottom() + gap;
+    const int above = r.top() - gap - h;
+    if (below + h <= height() - margin) {
+        y = below;
+    } else if (above >= margin) {
+        y = above;
+    } else {
+        // Very small pane or a very tall selection: place beside the selection.
+        if (r.right() + gap + w <= width() - margin) x = r.right() + gap;
+        else if (r.left() - gap - w >= margin) x = r.left() - gap - w;
+        y = qBound(margin, r.top(), qMax(margin, height() - h - margin));
+    }
+    x = qBound(margin, x, qMax(margin, width() - w - margin));
+    y = qBound(margin, y, qMax(margin, height() - h - margin));
+    QRect br(x, y, w, h);
+    // Never cover the selected text itself when there is room to slide off it.
+    if (br.intersects(r)) {
+        const int tryBelow = r.bottom() + gap;
+        const int tryAbove = r.top() - gap - h;
+        if (tryBelow + h <= height() - margin) y = tryBelow;
+        else if (tryAbove >= margin) y = tryAbove;
+        else if (r.right() + gap + w <= width() - margin) { x = r.right() + gap; y = br.y(); }
+        else if (r.left() - gap - w >= margin) { x = r.left() - gap - w; y = br.y(); }
+        br = QRect(x, y, w, h);
+    }
+    m_selBubble->move(br.topLeft());
+    m_selBubble->raise();
+    m_selBubble->show();
+}
+
+void ChatPane::hideSelectionBubble() {
+    if (m_selBubble && m_selBubble->isVisible()) m_selBubble->hide();
+    m_selText.clear();
+    m_selAttribution.clear();
+    m_selRect = QRect();
+    m_selBlock = nullptr;
+}
+
+void ChatPane::addSelectionToChat() {
+    if (m_selText.trimmed().isEmpty()) {
+        hideSelectionBubble();
+        return;
+    }
+    const QString text = m_selText;
+    const QString attr = m_selAttribution;
+    hideSelectionBubble();
+    setQuote(text, attr);
+    if (m_input) {
+        m_input->setFocus();
+        QTextCursor c = m_input->textCursor();
+        c.movePosition(QTextCursor::End);
+        m_input->setTextCursor(c);
+    }
+}
+
+void ChatPane::copySelection() {
+    if (m_selText.isEmpty()) return;
+    QApplication::clipboard()->setText(m_selText);
+    // Keep focus and the visible selection on the source widget.
+    QPointer<ChatBlock> block = m_selBlock;
+    QWidget *body = block ? block->m_body : nullptr;
+    if (auto *te = qobject_cast<QTextEdit *>(body)) {
+        const QTextCursor c = te->textCursor();
+        const int anchor = c.anchor();
+        const int pos = c.position();
+        te->setFocus();
+        QTextCursor restored(te->document());
+        restored.setPosition(anchor);
+        restored.setPosition(pos, QTextCursor::KeepAnchor);
+        te->setTextCursor(restored);
+    }
+}
+
+bool ChatPane::isSelectionBubbleVisible() const {
+    return m_selBubble && m_selBubble->isVisible();
+}
+
+QRect ChatPane::selectionBubbleBounds() const {
+    return m_selBubble && m_selBubble->isVisible() ? m_selBubble->geometry() : QRect();
+}
+
 bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
+    // App-wide hooks for the floating selection bubble: click-away and Esc.
+    if (m_selBubble && m_selBubble->isVisible()) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            QWidget *target = qobject_cast<QWidget *>(obj);
+            if (!target) {
+                if (auto *me = static_cast<QMouseEvent *>(event))
+                    target = QApplication::widgetAt(me->globalPos());
+            }
+            bool inside = false;
+            for (QWidget *p = target; p; p = p->parentWidget()) {
+                if (p == m_selBubble) { inside = true; break; }
+            }
+            if (!inside) hideSelectionBubble();
+        } else if (event->type() == QEvent::KeyPress) {
+            auto *key = static_cast<QKeyEvent *>(event);
+            if (key->key() == Qt::Key_Escape) {
+                hideSelectionBubble();
+                return true;
+            }
+        }
+    }
     if (m_input && obj == m_input->viewport() && event->type() == QEvent::Resize) updatePlaceholder();
     if (obj == m_input && event->type() == QEvent::FocusIn) {
         m_composerCard->setProperty("focused", "true");
@@ -1125,6 +1499,10 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
         }
         if (key->key() == Qt::Key_Escape && m_busy) {
             emit stopRequested();
+            return true;
+        }
+        if (key->key() == Qt::Key_Escape && hasQuote()) {
+            clearQuote();
             return true;
         }
         if (key->key() == Qt::Key_Up && !m_history.isEmpty()
@@ -1166,6 +1544,23 @@ void ChatPane::addBlock(ChatBlock *block) {
     // Insert before the trailing stretch.
     m_layout->insertWidget(m_layout->count() - 1, block);
     updateEmptyVisibility();
+    connect(block, &ChatBlock::textSelectionChanged, this,
+            [this, block](const QString &text, const QRect &rectInBlock) {
+        if (text.trimmed().isEmpty()) {
+            if (m_selBlock == block) hideSelectionBubble();
+            return;
+        }
+        QString attr;
+        switch (block->kind()) {
+            case ChatBlock::User: attr = tr("From you"); break;
+            case ChatBlock::Agent: attr = tr("From assistant"); break;
+            case ChatBlock::Thinking: attr = tr("From thinking"); break;
+            case ChatBlock::Tool: attr = tr("From tool output"); break;
+            case ChatBlock::Notice: attr = tr("From chat"); break;
+        }
+        const QRect paneRect(block->mapTo(this, rectInBlock.topLeft()), rectInBlock.size());
+        showSelectionBubble(text, paneRect, attr, block);
+    });
 }
 
 ChatBlock *ChatPane::activeBlock(ChatBlock::Kind kind) {
@@ -1222,8 +1617,20 @@ void ChatPane::appendUserMessage(const QString &text) {
     auto *block = new ChatBlock(ChatBlock::User, m_chatPx, m_thinkingPx, m_toolPx, m_column);
     block->appendText(text);
     addBlock(block);
-    // The prompt was accepted: clear the composer.
-    if (m_input->toPlainText().trimmed() == text.trimmed()) m_input->clear();
+    // The prompt was accepted: clear the composer (and the quote that rode
+    // with it) only if this is the message we just submitted.
+    const QString trimmed = text.trimmed();
+    const bool sentFromHere = !m_lastSubmittedPrompt.isEmpty()
+        && trimmed == m_lastSubmittedPrompt.trimmed();
+    if (m_input->toPlainText().trimmed() == trimmed
+        || (sentFromHere && m_input->toPlainText().trimmed() == m_lastSubmittedTyped.trimmed())) {
+        m_input->clear();
+    }
+    if (sentFromHere) {
+        if (hasQuote()) clearQuote();
+        m_lastSubmittedTyped.clear();
+        m_lastSubmittedPrompt.clear();
+    }
     scrollToBottom();
 }
 

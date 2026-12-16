@@ -25,6 +25,7 @@
 #include <QMenuBar>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -318,6 +319,9 @@ int main(int argc, char **argv) {
     QSettings().remove(QStringLiteral("tabs"));
     Theme::instance().setMode(Theme::modeFromName(themeName));
     Theme::instance().apply(&app);
+    if (const double s = arg(QStringLiteral("--scale"), QString()).toDouble()) {
+        if (s >= 0.85 && s <= 1.6) Theme::instance().setScale(s);
+    }
 
     g_log << "Tour: " << (real ? "real Hermes" : "fake agent") << ", theme " << themeName << " → " << g_out << "\n";
 
@@ -353,6 +357,38 @@ int main(int argc, char **argv) {
     if (!real) {
         runAndWait(w, QStringLiteral("demo: what's in src and how do I build it?"), 10000);
         shot(&w, "rich-turn");
+        // Selection action bubble + quoted context block above the composer.
+        {
+            ChatBlock *agent = nullptr;
+            for (ChatBlock *b : w.chat()->blocks())
+                if (b->kind() == ChatBlock::Agent && b->plainText().contains(QStringLiteral("The client lives"))) agent = b;
+            auto *body = agent ? agent->findChild<QTextEdit *>(QStringLiteral("agentBody")) : nullptr;
+            if (body) {
+                const QString full = body->toPlainText();
+                const int pos = full.indexOf(QStringLiteral("The client lives"));
+                const QString needle = QStringLiteral("The client lives in src/. To build it:");
+                int len = full.indexOf(needle) >= 0 ? needle.size() : 36;
+                if (pos >= 0 && pos + len <= full.size()) {
+                    QTextCursor c(body->document());
+                    c.setPosition(pos);
+                    c.setPosition(pos + len, QTextCursor::KeepAnchor);
+                    body->setTextCursor(c);
+                    settle(250);
+                    shot(&w, "selection-bubble");
+                    if (auto *quoteBtn = w.chat()->selectionBubble()
+                                            ? w.chat()->selectionBubble()->findChild<QPushButton *>(QStringLiteral("selectionBubbleQuote"))
+                                            : nullptr) {
+                        quoteBtn->click();
+                        w.chat()->setComposerText(QStringLiteral("Explain this build step"));
+                        settle(250);
+                        shot(&w, "composer-quote");
+                        w.chat()->clearQuote();
+                        w.chat()->setComposerText(QString());
+                        settle(100);
+                    }
+                }
+            }
+        }
         // Multi-session tabs: a second tab with its own session and transcript.
         runAndWait(w, QStringLiteral("/title Build walkthrough"), 10000);
         w.newTab();

@@ -212,6 +212,21 @@ needs a configured model provider.
     command line with arguments (for example `/title Design review`) filters to
     that command and offers a **Run /title Design review** entry on Enter. Esc
     puts the typed line back in the composer.
+- **Quote transcript text into a reply:** select any text in the conversation
+  (a user bubble, Hermes answer, reasoning or tool output) and a compact action
+  bubble appears next to the selection — **Add to chat** and **Copy**. It stays
+  on-screen and clear of the selected text, and dismisses on click-away, Esc or
+  scrolling. **Add to chat** puts the selection in a removable quote block above
+  the composer attributed to its source (`From you`, `From assistant`,
+  `From thinking`, `From tool output`); a new quote replaces the old one. The
+  block is cleared when its × is clicked or Esc is pressed in an idle composer.
+  Sending includes the quote as a Markdown blockquote prefixed with its
+  attribution, followed by the user's own text (`> From assistant:\n> quoted
+  text\n\nfollow-up`), so the agent receives the real context in the prompt.
+  **Copy** copies the selection without dropping the transcript selection or
+  focus. Selecting inside the composer itself never opens the bubble. Blockquote
+  context is ordinary prompt text: slash commands still work normally, and a
+  quote can be sent with or without a follow-up.
 - **Session settings** that Hermes reports as ACP `configOptions` (model, reasoning
   effort, approval policy, plus anything a future Hermes adds) become toolbar pickers.
   They are also listed under Settings → Session. When the window is narrow, the
