@@ -68,6 +68,9 @@ public:
     void activateTab(int index);
     QString tabTitle(int index) const;
     QString tabStatus(int index) const;
+    // True while a restored tab is waiting to be activated, or is spawning
+    // and reopening its saved session.
+    bool tabRestoring(int index) const;
     AcpClient *tabClient(int index) const;
     ChatPane *tabChat(int index) const;
     QWidget *tabStrip() const { return m_tabStrip; }
@@ -212,8 +215,9 @@ private:
         int approvals = 0;              // pending permission prompts for this tab
         bool everOpened = false;
         bool alive = true;
-        // Persisted-session restore (one launch only).
+        // Persisted-session restore.
         bool restoring = false;
+        bool lazy = false;              // restored placeholder, client not launched yet
         QString restoreId;
         QString resumeTitle;
     };
@@ -263,11 +267,13 @@ private:
     void cancelTabPermission(AcpClient *client, const QString &key);
     void showTabMenu(const std::shared_ptr<Tab> &tab, const QPoint &globalPos);
     // Open tabs' Hermes session ids, order and active tab survive a restart.
+    struct RestoreEntry { QString id, cwd, title; };
     void persistTabs();
     void clearPersistedTabs();
+    QList<RestoreEntry> readRestoreEntries(int *activeIndex) const;
     void maybeRestoreTabs();
-    void restoreNextTab();
-    void finishRestoreTabs();
+    void collapseRestoredTabs();
+    void activateLazyTab(const std::shared_ptr<Tab> &tab);
     void handleRestoreSuccess(const std::shared_ptr<Tab> &tab);
     void handleRestoreFailure(const std::shared_ptr<Tab> &tab);
     void resetTabToPristine(const std::shared_ptr<Tab> &tab);
@@ -441,9 +447,6 @@ private:
     bool m_waitingSessionForCommand = false;
     enum class CommandUiWait { None, Seed, Apply, Persist } m_commandUiWait = CommandUiWait::None;
 
-    struct RestoreEntry { QString id, cwd, title; };
-    QList<RestoreEntry> m_restoreQueue;
-    QString m_restoreActiveId;
     int m_restoreDropped = 0;
     bool m_restoreDone = false;
     bool m_restoring = false;
