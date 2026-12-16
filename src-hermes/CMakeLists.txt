@@ -32,6 +32,8 @@ add_library(HermesAcp STATIC
     src/localmodel.h
     src/appsandbox.cpp
     src/appsandbox.h
+    src/confighistory.cpp
+    src/confighistory.h
     src/sessioncatalog.cpp
     src/sessioncatalog.h
 )
@@ -235,6 +237,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_syntax.cpp")
     target_link_libraries(test_syntax PRIVATE Qt5::Test HermesUi)
     add_test(NAME SyntaxTests COMMAND test_syntax)
     set_tests_properties(SyntaxTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_confighistory.cpp")
+    add_executable(test_confighistory tests/test_confighistory.cpp)
+    target_link_libraries(test_confighistory PRIVATE Qt5::Test HermesUi)
+    target_compile_definitions(test_confighistory PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+    add_test(NAME ConfigHistoryTests COMMAND test_confighistory)
+    set_tests_properties(ConfigHistoryTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spellcheck.cpp")

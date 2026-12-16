@@ -1,5 +1,6 @@
 #include "hermesconfig.h"
 
+#include "confighistory.h"
 #include "hermescli.h"
 #include "hermessetup.h"
 #include "uiutil.h"
@@ -105,10 +106,12 @@ public:
         l->addWidget(table);
         const bool exists = QFileInfo::exists(path);
         auto *where = new QLabel(exists
-            ? tr("File: %1\nA copy is saved first as %2, and you can roll back from "
-                 "Settings › Configuration › Backups.").arg(path, QFileInfo(path).fileName() + QLatin1String(kBackupTag)
-                                                                 + QStringLiteral("YYYYMMDD-HHMMSS"))
-            : tr("File: %1 (doesn't exist yet; Hermes will create it).").arg(path), this);
+            ? tr("File: %1\nA copy is saved first as %2, and every change is also committed to the "
+                 "Config Versions history in Settings.")
+                  .arg(path, QFileInfo(path).fileName() + QLatin1String(kBackupTag)
+                                + QStringLiteral("YYYYMMDD-HHMMSS"))
+            : tr("File: %1 (doesn't exist yet; Hermes will create it). Every change is also tracked "
+                 "in the Config Versions history in Settings.").arg(path), this);
         where->setObjectName(QStringLiteral("configChangesWhere"));
         where->setWordWrap(true);
         where->setProperty("role", "faint");
@@ -266,6 +269,12 @@ bool restore(const QString &backupPath, QString *safetyBackup, QString *error) {
         return false;
     }
     if (safetyBackup) *safetyBackup = safety;
+    const ConfigHistory::Result prep =
+        ConfigHistory::instance().prepareWrite(QStringLiteral("Snapshot before restoring Hermes config backup"));
+    if (!prep.ok()) {
+        if (error) *error = prep.error;
+        return false;
+    }
     QSaveFile out(configPath());
     if (!out.open(QIODevice::WriteOnly) || out.write(bytes) != bytes.size() || !out.commit()) {
         if (error) *error = QObject::tr("Couldn't write %1: %2").arg(configPath(), out.errorString());
@@ -287,6 +296,8 @@ bool restore(const QString &backupPath, QString *safetyBackup, QString *error) {
             return false;
         }
     }
+    ConfigHistory::instance().snapshot(
+        QStringLiteral("Restored Hermes config from backup %1").arg(QFileInfo(backupPath).fileName()));
     return true;
 }
 
@@ -296,6 +307,19 @@ QString describe(const QList<Change> &changes) {
         lines << QStringLiteral("%1: %2 → %3").arg(c.key, shown(c, true), shown(c, false));
     return lines.join(QLatin1Char('\n'));
 }
+
+namespace {
+QString historyMessage(const QList<Change> &changes) {
+    QStringList parts;
+    for (const Change &c : changes) {
+        const QString oldV = c.wasSet ? (c.oldValue.isEmpty() ? QStringLiteral("(empty)") : ui::maskSecrets(c.oldValue))
+                                      : QStringLiteral("(not set)");
+        const QString newV = c.newValue.isEmpty() ? QStringLiteral("(empty)") : ui::maskSecrets(c.newValue);
+        parts << QStringLiteral("%1: %2 -> %3").arg(c.key, oldV, newV);
+    }
+    return parts.join(QStringLiteral("; "));
+}
+} // namespace
 
 void setConfirmHandler(ConfirmHandler handler) { confirmHandler() = std::move(handler); }
 
@@ -349,6 +373,12 @@ bool prepareExternalEdit(QWidget *parent, const QString &command, QString *backu
         if (error) *error = err;
         return false;
     }
+    const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
+        QStringLiteral("Snapshot before external edit: %1").arg(command));
+    if (!prep.ok()) {
+        if (error) *error = prep.error;
+        return false;
+    }
     if (backupPath) *backupPath = b;
     return true;
 }
@@ -396,6 +426,13 @@ Result applySync(const QList<QPair<QString, QString>> &wanted,
         r.error = err;
         return r;
     }
+    const ConfigHistory::Result prep =
+        ConfigHistory::instance().prepareWrite(QStringLiteral("Snapshot before Hermes config change"));
+    if (!prep.ok()) {
+        r.error = QObject::tr("Couldn't back up the configuration before changing it, so nothing was "
+                              "changed: %1").arg(prep.error);
+        return r;
+    }
     for (const Change &c : r.changes) {
         QString text;
         int code = -1;
@@ -405,6 +442,9 @@ Result applySync(const QList<QPair<QString, QString>> &wanted,
             return r;
         }
     }
+    const ConfigHistory::Result snap = ConfigHistory::instance().snapshot(historyMessage(r.changes));
+    r.commitId = snap.commitId;
+    r.historyWarning = !snap.warning.isEmpty() ? snap.warning : snap.error;
     r.outcome = Outcome::Applied;
     return r;
 }
@@ -461,6 +501,10 @@ void apply(const QList<QPair<QString, QString>> &wanted, QWidget *parent,
     *writeNext = [result, next, context, done, weakNext]() {
         auto writeNext = weakNext.toStrongRef();   // held by the running callback
         if (*next >= result->changes.size()) {
+            const ConfigHistory::Result snap = ConfigHistory::instance().snapshot(
+                historyMessage(result->changes));
+            result->commitId = snap.commitId;
+            result->historyWarning = !snap.warning.isEmpty() ? snap.warning : snap.error;
             result->outcome = Outcome::Applied;
             done(*result);
             return;
@@ -505,6 +549,14 @@ void apply(const QList<QPair<QString, QString>> &wanted, QWidget *parent,
         result->backupPath = backupNow(&err);
         if (!err.isEmpty()) {
             result->error = err;
+            done(*result);
+            return;
+        }
+        const ConfigHistory::Result prep =
+            ConfigHistory::instance().prepareWrite(QStringLiteral("Snapshot before Hermes config change"));
+        if (!prep.ok()) {
+            result->error = QObject::tr("Couldn't back up the configuration before changing it, so nothing was "
+                                        "changed: %1").arg(prep.error);
             done(*result);
             return;
         }

@@ -12,6 +12,7 @@
 #include <QIcon>
 
 #include "appsandbox.h"
+#include "confighistory.h"
 #include "hermessetupdialog.h"
 #include "hermescli.h"
 #include "hermesconfig.h"
@@ -128,6 +129,12 @@ int main(int argc, char *argv[]) {
 
     // Style, palette, stylesheet and font all come from the theme tokens.
     Theme::instance().apply(&app);
+
+    // Startup ordering: if a configuration already exists but is not yet
+    // versioned, commit/write the initial snapshot BEFORE anything (setup
+    // dialog, main window, config writes) can modify it. The notice is shown
+    // by the main window once it opens.
+    ConfigHistory::instance().ensureInitialized();
 
     // First run, and any launch where no hermes resolves: find an existing
     // Hermes and ask before anything is installed or changed. Skipped when

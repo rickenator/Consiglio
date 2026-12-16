@@ -4,6 +4,7 @@
 #include <QPair>
 #include <QPointer>
 #include <functional>
+#include "confighistory.h"
 
 class AcpClient;
 class FontSettings;
@@ -49,6 +50,14 @@ public:
     void loadConfiguration();
     bool configurationLoaded() const { return m_configLoaded; }
 
+    // Config Versions page (history / diff / restore) — public for tests.
+    void refreshConfigHistory();
+    int configHistoryCount() const;
+    void selectConfigHistory(int row);
+    bool restoreSelectedConfigHistory();
+    QString configHistoryStatus() const;
+    QString configHistoryDiffText() const;
+
 signals:
     void restartRequested();
     void executableChanged();
@@ -68,6 +77,7 @@ private:
     QWidget *buildProvider();
     QWidget *buildLocalModel();
     QWidget *buildConfig();
+    QWidget *buildConfigHistory();
     QWidget *buildShortcuts();
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
@@ -153,6 +163,16 @@ private:
     QLabel *m_setResult = nullptr;
     bool m_configLoaded = false;
     bool m_configLoading = false;
+
+    // Config Versions
+    QListWidget *m_chList = nullptr;
+    QPlainTextEdit *m_chDiff = nullptr;
+    QLabel *m_chStatus = nullptr;
+    QLabel *m_chExcluded = nullptr;
+    QPushButton *m_chRestore = nullptr;
+    QPushButton *m_chSnapshot = nullptr;
+    QList<ConfigHistory::Commit> m_chCommits;
+    int m_chFallbackCount = 0;
 
     // Shortcuts
     QVBoxLayout *m_shortcutsLayout = nullptr;
