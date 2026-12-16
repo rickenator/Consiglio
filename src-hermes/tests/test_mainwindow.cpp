@@ -30,7 +30,10 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QTextBlock>
+#include <QTextCursor>
 #include <QTextEdit>
+#include <QTextFragment>
 #include <QProcess>
 #include <QMenuBar>
 #include <QPushButton>
@@ -129,6 +132,34 @@ private:
         c.setPosition(pos + needle.size(), QTextCursor::KeepAnchor);
         body->setTextCursor(c);
         return body->textCursor().selectedText() == needle;
+    }
+    // Find a viewport point that lies on the rendered anchor `href`.
+    static QPoint linkPoint(QTextEdit *body, const QString &href) {
+        if (!body) return QPoint();
+        QTextDocument *doc = body->document();
+        for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment f = it.fragment();
+                if (!f.isValid() || !f.charFormat().isAnchor()) continue;
+                if (f.charFormat().anchorHref() != href) continue;
+                QTextCursor c(doc);
+                c.setPosition(f.position());
+                const QRect r = body->cursorRect(c);
+                const int maxX = qMin(body->viewport()->width() - 1, r.left() + f.text().size() * 20 + 40);
+                for (int dx = 1; r.left() + dx <= maxX; dx += 2) {
+                    for (int dy = qMax(0, r.height() / 2 - 2); dy <= r.height(); dy += 2) {
+                        const QPoint p(r.left() + dx, r.top() + dy);
+                        if (body->anchorAt(p) == href) return p;
+                    }
+                }
+            }
+        }
+        return QPoint();
+    }
+    static QAction *actionByData(QMenu *menu, const QString &data) {
+        for (QAction *a : menu->actions())
+            if (a->data().toString() == data) return a;
+        return nullptr;
     }
     static ChatBlock *findBlock(ChatPane *chat, ChatBlock::Kind kind, const QString &needle) {
         const QList<ChatBlock *> all = chat->blocks();
@@ -3462,6 +3493,302 @@ private slots:
         auto *attrLabel = w->chat()->findChild<QLabel *>(QStringLiteral("quoteAttribution"));
         QVERIFY(attrLabel);
         QCOMPARE(attrLabel->text(), QStringLiteral("From you"));
+    }
+
+    // #169: rendered markdown links show pointer cursor + tooltip and a plain
+    // left click opens the exact URL through the injectable opener.
+    void chatLinkClickOpensWithHoverCursorAndTooltip() {
+        ui::setExternalUrlOpener({});
+        struct Reset { ~Reset() { ui::setExternalUrlOpener({}); } } reset;
+        QList<QUrl> opened;
+        ui::setExternalUrlOpener([&](const QUrl &u) { opened << u; return true; });
+
+        ChatPane chat;
+        chat.resize(900, 700);
+        chat.show();
+        QTest::qWait(50);
+        const QString url = QStringLiteral("https://example.com/docs?q=1#top");
+        const QString mail = QStringLiteral("mailto:help@example.com");
+        chat.appendAgentReply(QStringLiteral("See [Guide](%1) and [Mail](%2).").arg(url, mail));
+        QTest::qWait(60);
+
+        ChatBlock *agent = findBlock(&chat, ChatBlock::Agent, QStringLiteral("Guide"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+
+        // Markdown yields anchors with the exact href, styled as links.
+        QStringList hrefs;
+        bool underlined = false;
+        for (QTextBlock b = body->document()->begin(); b.isValid(); b = b.next()) {
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment f = it.fragment();
+                if (!f.isValid() || !f.charFormat().isAnchor()) continue;
+                hrefs << f.charFormat().anchorHref();
+                if (f.charFormat().fontUnderline()) underlined = true;
+            }
+        }
+        QVERIFY2(hrefs.contains(url), qPrintable(hrefs.join('|')));
+        QVERIFY2(hrefs.contains(mail), qPrintable(hrefs.join('|')));
+        QVERIFY(underlined);
+
+        const QPoint pt = linkPoint(body, url);
+        QVERIFY2(!pt.isNull(), "no point found on the rendered link");
+        QCOMPARE(agent->linkAt(pt), url);
+        QWidget *vp = body->viewport();
+
+        // Hover: pointing-hand cursor + URL tooltip.
+        QMouseEvent hover(QEvent::MouseMove, pt, Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &hover);
+        QTRY_COMPARE_WITH_TIMEOUT(vp->cursor().shape(), Qt::PointingHandCursor, 1500);
+        QCOMPARE(vp->toolTip(), url);
+
+        // Plain left click opens exactly once with the exact URL.
+        QMouseEvent press(QEvent::MouseButtonPress, pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, pt, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &release);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 1500);
+        QCOMPARE(opened.last(), QUrl(url));
+
+        // mailto links are safe and open through the same path.
+        const QPoint mpt = linkPoint(body, mail);
+        QVERIFY(!mpt.isNull());
+        QMouseEvent mp(QEvent::MouseButtonPress, mpt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &mp);
+        QMouseEvent mr(QEvent::MouseButtonRelease, mpt, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &mr);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 2, 1500);
+        QCOMPARE(opened.last(), QUrl(mail));
+
+        // Leaving clears the hover tooltip.
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(vp, &leave);
+        QTRY_VERIFY_WITH_TIMEOUT(vp->toolTip().isEmpty(), 1500);
+    }
+
+    // #169: dragging a selection across a link never opens it; the selection
+    // quote bubble still appears and works.
+    void chatLinkDragSelectionDoesNotOpen() {
+        ui::setExternalUrlOpener({});
+        struct Reset { ~Reset() { ui::setExternalUrlOpener({}); } } reset;
+        QList<QUrl> opened;
+        ui::setExternalUrlOpener([&](const QUrl &u) { opened << u; return true; });
+
+        ChatPane chat;
+        chat.resize(900, 700);
+        chat.show();
+        QTest::qWait(50);
+        const QString url = QStringLiteral("https://example.com/drag");
+        chat.appendAgentReply(QStringLiteral("Read [Documentation](%1) carefully.").arg(url));
+        QTest::qWait(60);
+
+        ChatBlock *agent = findBlock(&chat, ChatBlock::Agent, QStringLiteral("Documentation"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        const QPoint pt = linkPoint(body, url);
+        QVERIFY(!pt.isNull());
+        QWidget *vp = body->viewport();
+
+        // Press on the link, drag across its text, release.
+        QMouseEvent press(QEvent::MouseButtonPress, pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &press);
+        const QPoint to(pt.x() + 40, pt.y());
+        QMouseEvent move(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &move);
+        QMouseEvent move2(QEvent::MouseMove, to + QPoint(10, 0), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &move2);
+        QMouseEvent release(QEvent::MouseButtonRelease, to + QPoint(10, 0), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &release);
+        QTest::qWait(80);
+
+        QVERIFY(opened.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(body->textCursor().hasSelection(), 2000);
+        const QString selected = body->textCursor().selectedText().trimmed();
+        QVERIFY2(!selected.isEmpty(), "drag produced no selection");
+        QTRY_VERIFY_WITH_TIMEOUT(chat.isSelectionBubbleVisible(), 2000);
+        auto *quoteBtn = chat.selectionBubble()
+            ? chat.selectionBubble()->findChild<QPushButton *>(QStringLiteral("selectionBubbleQuote")) : nullptr;
+        QVERIFY(quoteBtn);
+        quoteBtn->click();
+        QVERIFY(chat.hasQuote());
+        QCOMPARE(chat.quoteText(), selected);
+        QCOMPARE(chat.quoteAttribution(), QStringLiteral("From assistant"));
+        QVERIFY(opened.isEmpty());
+    }
+
+    // #169: right-clicking a link opens the link menu without opening the
+    // browser; Open/Copy/Quote work, with visible copy confirmation and quote
+    // carried into the sent prompt.
+    void chatLinkContextMenuActions() {
+        ui::setExternalUrlOpener({});
+        struct Reset { ~Reset() { ui::setExternalUrlOpener({}); } } reset;
+
+        ChatPane chat;
+        chat.resize(900, 700);
+        chat.show();
+        QTest::qWait(50);
+        const QString url = QStringLiteral("https://example.com/right-click?x=2");
+        chat.appendAgentReply(QStringLiteral("Link: [Example](%1).").arg(url));
+        QTest::qWait(60);
+
+        ChatBlock *agent = findBlock(&chat, ChatBlock::Agent, QStringLiteral("Example"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        const QPoint pt = linkPoint(body, url);
+        QVERIFY(!pt.isNull());
+        QWidget *vp = body->viewport();
+
+        QList<QUrl> opened;
+        ui::setExternalUrlOpener([&](const QUrl &u) { opened << u; return true; });
+
+        // Real right-click event opens the popup and never calls the opener.
+        QContextMenuEvent ce(QContextMenuEvent::Mouse, pt, vp->mapToGlobal(pt));
+        QApplication::sendEvent(vp, &ce);
+        QTRY_VERIFY_WITH_TIMEOUT(qobject_cast<QMenu *>(QApplication::activePopupWidget()) != nullptr, 2000);
+        auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        QVERIFY(popup);
+        QCOMPARE(popup->objectName(), QStringLiteral("linkContextMenu"));
+        QVERIFY(popup->accessibleName() == QStringLiteral("Link actions"));
+        QVERIFY(actionByData(popup, QStringLiteral("linkOpen")));
+        QVERIFY(actionByData(popup, QStringLiteral("linkCopy")));
+        QVERIFY(actionByData(popup, QStringLiteral("linkQuote")));
+        QVERIFY(actionByData(popup, QStringLiteral("copySelection")));
+        QVERIFY(opened.isEmpty());
+        popup->close();
+        QTest::qWait(60);
+        QVERIFY(opened.isEmpty());
+
+        // Menu actions, built directly so they don't block.
+        QMenu *menu = agent->linkContextMenu(url, agent);
+        QAction *open = actionByData(menu, QStringLiteral("linkOpen"));
+        QAction *copy = actionByData(menu, QStringLiteral("linkCopy"));
+        QAction *quote = actionByData(menu, QStringLiteral("linkQuote"));
+        QAction *copySel = actionByData(menu, QStringLiteral("copySelection"));
+        QVERIFY(open && copy && quote && copySel);
+        QVERIFY(open->isEnabled());
+        QVERIFY(!open->toolTip().isEmpty());
+        QVERIFY(!copy->toolTip().isEmpty());
+        QVERIFY(!quote->toolTip().isEmpty());
+        QVERIFY(!copySel->isEnabled());
+
+        // Open calls the opener with the exact URL (no browser launched).
+        open->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 1500);
+        QCOMPARE(opened.last(), QUrl(url));
+
+        // Copy puts the exact URL on the clipboard and shows confirmation.
+        QApplication::clipboard()->clear();
+        copy->trigger();
+        QTRY_COMPARE_WITH_TIMEOUT(QApplication::clipboard()->text(), url, 1500);
+        auto *toast = chat.findChild<QLabel *>(QStringLiteral("linkCopiedToast"));
+        QVERIFY(toast);
+        QVERIFY(toast->isVisible());
+        QVERIFY(!toast->accessibleName().isEmpty());
+
+        // Quote inserts a removable quote into the composer and the prompt
+        // carries the link.
+        quote->trigger();
+        QVERIFY(chat.hasQuote());
+        QCOMPARE(chat.quoteText(), url);
+        QCOMPARE(chat.quoteAttribution(), QStringLiteral("Link"));
+        auto *quoteBar = chat.findChild<QFrame *>(QStringLiteral("composerQuote"));
+        QVERIFY(quoteBar && quoteBar->isVisible());
+        auto *removeBtn = quoteBar->findChild<QToolButton *>(QStringLiteral("quoteRemove"));
+        QVERIFY(removeBtn);
+
+        QString sent;
+        connect(&chat, &ChatPane::promptSubmitted, &chat, [&](const QString &text) { sent = text; });
+        auto *input = chat.findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setPlainText(QStringLiteral("What does this say?"));
+        input->moveCursor(QTextCursor::End);
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(!sent.isEmpty(), 2000);
+        QVERIFY2(sent.contains(QStringLiteral("> Link:")), qPrintable(sent));
+        QVERIFY2(sent.contains(QStringLiteral("> ") + url), qPrintable(sent));
+        QVERIFY2(sent.contains(QStringLiteral("What does this say?")), qPrintable(sent));
+        QVERIFY2(sent.indexOf(QStringLiteral("> Link:")) < sent.indexOf(QStringLiteral("What does this say?")),
+                 qPrintable(sent));
+        delete menu;
+    }
+
+    // #169: unsafe schemes never reach the opener and their Open action is
+    // disabled; http/https/mailto remain allowed.
+    void chatLinkUnsafeSchemesBlocked() {
+        ui::setExternalUrlOpener({});
+        struct Reset { ~Reset() { ui::setExternalUrlOpener({}); } } reset;
+        for (const QString &bad : {QStringLiteral("javascript:alert(1)"),
+                                   QStringLiteral("data:text/html,<b>x</b>"),
+                                   QStringLiteral("file:///etc/passwd"),
+                                   QStringLiteral("vbscript:msgbox(1)"),
+                                   QStringLiteral("ftp://example.com/file"),
+                                   QStringLiteral("javascript:void(0)")})
+            QVERIFY2(!ui::isSafeExternalUrl(bad), qPrintable(bad));
+        QVERIFY(ui::isSafeExternalUrl(QStringLiteral("http://example.com")));
+        QVERIFY(ui::isSafeExternalUrl(QStringLiteral("https://example.com/a?b=1")));
+        QVERIFY(ui::isSafeExternalUrl(QStringLiteral("mailto:rick@example.com")));
+        QVERIFY(!ui::isSafeExternalUrl(QStringLiteral("https://")));
+        QVERIFY(!ui::isSafeExternalUrl(QStringLiteral("mailto:")));
+        QVERIFY(!ui::isSafeExternalUrl(QStringLiteral("https://example.com/a\nb")));
+
+        QList<QUrl> opened;
+        ui::setExternalUrlOpener([&](const QUrl &u) { opened << u; return true; });
+        ChatPane chat;
+        chat.resize(900, 700);
+        chat.show();
+        QTest::qWait(50);
+        chat.appendAgentReply(QStringLiteral(
+            "Bad [js](javascript:alert(1)) and [file](file:///etc/passwd) and [data](data:text/html,hi) "
+            "but [good](https://safe.example/path)."));
+        QTest::qWait(60);
+        ChatBlock *agent = findBlock(&chat, ChatBlock::Agent, QStringLiteral("Bad"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        QWidget *vp = body->viewport();
+
+        // Any unsafe anchors Qt's markdown importer kept must not open on click.
+        for (const QString &bad : {QStringLiteral("javascript:alert(1)"),
+                                   QStringLiteral("file:///etc/passwd"),
+                                   QStringLiteral("data:text/html,hi")}) {
+            if (!ui::isSafeExternalUrl(bad)) QVERIFY(!ui::openExternalUrl(bad));
+            const QPoint pt = linkPoint(body, bad);
+            if (pt.isNull()) continue;
+            QMouseEvent press(QEvent::MouseButtonPress, pt, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(vp, &press);
+            QMouseEvent release(QEvent::MouseButtonRelease, pt, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(vp, &release);
+            QTest::qWait(40);
+        }
+        QVERIFY2(opened.isEmpty(), qPrintable(QStringLiteral("unsafe link opened: %1")
+                                                 .arg(opened.isEmpty() ? QString() : opened.last().toString())));
+
+        // Menu for an unsafe link disables Open but still allows copy.
+        QMenu *menu = agent->linkContextMenu(QStringLiteral("javascript:alert(1)"), agent);
+        QAction *open = actionByData(menu, QStringLiteral("linkOpen"));
+        QVERIFY(open);
+        QVERIFY(!open->isEnabled());
+        open->trigger();
+        QTest::qWait(40);
+        QVERIFY(opened.isEmpty());
+        QAction *copy = actionByData(menu, QStringLiteral("linkCopy"));
+        QVERIFY(copy);
+        copy->trigger();
+        QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("javascript:alert(1)"));
+        delete menu;
+
+        // The safe link still opens.
+        const QPoint gp = linkPoint(body, QStringLiteral("https://safe.example/path"));
+        QVERIFY(!gp.isNull());
+        QMouseEvent press(QEvent::MouseButtonPress, gp, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, gp, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(vp, &release);
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 1500);
+        QCOMPARE(opened.last(), QUrl(QStringLiteral("https://safe.example/path")));
     }
 
     // #160: restored tabs are lazy. Startup builds the tab strip from saved
