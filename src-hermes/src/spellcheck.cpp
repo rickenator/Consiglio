@@ -225,16 +225,17 @@ void SpellChecker::addWord(const QString &word) {
     }
 }
 
-void SpellChecker::setEnabled(bool enabled) {
-    if (m_enabled == enabled) return;
+bool SpellChecker::setEnabled(bool enabled) {
+    if (m_enabled == enabled) return true;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_enabled = enabled;
     QSettings().setValue(kEnabledKey, enabled);
     QSettings().sync();
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: spellcheck/enabled -> %1").arg(enabled ? QStringLiteral("true")
                                                                                    : QStringLiteral("false")));
+    return true;
 }
 
 QString SpellChecker::dictionarySource() const { return m_source; }

@@ -18,12 +18,14 @@ public:
     int toolPx() const;
 
     // Apply a size and persist it. Emits changed() so the pane can restyle.
-    void setChatPx(int px);
-    void setThinkingPx(int px);
-    void setToolPx(int px);
+    // Returns false (leaving the current size and settings untouched) when the
+    // config-history backup blocks the write or the value is out of range.
+    bool setChatPx(int px);
+    bool setThinkingPx(int px);
+    bool setToolPx(int px);
 
-    // Restore the defaults (16 / 15 / 13) without emitting changed().
-    void resetToDefaults();
+    // Restore the defaults (16 / 15 / 13). Returns false when blocked.
+    bool resetToDefaults();
 
 signals:
     void changed();

@@ -43,7 +43,8 @@ public:
     QStringList personalWords() const { return m_personal.values(); }
 
     bool isEnabled() const { return m_enabled; }
-    void setEnabled(bool enabled);
+    // Returns false (and leaves the setting untouched) when blocked.
+    bool setEnabled(bool enabled);
     QString dictionarySource() const;
 
     // Words in `line` that the highlighter should check. Skips inline `code`
