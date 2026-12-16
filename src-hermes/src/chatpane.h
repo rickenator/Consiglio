@@ -17,7 +17,10 @@
 
 namespace ui { class Spinner; class ElidedLabel; }
 class QGridLayout;
+class QMenu;
 class QSpacerItem;
+class SpellChecker;
+class SpellHighlighter;
 
 // A single rendered conversation block. Kinds:
 //   User     — right-aligned bubble (the prompt you sent); slash commands are
@@ -76,6 +79,7 @@ protected:
 private:
     void build();
     void styleMarkdown();
+    void applyToolSyntax();
     void fitBody(bool growOnly);
     void updateToggle();
     void updateBubbleWidth();
@@ -155,6 +159,14 @@ public:
     bool hasConversation() const;
     int blockCount() const;
     QList<ChatBlock *> blocks() const;
+
+    // Offline composer spell check (squiggles, suggestions, personal words).
+    SpellChecker *spellChecker() const { return m_spellChecker; }
+    SpellHighlighter *spellHighlighter() const { return m_spellHighlighter; }
+    // Build the composer right-click menu for a viewport position (suggestions,
+    // Ignore, Add to Dictionary, edit actions, Check Spelling toggle). The
+    // caller owns the returned menu; tests call this directly.
+    QMenu *composerContextMenu(const QPoint &viewportPos, QWidget *parent = nullptr);
 
     // Selection action bubble (shown when transcript text is selected).
     bool isSelectionBubbleVisible() const;
@@ -310,6 +322,8 @@ private:
     QPointer<ChatBlock> m_selBlock;
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;
+    SpellChecker *m_spellChecker = nullptr;
+    SpellHighlighter *m_spellHighlighter = nullptr;
     ui::ElidedLabel *m_hint = nullptr;
     ui::Spinner *m_spinner = nullptr;
     QLabel *m_busyLabel = nullptr;

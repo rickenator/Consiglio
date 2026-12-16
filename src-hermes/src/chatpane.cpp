@@ -1,17 +1,23 @@
 #include "chatpane.h"
 
+#include "spellcheck.h"
+#include "syntax.h"
 #include "theme.h"
 #include "uiutil.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QDateTime>
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QStyle>
 #include <QTextBlock>
@@ -442,6 +448,7 @@ void ChatBlock::restyle() {
     for (QWidget *w : findChildren<QWidget *>()) {
         if (w->property("state").isValid() || w->property("level").isValid()) repolish(w);
     }
+    if (m_kind == Tool) applyToolSyntax();
     if (m_finalized && (m_kind == Agent || m_kind == Thinking)) {
         static_cast<QTextEdit *>(m_body)->document()->setMarkdown(preserveLineBreaks(m_accumulated),
                                                                   QTextDocument::MarkdownDialectGitHub);
@@ -627,6 +634,43 @@ void ChatBlock::styleMarkdown() {
         }
     }
     edit.endEditBlock();
+
+    // Syntax-highlight contiguous fenced code runs. Only foreground colours
+    // (and italic comments) are merged; the document text, whitespace, font
+    // family/background and table formatting are left untouched so selection,
+    // copy, quote and export see the exact original code.
+    QVector<QTextBlock> codeRun;
+    QString fenceTag;
+    auto flushCodeRun = [&]() {
+        if (codeRun.isEmpty()) return;
+        QString joined;
+        for (int i = 0; i < codeRun.size(); ++i) {
+            if (i > 0) joined += QLatin1Char('\n');
+            joined += codeRun.at(i).text();
+        }
+        const QString lang = syntax::detectLanguage(fenceTag, joined);
+        if (!lang.isEmpty()) syntax::highlightBlocks(codeRun, lang, tk);
+        codeRun.clear();
+        fenceTag.clear();
+    };
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        const QTextBlockFormat bf = b.blockFormat();
+        const bool code = bf.hasProperty(QTextFormat::BlockCodeFence) || bf.nonBreakableLines();
+        if (code) {
+            const QString blockTag = bf.property(QTextFormat::BlockCodeLanguage).toString().trimmed();
+            // Qt's markdown importer leaves adjacent fenced code blocks as
+            // contiguous code-formatted blocks; start a new run when the fence
+            // language changes so each block is lexed with its own grammar.
+            if (!codeRun.isEmpty() && !fenceTag.isEmpty() && !blockTag.isEmpty()
+                && blockTag != fenceTag)
+                flushCodeRun();
+            if (fenceTag.isEmpty() && !blockTag.isEmpty()) fenceTag = blockTag;
+            codeRun.append(b);
+        } else {
+            flushCodeRun();
+        }
+    }
+    flushCodeRun();
 }
 
 // Hermes's own command replies (and many model answers) use single newlines
@@ -681,6 +725,7 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
     m_toolStatus = status;
     auto *body = static_cast<QTextEdit *>(m_body);
     if (!output.isEmpty()) body->setPlainText(output);
+    applyToolSyntax();
     const QString label = statusLabel(status);
     m_badge->setText(label);
     m_badge->setVisible(!label.isEmpty());
@@ -693,6 +738,23 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
 }
 
 QString ChatBlock::plainText() const { return m_accumulated; }
+
+void ChatBlock::applyToolSyntax() {
+    if (m_kind != Tool || !m_body) return;
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    if (!body || body->document()->isEmpty()) return;
+    // Prefer a language implied by a filename in the tool title, then fall
+    // back to content heuristics (JSON/diff/shell/code). Unknown stays plain.
+    QString hint;
+    static const QRegularExpression extRe(QStringLiteral("\\.([A-Za-z0-9]+)\\b"));
+    auto it = extRe.globalMatch(m_accumulated);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString lang = syntax::normalizeLanguage(m.captured(1));
+        if (!lang.isEmpty()) { hint = lang; break; }
+    }
+    syntax::highlightDocument(body->document(), theme().tokens(), hint);
+}
 
 QString ChatBlock::toolOutput() const {
     if (m_kind != Tool || !m_body) return QString();
@@ -937,7 +999,9 @@ void ChatPane::setupUI() {
     connect(m_input, &QPlainTextEdit::textChanged, this, &ChatPane::updatePlaceholder);
     m_input->viewport()->installEventFilter(this);
     m_input->setAccessibleName(tr("Message"));
-    m_input->setAccessibleDescription(tr("Type a message. Enter sends, Shift+Enter adds a line, / opens commands."));
+    m_input->setAccessibleDescription(tr("Type a message. Enter sends, Shift+Enter adds a line, / opens commands. Right-click for spelling suggestions."));
+    m_spellChecker = new SpellChecker(this);
+    m_spellHighlighter = new SpellHighlighter(m_input->document(), m_spellChecker);
     cl->addWidget(m_input);
 
     auto *row = new QHBoxLayout();
@@ -1035,6 +1099,7 @@ void ChatPane::restyle() {
     if (m_quoteRemoveBtn) m_quoteRemoveBtn->setIcon(t.icon(QStringLiteral("x")));
     if (m_selQuoteBtn) m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), tk.accent));
     if (m_selCopyBtn) m_selCopyBtn->setIcon(t.icon(QStringLiteral("copy")));
+    if (m_spellHighlighter) m_spellHighlighter->setErrorColor(tk.danger);
     if (m_selBubble) repolish(m_selBubble);
     if (m_quoteBar) repolish(m_quoteBar);
     updateSendButton();
@@ -1455,6 +1520,91 @@ bool ChatPane::isSelectionBubbleVisible() const {
     return m_selBubble && m_selBubble->isVisible();
 }
 
+QMenu *ChatPane::composerContextMenu(const QPoint &viewportPos, QWidget *parent) {
+    auto *menu = new QMenu(parent);
+    if (!m_input) return menu;
+    const QTextCursor cur = m_input->cursorForPosition(viewportPos);
+    const QTextBlock block = cur.block();
+    const SpellChecker::WordRef ref = SpellChecker::wordAt(block.text(), cur.positionInBlock());
+    const bool spellOn = m_spellChecker && m_spellChecker->isEnabled();
+    const bool misspelled = spellOn && !ref.word.isEmpty() && m_spellChecker->isMisspelled(ref.word);
+
+    if (misspelled) {
+        const QStringList suggestions = m_spellChecker->suggestions(ref.word, 5);
+        for (int i = 0; i < suggestions.size(); ++i) {
+            const QString s = suggestions.at(i);
+            QAction *a = menu->addAction(s);
+            a->setData(QStringLiteral("suggestion"));
+            a->setToolTip(tr("Replace with \"%1\"").arg(s));
+            if (i == 0) {
+                QFont f = a->font();
+                f.setBold(true);
+                a->setFont(f);
+            }
+            connect(a, &QAction::triggered, this, [this, blockPos = block.position(), ref, s]() {
+                if (!m_input) return;
+                QTextCursor c(m_input->document());
+                c.setPosition(blockPos + ref.start);
+                c.setPosition(blockPos + ref.start + ref.length, QTextCursor::KeepAnchor);
+                c.insertText(s);
+                m_input->setTextCursor(c);
+                if (m_spellHighlighter) m_spellHighlighter->refresh();
+            });
+        }
+        if (!suggestions.isEmpty()) menu->addSeparator();
+        QAction *ignore = menu->addAction(tr("Ignore \"%1\"").arg(ref.word));
+        ignore->setData(QStringLiteral("ignore"));
+        ignore->setToolTip(tr("Ignore this word for the current session"));
+        connect(ignore, &QAction::triggered, this, [this, w = ref.word]() {
+            if (m_spellChecker) m_spellChecker->ignoreWord(w);
+            if (m_spellHighlighter) m_spellHighlighter->refresh();
+        });
+        QAction *add = menu->addAction(tr("Add \"%1\" to Dictionary").arg(ref.word));
+        add->setData(QStringLiteral("add"));
+        add->setToolTip(tr("Remember this word in your personal dictionary"));
+        connect(add, &QAction::triggered, this, [this, w = ref.word]() {
+            if (m_spellChecker) m_spellChecker->addWord(w);
+            if (m_spellHighlighter) m_spellHighlighter->refresh();
+        });
+        menu->addSeparator();
+    }
+
+    QAction *undo = menu->addAction(tr("Undo"));
+    undo->setEnabled(m_input->document()->isUndoAvailable());
+    connect(undo, &QAction::triggered, m_input, &QPlainTextEdit::undo);
+    QAction *redo = menu->addAction(tr("Redo"));
+    redo->setEnabled(m_input->document()->isRedoAvailable());
+    connect(redo, &QAction::triggered, m_input, &QPlainTextEdit::redo);
+    menu->addSeparator();
+    const bool hasSel = m_input->textCursor().hasSelection();
+    QAction *cut = menu->addAction(tr("Cut"));
+    cut->setEnabled(hasSel && !m_input->isReadOnly());
+    connect(cut, &QAction::triggered, m_input, &QPlainTextEdit::cut);
+    QAction *copy = menu->addAction(tr("Copy"));
+    copy->setEnabled(hasSel);
+    connect(copy, &QAction::triggered, m_input, &QPlainTextEdit::copy);
+    QAction *paste = menu->addAction(tr("Paste"));
+    paste->setEnabled(m_input->canPaste() && !m_input->isReadOnly());
+    connect(paste, &QAction::triggered, m_input, &QPlainTextEdit::paste);
+    QAction *selectAll = menu->addAction(tr("Select All"));
+    connect(selectAll, &QAction::triggered, m_input, &QPlainTextEdit::selectAll);
+    menu->addSeparator();
+
+    QAction *toggle = menu->addAction(tr("Check Spelling"));
+    toggle->setCheckable(true);
+    toggle->setChecked(spellOn);
+    toggle->setData(QStringLiteral("toggle"));
+    toggle->setToolTip(tr("Underline misspelled words while typing"));
+    connect(toggle, &QAction::toggled, this, [this](bool on) {
+        if (m_spellChecker) m_spellChecker->setEnabled(on);
+        if (m_spellHighlighter) {
+            m_spellHighlighter->setEnabled(on);
+            m_spellHighlighter->refresh();
+        }
+    });
+    return menu;
+}
+
 QRect ChatPane::selectionBubbleBounds() const {
     return m_selBubble && m_selBubble->isVisible() ? m_selBubble->geometry() : QRect();
 }
@@ -1482,6 +1632,18 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
         }
     }
     if (m_input && obj == m_input->viewport() && event->type() == QEvent::Resize) updatePlaceholder();
+    if (m_input && event->type() == QEvent::ContextMenu
+        && (obj == m_input || obj == m_input->viewport())) {
+        auto *ce = static_cast<QContextMenuEvent *>(event);
+        QPoint vp = ce->pos();
+        if (obj == m_input) vp = m_input->viewport()->mapFrom(m_input, vp);
+        QMenu *menu = composerContextMenu(vp, this);
+        if (menu) {
+            menu->exec(ce->globalPos());
+            delete menu;
+        }
+        return true;
+    }
     if (obj == m_input && event->type() == QEvent::FocusIn) {
         m_composerCard->setProperty("focused", "true");
         repolish(m_composerCard);

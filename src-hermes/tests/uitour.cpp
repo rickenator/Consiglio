@@ -476,6 +476,37 @@ int main(int argc, char **argv) {
     settle(300);
 
     if (!real) {
+        // #159 / #158: syntax-highlighted transcript code and composer spell check.
+        w.chat()->appendAgentReply(QStringLiteral(
+            "Syntax highlighting demo:\n\n"
+            "```python\n# Build the client\ndef build(target: str) -> int:\n    print(f\"building {target}\")\n    return 42\n```\n\n"
+            "```json\n{\"name\": \"consiglio\", \"ok\": true, \"count\": 3}\n```\n\n"
+            "```diff\n@@ -1,2 +1,2 @@\n-old line\n+new line\n```\n"));
+        settle(300);
+        shot(&w, "syntax-highlighting");
+        w.chat()->setComposerText(QStringLiteral(
+            "Teh quick brown foz jumps over the lazy dog. See https://example.com or /usr/bin/foo and `helo` for details."));
+        settle(250);
+        shot(&w, "spellcheck-composer");
+        if (auto *input = w.chat()->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"))) {
+            const int idx = input->toPlainText().indexOf(QStringLiteral("Teh"));
+            QTextCursor c(input->document());
+            c.setPosition(idx + 1);
+            const QPoint vp = input->cursorRect(c).center();
+            QMenu *menu = w.chat()->composerContextMenu(vp, &w);
+            const QSize ms = menu->sizeHint();
+            QPoint at = input->viewport()->mapTo(&w, vp) + QPoint(18, 14);
+            at.setX(qBound(12, at.x(), qMax(12, w.width() - ms.width() - 12)));
+            at.setY(qBound(12, at.y(), qMax(12, w.height() - ms.height() - 12)));
+            menu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{menu, at}}, "spellcheck-menu");
+            menu->hide();
+            menu->deleteLater();
+            w.chat()->setComposerText(QString());
+        }
+        settle(150);
+
         w.runCommand(QStringLiteral("crash"));
         waitFor([&]() { return w.stateText().contains(QStringLiteral("Reconnect")); }, 5000);
         settle(100);

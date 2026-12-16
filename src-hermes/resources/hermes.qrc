@@ -121,4 +121,5 @@
   <file>icons/x.svg</file>
   <file>icons/zap.svg</file>
   <file>logo.svg</file>
+  <file>dict/en_US.txt</file>
 </qresource></RCC>
