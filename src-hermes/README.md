@@ -194,7 +194,8 @@ needs a configured model provider.
   and resumes its session when first selected (closing it before that spawns
   nothing). Ids Hermes no longer knows are dropped when their tab is restored,
   an empty "New session" tab is never saved, and a restore never fights a
-  session the user already started.
+  session the user already started. When more tabs are open than fit, the strip
+  scrolls to keep the active tab in view (the mouse wheel scrolls it too).
   Closing the last tab closes the window. A busy tab asks before closing/stopping.
   Right-clicking a tab offers Rename… / Close / Close Other Tabs / Close All Tabs;
   the active tab has an accent border. The toolbar's config

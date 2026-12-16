@@ -137,6 +137,7 @@ signals:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
 private slots:
@@ -243,6 +244,8 @@ private:
     void addTabButton(const std::shared_ptr<Tab> &tab);
     void updateTabChrome(Tab *tab);
     void updateAllTabChromes();
+    void ensureActiveTabVisible();
+    void revealActiveTab();
     QString tabDotState(const Tab *tab) const;
     void syncActiveTab();
     void loadTabState(Tab *tab);
