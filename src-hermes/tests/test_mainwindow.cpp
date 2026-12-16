@@ -16,6 +16,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
@@ -103,6 +104,39 @@ private:
             if (o.value("method").toString() == method) out.append(o);
         }
         return out;
+    }
+    static bool idle(MainWindow *w) {
+        return w && w->client() && !w->client()->isBusy() && !w->client()->hasQuietWork();
+    }
+    static QString promptText(const QJsonObject &o) {
+        QString t;
+        for (const QJsonValue &b : o.value("params").toObject().value("prompt").toArray())
+            t += b.toObject().value("text").toString();
+        return t;
+    }
+    static bool selectInEdit(QTextEdit *body, const QString &needle) {
+        if (!body) return false;
+        const QString full = body->toPlainText();
+        const int pos = full.indexOf(needle);
+        if (pos < 0) return false;
+        // Clear any previous selection first so re-selecting the same range
+        // still emits selectionChanged (a real user clicks/drags again).
+        QTextCursor clear(body->document());
+        clear.setPosition(0);
+        body->setTextCursor(clear);
+        QTextCursor c(body->document());
+        c.setPosition(pos);
+        c.setPosition(pos + needle.size(), QTextCursor::KeepAnchor);
+        body->setTextCursor(c);
+        return body->textCursor().selectedText() == needle;
+    }
+    static ChatBlock *findBlock(ChatPane *chat, ChatBlock::Kind kind, const QString &needle) {
+        const QList<ChatBlock *> all = chat->blocks();
+        for (int i = all.size() - 1; i >= 0; --i) {
+            ChatBlock *b = all.at(i);
+            if (b->kind() == kind && b->plainText().contains(needle)) return b;
+        }
+        return nullptr;
     }
     static QString liveBody(QDialog *d) {
         QString out;
@@ -3052,6 +3086,254 @@ private slots:
         }
         Theme::instance().setMode(oldMode);
         Theme::instance().setScale(oldScale);
+    }
+
+    // #156: selecting transcript text shows the floating action bubble;
+    // "Add to chat" puts an attributed quote above the composer and the sent
+    // prompt carries the quote plus the user's own follow-up.
+    void selectionBubbleQuotesIntoPrompt() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world")) != nullptr, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy() && idle(w.data()), 10000);
+
+        ChatBlock *agent = findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        QTest::qWait(60);
+
+        // An empty selection never shows the bubble.
+        QTextCursor empty(body->document());
+        empty.setPosition(0);
+        body->setTextCursor(empty);
+        QTest::qWait(30);
+        QVERIFY(!w->chat()->isSelectionBubbleVisible());
+
+        // Selecting non-empty transcript text shows the action bubble.
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        QWidget *bubble = w->chat()->selectionBubble();
+        QVERIFY(bubble);
+        QVERIFY(w->chat()->selectionBubbleBounds().isValid());
+        const QRect chatRect(w->chat()->mapTo(w->chat(), QPoint(0, 0)), w->chat()->size());
+        QVERIFY2(chatRect.contains(w->chat()->selectionBubbleBounds()),
+                 qPrintable(QStringLiteral("bubble %1,%2 %3x%4 escapes chat %5x%6")
+                                .arg(w->chat()->selectionBubbleBounds().x())
+                                .arg(w->chat()->selectionBubbleBounds().y())
+                                .arg(w->chat()->selectionBubbleBounds().width())
+                                .arg(w->chat()->selectionBubbleBounds().height())
+                                .arg(chatRect.width()).arg(chatRect.height())));
+        QVERIFY2(!w->chat()->selectionBubbleBounds().intersects(w->chat()->selectedTextBounds()),
+                 "bubble overlaps the selected text");
+        QCOMPARE(w->chat()->selectedText(), QStringLiteral("Hello, world"));
+        auto *quoteBtn = bubble->findChild<QPushButton *>(QStringLiteral("selectionBubbleQuote"));
+        auto *copyBtn = bubble->findChild<QPushButton *>(QStringLiteral("selectionBubbleCopy"));
+        QVERIFY(quoteBtn && copyBtn);
+        QVERIFY(!quoteBtn->accessibleName().isEmpty());
+        QVERIFY(!quoteBtn->toolTip().isEmpty());
+        QVERIFY(!copyBtn->accessibleName().isEmpty());
+        QVERIFY(!copyBtn->toolTip().isEmpty());
+        QVERIFY(quoteBtn->minimumHeight() >= Theme::instance().px(30));
+        QVERIFY(quoteBtn->height() > 0);
+
+        // Primary action: inserts an attributed quote block into the composer.
+        quoteBtn->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
+        QVERIFY(w->chat()->hasQuote());
+        QVERIFY(w->chat()->quoteText().contains(QStringLiteral("Hello, world")));
+        QCOMPARE(w->chat()->quoteAttribution(), QStringLiteral("From assistant"));
+        auto *quoteBar = w->chat()->findChild<QFrame *>(QStringLiteral("composerQuote"));
+        QVERIFY(quoteBar);
+        QVERIFY(quoteBar->isVisible());
+        auto *attrLabel = quoteBar->findChild<QLabel *>(QStringLiteral("quoteAttribution"));
+        QVERIFY(attrLabel);
+        QCOMPARE(attrLabel->text(), QStringLiteral("From assistant"));
+        auto *input = w->chat()->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        QVERIFY(w->chat()->composerText().isEmpty());
+
+        // Clicking Add to chat again with the same selection must not duplicate.
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        quoteBtn->click();
+        QCOMPARE(countOf(w->chat()->quoteText(), QStringLiteral("Hello, world")), 1);
+
+        // Type a follow-up and send: prompt contains quote + user text.
+        input->setPlainText(QStringLiteral("What should I do next?"));
+        input->moveCursor(QTextCursor::End);
+        const int before = logged(QStringLiteral("session/prompt")).size();
+        QToolButton *sendBtn = w->chat()->findChild<QToolButton *>(QStringLiteral("sendButton"));
+        QVERIFY(sendBtn);
+        QVERIFY(sendBtn->isEnabled());
+        sendBtn->click();
+        QTRY_VERIFY_WITH_TIMEOUT(logged(QStringLiteral("session/prompt")).size() > before, 5000);
+        const QString sent = promptText(logged(QStringLiteral("session/prompt")).last());
+        QVERIFY2(sent.contains(QStringLiteral("> From assistant:")), qPrintable(sent));
+        QVERIFY2(sent.contains(QStringLiteral("> Hello, world")), qPrintable(sent));
+        QVERIFY2(sent.contains(QStringLiteral("What should I do next?")), qPrintable(sent));
+        QVERIFY2(sent.indexOf(QStringLiteral("> From assistant:")) < sent.indexOf(QStringLiteral("What should I do next?")),
+                 qPrintable(sent));
+        // Composer and quote block are cleared once the prompt was accepted.
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->hasQuote(), 2000);
+        QVERIFY(!quoteBar->isVisible());
+        QVERIFY(w->chat()->composerText().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy() && idle(w.data()), 10000);
+    }
+
+    // #156: Copy keeps the selection/focus and does not quote.
+    void selectionBubbleCopyKeepsSelection() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world")) != nullptr, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy() && idle(w.data()), 10000);
+        ChatBlock *agent = findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        QTest::qWait(60);
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        QApplication::clipboard()->clear();
+        auto *copyBtn = w->chat()->selectionBubble()->findChild<QPushButton *>(QStringLiteral("selectionBubbleCopy"));
+        QVERIFY(copyBtn);
+        copyBtn->click();
+        QTRY_COMPARE_WITH_TIMEOUT(QApplication::clipboard()->text(), QStringLiteral("Hello, world"), 2000);
+        QVERIFY(!w->chat()->hasQuote());
+        QCOMPARE(body->textCursor().selectedText(), QStringLiteral("Hello, world"));
+        QTRY_VERIFY_WITH_TIMEOUT(body->hasFocus(), 2000);
+
+        // Selecting in the composer itself never opens the transcript bubble.
+        QTest::keyClick(body, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
+        auto *input = w->chat()->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setPlainText(QStringLiteral("composer words"));
+        QTextCursor ic(input->document());
+        ic.setPosition(0);
+        ic.setPosition(8, QTextCursor::KeepAnchor);
+        input->setTextCursor(ic);
+        QTest::qWait(60);
+        QVERIFY(!w->chat()->isSelectionBubbleVisible());
+        input->clear();
+    }
+
+    // #156: Esc, click-away and scrolling dismiss the bubble.
+    void selectionBubbleDismissesOnEscClickAwayAndScroll() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("hello world"));
+        QTRY_VERIFY_WITH_TIMEOUT(findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world")) != nullptr, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy() && idle(w.data()), 10000);
+        ChatBlock *agent = findBlock(w->chat(), ChatBlock::Agent, QStringLiteral("Hello, world"));
+        QVERIFY(agent);
+        auto *body = agent->findChild<QTextEdit *>(QStringLiteral("agentBody"));
+        QVERIFY(body);
+        QTest::qWait(60);
+
+        // Esc dismisses the bubble.
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        QTest::keyClick(body, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
+
+        // Click-away (in the composer) dismisses the bubble.
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        auto *input = w->chat()->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        QTest::mouseClick(input, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
+
+        // Scrolling dismisses the bubble.
+        for (int i = 0; i < 24; ++i)
+            w->chat()->appendNotice(QStringLiteral("scroll filler line %1 ").arg(i) + QString(180, QLatin1Char('x')));
+        QTest::qWait(100);
+        QVERIFY(selectInEdit(body, QStringLiteral("Hello, world")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        auto *scroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("conversationScroll"));
+        QVERIFY(scroll && scroll->verticalScrollBar());
+        QVERIFY(scroll->verticalScrollBar()->maximum() > 0);
+        const int v = scroll->verticalScrollBar()->value();
+        scroll->verticalScrollBar()->setValue(v > 0 ? 0 : 1);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
+    }
+
+    // #156: quote block can be removed/cancelled and follows theme switches.
+    void quoteBlockRemovableCancellableAndThemeAware() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *chat = w->chat();
+        chat->setQuote(QStringLiteral("line one\nline two"), QStringLiteral("From assistant"));
+        QVERIFY(chat->hasQuote());
+        auto *quoteBar = chat->findChild<QFrame *>(QStringLiteral("composerQuote"));
+        QVERIFY(quoteBar && quoteBar->isVisible());
+        auto *removeBtn = quoteBar->findChild<QToolButton *>(QStringLiteral("quoteRemove"));
+        QVERIFY(removeBtn);
+        QVERIFY(!removeBtn->accessibleName().isEmpty());
+        QVERIFY(!removeBtn->toolTip().isEmpty());
+
+        // Theme switch keeps the quote block (and its styling) alive.
+        const Theme::Mode oldMode = Theme::instance().mode();
+        for (Theme::Mode mode : {Theme::Mode::Light, Theme::Mode::Dark}) {
+            Theme::instance().setMode(mode);
+            QTest::qWait(50);
+            QVERIFY(chat->hasQuote());
+            QVERIFY(quoteBar->isVisible());
+        }
+        Theme::instance().setMode(oldMode);
+
+        removeBtn->click();
+        QVERIFY(!chat->hasQuote());
+        QVERIFY(!quoteBar->isVisible());
+
+        // Esc in the composer cancels a pending quote without touching text.
+        auto *input = chat->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setPlainText(QStringLiteral("my draft"));
+        chat->setQuote(QStringLiteral("draft quote"), QStringLiteral("From you"));
+        QVERIFY(chat->hasQuote());
+        QTest::keyClick(input, Qt::Key_Escape);
+        QTRY_VERIFY_WITH_TIMEOUT(!chat->hasQuote(), 2000);
+        QCOMPARE(chat->composerText(), QStringLiteral("my draft"));
+        input->clear();
+    }
+
+    // #156: selecting in a user bubble attributes the quote "From you".
+    void userBubbleSelectionQuotesWithUserAttribution() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("alpha beta gamma"));
+        QTRY_VERIFY_WITH_TIMEOUT(findBlock(w->chat(), ChatBlock::User, QStringLiteral("alpha beta gamma")) != nullptr, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy() && idle(w.data()), 10000);
+        ChatBlock *user = findBlock(w->chat(), ChatBlock::User, QStringLiteral("alpha beta gamma"));
+        QVERIFY(user);
+        auto *label = user->findChild<QLabel *>(QStringLiteral("userBubbleText"));
+        QVERIFY(label);
+        QTest::qWait(100);
+        const int h = label->height();
+        const int wd = label->width();
+        QVERIFY(h > 0 && wd > 10);
+        const QPointF p1(2, h / 2.0);
+        const QPointF p2(wd - 2, h / 2.0);
+        QMouseEvent press(QEvent::MouseButtonPress, p1, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(label, &press);
+        QMouseEvent move(QEvent::MouseMove, p2, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(label, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, p2, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(label, &release);
+        QTRY_VERIFY_WITH_TIMEOUT(!label->selectedText().isEmpty(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
+        auto *quoteBtn = w->chat()->selectionBubble()->findChild<QPushButton *>(QStringLiteral("selectionBubbleQuote"));
+        QVERIFY(quoteBtn);
+        quoteBtn->click();
+        QVERIFY(w->chat()->hasQuote());
+        QCOMPARE(w->chat()->quoteAttribution(), QStringLiteral("From you"));
+        auto *attrLabel = w->chat()->findChild<QLabel *>(QStringLiteral("quoteAttribution"));
+        QVERIFY(attrLabel);
+        QCOMPARE(attrLabel->text(), QStringLiteral("From you"));
     }
 };
 

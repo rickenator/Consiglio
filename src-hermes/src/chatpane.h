@@ -64,6 +64,11 @@ public:
     // For Tool blocks: the captured output text (empty for other kinds).
     QString toolOutput() const;
 
+signals:
+    // The user selected (or cleared) text in this block's body. `rect` is the
+    // selection's bounding rectangle in ChatBlock coordinates.
+    void textSelectionChanged(const QString &text, const QRect &rect);
+
 protected:
     void resizeEvent(QResizeEvent *e) override;
     bool eventFilter(QObject *obj, QEvent *event) override;
@@ -74,6 +79,8 @@ private:
     void fitBody(bool growOnly);
     void updateToggle();
     void updateBubbleWidth();
+    void watchSelection();
+    void reportSelection();
 
     Kind m_kind;
     int m_chatPx, m_thinkingPx, m_toolPx;
@@ -99,6 +106,8 @@ private:
     int m_streamHeight = 0;           // fixed body height while streaming (only grows)
     QElapsedTimer m_started;
     int m_thoughtSecs = -1;
+    QString m_lastSelectionText;
+    QRect m_lastSelectionRect;
 
     friend class ChatPane;
 };
@@ -112,6 +121,7 @@ class ChatPane : public QWidget {
 
 public:
     explicit ChatPane(QWidget *parent = nullptr);
+    ~ChatPane() override;
 
     // Apply per-balloon font sizes to every existing block (live restyle).
     void applyFontSizes(int chatPx, int thinkingPx, int toolPx);
@@ -146,6 +156,21 @@ public:
     int blockCount() const;
     QList<ChatBlock *> blocks() const;
 
+    // Selection action bubble (shown when transcript text is selected).
+    bool isSelectionBubbleVisible() const;
+    QWidget *selectionBubble() const { return m_selBubble; }
+    QRect selectionBubbleBounds() const;   // bubble geometry in pane coordinates
+    QRect selectedTextBounds() const { return m_selRect; }  // selection rect in pane coordinates
+    QString selectedText() const { return m_selText; }
+
+    // The quote/context block shown above the composer and sent with the next
+    // prompt. Setting a new quote replaces the old one (single active quote).
+    void setQuote(const QString &text, const QString &attribution);
+    void clearQuote();
+    bool hasQuote() const { return !m_quotedText.isEmpty(); }
+    QString quoteText() const { return m_quotedText; }
+    QString quoteAttribution() const { return m_quotedAttribution; }
+
 signals:
     void promptSubmitted(const QString &text);
     // Emitted when the user types "/" as the FIRST character of an empty
@@ -163,6 +188,7 @@ signals:
     void quickActionTriggered(const QString &id);
     void bannerActionTriggered(const QString &id);
     void commandsButtonClicked();
+    void quoteChanged();
 
 public slots:
     void appendUserMessage(const QString &text);
@@ -216,6 +242,13 @@ private:
     void updateSendButton();
     void updateEmptyVisibility();
     void restyle();
+    void showSelectionBubble(const QString &text, const QRect &rectInPane,
+                             const QString &attribution, ChatBlock *block);
+    void hideSelectionBubble();
+    void addSelectionToChat();
+    void copySelection();
+    void updateQuoteUi();
+    QString outgoingPrompt(const QString &typed) const;
 
     QFrame *m_banner = nullptr;
     QLabel *m_bannerIcon = nullptr;
@@ -255,6 +288,26 @@ private:
     QPlainTextEdit *m_input = nullptr;
     ui::ElidedLabel *m_inputPlaceholder = nullptr;   // drawn ourselves: reliable across styles/platforms
     void updatePlaceholder();
+
+    // Quote/context block above the composer.
+    QFrame *m_quoteBar = nullptr;
+    QLabel *m_quoteIcon = nullptr;
+    QLabel *m_quoteAttribution = nullptr;
+    ui::ElidedLabel *m_quotePreview = nullptr;
+    QToolButton *m_quoteRemoveBtn = nullptr;
+    QString m_quotedText;
+    QString m_quotedAttribution;
+    QString m_lastSubmittedTyped;
+    QString m_lastSubmittedPrompt;
+
+    // Floating selection action bubble.
+    QFrame *m_selBubble = nullptr;
+    QPushButton *m_selQuoteBtn = nullptr;
+    QPushButton *m_selCopyBtn = nullptr;
+    QString m_selText;
+    QString m_selAttribution;
+    QRect m_selRect;
+    QPointer<ChatBlock> m_selBlock;
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;
     ui::ElidedLabel *m_hint = nullptr;
