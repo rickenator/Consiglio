@@ -1541,14 +1541,27 @@ private slots:
         }
         QScopedPointer<MainWindow> w2(makeWindow());
         QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
-        QTRY_VERIFY_WITH_TIMEOUT(waitTabReady(w2.data(), 0) && waitTabReady(w2.data(), 1), 15000);
+        // Startup only spawns/resumes the active restored tab; the other tab
+        // is a placeholder with its saved title until selected.
+        QVERIFY(waitTabReady(w2.data(), 0));
         QCOMPARE(w2->tabClient(0)->sessionId(), id0);
-        QCOMPARE(w2->tabClient(1)->sessionId(), id1);
         QCOMPARE(w2->tabTitle(0), QStringLiteral("Alpha"));
         QCOMPARE(w2->tabTitle(1), QStringLiteral("Beta"));
+        QVERIFY(w2->tabRestoring(1));
+        QVERIFY(w2->tabClient(1)->sessionId().isEmpty());
+        QVERIFY(!w2->tabClient(1)->isConnected());
         QCOMPARE(w2->activeTabIndex(), 0);
         QCOMPARE(QSettings().value(QStringLiteral("tabs/open")).toStringList(), (QStringList{id0, id1}));
         QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 0);
+
+        // Selecting the restored background tab spawns and resumes it lazily.
+        w2->activateTab(1);
+        QVERIFY(waitTabReady(w2.data(), 1));
+        QCOMPARE(w2->tabClient(1)->sessionId(), id1);
+        QCOMPARE(w2->tabTitle(1), QStringLiteral("Beta"));
+        QVERIFY(!w2->tabRestoring(1));
+        QCOMPARE(w2->activeTabIndex(), 1);
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 1);
     }
 
     void closingTabClearsItsPersistedId() {
@@ -1580,6 +1593,17 @@ private slots:
         s.setValue(QStringLiteral("tabs/titles"), QStringList{QStringLiteral("Gone"), QStringLiteral("Kept")});
         s.setValue(QStringLiteral("tabs/active"), 1);
         QScopedPointer<MainWindow> w(makeWindow());
+        // Only the active saved tab is resumed at startup; the missing one is
+        // a lazy placeholder until selected (and still persisted meanwhile).
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabCount() == 2 && w->activeTabIndex() == 1
+                                 && waitTabReady(w.data(), 1), 15000);
+        QCOMPARE(w->tabTitle(1), QStringLiteral("Kept"));
+        QCOMPARE(w->tabTitle(0), QStringLiteral("Gone"));
+        QVERIFY(w->tabRestoring(0));
+        QCOMPARE(QSettings().value(QStringLiteral("tabs/open")).toStringList(),
+                 (QStringList{QStringLiteral("S-missing"), QStringLiteral("S-keep")}));
+        // Selecting the dead saved tab tries to resume it, fails, and drops it.
+        w->activateTab(0);
         QTRY_VERIFY_WITH_TIMEOUT(w->tabCount() == 1 && w->tabClient(0)->sessionId() == QLatin1String("S-keep")
                                  && waitTabReady(w.data(), 0), 15000);
         QCOMPARE(w->tabTitle(0), QStringLiteral("Kept"));
@@ -2388,11 +2412,12 @@ private slots:
         };
         QScopedPointer<MainWindow> w2(makeWindow());
         QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
-        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(1)
-                                 && w2->tabClient(0)->isReady() && w2->tabClient(1)->isReady(), 15000);
-        // Wait until both replayed transcripts have the full conversation.
+        // Active restored tab resumes at startup; the background one restores
+        // its transcript when first selected.
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(0)->isReady(), 15000);
+        QVERIFY(w2->tabRestoring(1));
+        QVERIFY(!w2->tabClient(1)->isReady());
         QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(0)).size(), 6, 10000);
-        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 4, 10000);
 
         const QStringList tab0 = blocksOf(w2->tabChat(0));
         const QStringList want0 = {
@@ -2408,6 +2433,10 @@ private slots:
         QVERIFY(!tab0.at(1).contains(r2));
         QVERIFY(!tab0.at(3).contains(r3));
 
+        w2->activateTab(1);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(1) && w2->tabClient(1)->isReady(), 15000);
+        // Wait until the replayed transcript has the full conversation.
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 4, 10000);
         const QStringList tab1 = blocksOf(w2->tabChat(1));
         const QStringList want1 = {
             QStringLiteral("user:beta one"),
@@ -2486,10 +2515,10 @@ private slots:
 
         QScopedPointer<MainWindow> w2(makeWindow());
         QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 2, 15000);
-        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(1)
-                                 && w2->tabClient(0)->isReady() && w2->tabClient(1)->isReady(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(0) && w2->tabClient(0)->isReady(), 15000);
+        QVERIFY(w2->tabRestoring(1));
+        QVERIFY(!w2->tabClient(1)->isReady());
         QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(0)).size(), 9, 10000);
-        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 9, 10000);
 
         const QStringList want0 = {
             QStringLiteral("user:") + p1,
@@ -2505,6 +2534,9 @@ private slots:
         QCOMPARE(blocksOf(w2->tabChat(0)), want0);
         QVERIFY(allThinkingHaveToggle(w2->tabChat(0)));
 
+        w2->activateTab(1);
+        QTRY_VERIFY_WITH_TIMEOUT(w2->tabClient(1) && w2->tabClient(1)->isReady(), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(blocksOf(w2->tabChat(1)).size(), 9, 10000);
         const QStringList tab1 = blocksOf(w2->tabChat(1));
         QVERIFY(tab1.size() == 9);
         QCOMPARE(tab1.at(0), QStringLiteral("user:demo"));
@@ -3334,6 +3366,98 @@ private slots:
         auto *attrLabel = w->chat()->findChild<QLabel *>(QStringLiteral("quoteAttribution"));
         QVERIFY(attrLabel);
         QCOMPARE(attrLabel->text(), QStringLiteral("From you"));
+    }
+
+    // #160: restored tabs are lazy. Startup builds the tab strip from saved
+    // metadata and spawns one agent only for the active tab; background tabs
+    // spawn + resume on first selection. Closing a never-selected restored tab
+    // spawns nothing.
+    void restoredTabsAreLazyUntilActivated() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QSettings().remove(QStringLiteral("tabs"));
+        QStringList ids;
+        {
+            QScopedPointer<MainWindow> w(makeWindow());
+            QVERIFY(waitDiscovered(w.data()));
+            QVERIFY(w->runCommand(QStringLiteral("/title Tab 0")));
+            QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Tab 0"), 8000);
+            ids << w->tabClient(0)->sessionId();
+            QVERIFY(!ids.last().isEmpty());
+            for (int i = 1; i < 5; ++i) {
+                QVERIFY(w->newTab());
+                QVERIFY(waitTabReady(w.data(), i));
+                QVERIFY(w->runCommand(QStringLiteral("/title Tab %1").arg(i)));
+                QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(i), QStringLiteral("Tab %1").arg(i), 8000);
+                ids << w->tabClient(i)->sessionId();
+                QVERIFY(!ids.last().isEmpty());
+            }
+            w->activateTab(2);
+            QCOMPARE(QSettings().value(QStringLiteral("tabs/open")).toStringList(), ids);
+            QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 2);
+            w->close();
+        }
+        QCOMPARE(ids.size(), 5);
+        QFile::remove(m_log);
+        QScopedPointer<MainWindow> w2(makeWindow());
+        QTRY_COMPARE_WITH_TIMEOUT(w2->tabCount(), 5, 15000);
+        QCOMPARE(w2->activeTabIndex(), 2);
+        for (int i = 0; i < 5; ++i)
+            QCOMPARE(w2->tabTitle(i), QStringLiteral("Tab %1").arg(i));
+        QVERIFY(waitTabReady(w2.data(), 2));
+        QCOMPARE(w2->tabClient(2)->sessionId(), ids.at(2));
+        QVERIFY(!w2->tabRestoring(2));
+        // Only the active restored tab spawned a process and resumed.
+        QTest::qWait(150);
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 1);
+        QCOMPARE(logged(QStringLiteral("session/resume")).size(), 1);
+        QCOMPARE(logged(QStringLiteral("session/resume")).last().value(QStringLiteral("params")).toObject()
+                     .value(QStringLiteral("sessionId")).toString(), ids.at(2));
+        for (int i : {0, 1, 3, 4}) {
+            QVERIFY(w2->tabRestoring(i));
+            QVERIFY(!w2->tabClient(i)->isConnected());
+            QVERIFY(w2->tabClient(i)->sessionId().isEmpty());
+            QVERIFY(!w2->tabClient(i)->findChild<QProcess *>());
+            QCOMPARE(w2->tabStatus(i), QStringLiteral("off"));
+        }
+        // Closing a never-activated restored tab must not spawn its client.
+        QVERIFY(w2->closeTab(4));
+        QCOMPARE(w2->tabCount(), 4);
+        QTest::qWait(100);
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(QSettings().value(QStringLiteral("tabs/open")).toStringList(),
+                                  ids.mid(0, 4), 5000);
+        QCOMPARE(w2->activeTabIndex(), 2);
+
+        // First selection spawns + resumes that restored tab.
+        w2->activateTab(0);
+        QVERIFY(waitTabReady(w2.data(), 0));
+        QCOMPARE(w2->tabClient(0)->sessionId(), ids.at(0));
+        QCOMPARE(w2->tabTitle(0), QStringLiteral("Tab 0"));
+        QVERIFY(!w2->tabRestoring(0));
+        QVERIFY(w2->tabClient(0)->isConnected());
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 2);
+
+        // Switching back to an already-restored tab spawns nothing new.
+        w2->activateTab(2);
+        QVERIFY(waitTabReady(w2.data(), 2));
+        QCOMPARE(w2->tabClient(2)->sessionId(), ids.at(2));
+        QTest::qWait(150);
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 2);
+
+        // Another lazy restored tab restores on its first activation.
+        w2->activateTab(3);
+        QVERIFY(waitTabReady(w2.data(), 3));
+        QCOMPARE(w2->tabClient(3)->sessionId(), ids.at(3));
+        QCOMPARE(w2->tabTitle(3), QStringLiteral("Tab 3"));
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 3);
+        QVERIFY(w2->tabRestoring(1));
+
+        // A brand-new tab still spawns immediately.
+        QVERIFY(w2->newTab());
+        const int fresh = w2->activeTabIndex();
+        QVERIFY(waitTabReady(w2.data(), fresh));
+        QCOMPARE(logged(QStringLiteral("initialize")).size(), 4);
+        QVERIFY(!w2->tabRestoring(fresh));
     }
 };
 

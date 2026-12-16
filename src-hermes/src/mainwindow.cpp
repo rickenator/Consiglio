@@ -322,13 +322,46 @@ void MainWindow::init(const Options &options) {
     setupToolbar();
     setupStatusBar();
 
-    // One session tab exists from the start; the first session reuses it.
-    auto first = createTab(m_cwd);
-    m_activeTab = 0;
-    m_client = first->client;
-    m_chat = first->chat;
-    m_stack->setCurrentWidget(m_chat);
-    loadTabState(first.get());
+    // Restored tabs: build the whole tab strip from the saved metadata at once
+    // (titles, working directories, saved active index) but only start the
+    // agent for the active tab. Background restored tabs stay as placeholders
+    // and spawn + resume lazily when the user first selects them, instead of
+    // launching one `hermes acp` process per saved tab during startup.
+    int savedActive = 0;
+    QList<RestoreEntry> saved;
+    if (options.autoLaunch) saved = readRestoreEntries(&savedActive);
+    if (saved.isEmpty()) {
+        // One session tab exists from the start; the first session reuses it.
+        auto first = createTab(m_cwd);
+        m_activeTab = 0;
+        m_client = first->client;
+        m_chat = first->chat;
+        m_stack->setCurrentWidget(m_chat);
+        loadTabState(first.get());
+    } else {
+        for (const RestoreEntry &e : qAsConst(saved)) {
+            auto tab = createTab(e.cwd);
+            tab->lazy = true;
+            tab->restoring = true;
+            tab->restoreId = e.id;
+            tab->resumeTitle = e.title;
+            tab->title = e.title;
+            tab->cwd = e.cwd;
+            tab->pendingOpen = 2;
+            tab->pendingResumeId = e.id;
+            tab->pendingCwd = e.cwd;
+            tab->conn = Conn::Connecting;
+            if (tab->chat) tab->chat->setComposerEnabled(false, tr("Restoring saved session…"));
+            updateTabChrome(tab.get());
+        }
+        m_activeTab = qBound(0, savedActive, m_tabs.size() - 1);
+        const auto active = m_tabs.at(m_activeTab);
+        active->lazy = false;
+        m_client = active->client;
+        m_chat = active->chat;
+        m_stack->setCurrentWidget(m_chat);
+        loadTabState(active.get());
+    }
 
     // A catalog cached from the last run fills the menus instantly; it is
     // refreshed from the live agent once a session opens.
@@ -856,6 +889,11 @@ QString MainWindow::tabStatus(int index) const {
     return t ? tabDotState(t.get()) : QString();
 }
 
+bool MainWindow::tabRestoring(int index) const {
+    const auto t = tabAt(index);
+    return t && (t->lazy || t->restoring);
+}
+
 AcpClient *MainWindow::tabClient(int index) const {
     const auto t = tabAt(index);
     return t ? t->client : nullptr;
@@ -873,6 +911,7 @@ QWidget *MainWindow::tabButton(int index) const {
 
 QString MainWindow::tabDotState(const Tab *tab) const {
     if (!tab) return QStringLiteral("off");
+    if (tab->lazy) return QStringLiteral("off");
     if (tab->approvals > 0) return QStringLiteral("warn");
     switch (tab->conn) {
     case Conn::Failed: return QStringLiteral("error");
@@ -893,7 +932,8 @@ void MainWindow::updateTabChrome(Tab *tab) {
     const QString dot = tabDotState(tab);
     // The dot's own label is deliberately plain: Working / Needs approval / Idle.
     QString dotText;
-    if (tab->approvals > 0) dotText = tr("Needs approval");
+    if (tab->lazy) dotText = tr("Restores when selected");
+    else if (tab->approvals > 0) dotText = tr("Needs approval");
     else if (tab->error)
         dotText = tab->errorMessage.isEmpty()
             ? tr("Error") : tr("Error — %1").arg(tab->errorMessage.simplified().left(80));
@@ -1143,12 +1183,17 @@ void MainWindow::persistTabs() {
     int activeSaved = -1;
     for (int i = 0; i < m_tabs.size(); ++i) {
         const auto &t = m_tabs.at(i);
-        if (!t || !t->alive || !t->client) continue;
-        const QString id = t->client->sessionId();
+        if (!t || !t->alive) continue;
+        // A lazy restored placeholder has no live session id yet: persist its
+        // saved id so closing/restarting before selecting it keeps it.
+        QString id;
+        if (t->client && !t->client->sessionId().isEmpty()) id = t->client->sessionId();
+        else if (!t->restoreId.isEmpty()) id = t->restoreId;
         if (id.isEmpty()) continue;
         if (i == m_activeTab) activeSaved = ids.size();
         ids << id;
-        QString dir = t->cwd.isEmpty() ? t->client->sessionCwd() : t->cwd;
+        QString dir = t->cwd;
+        if (dir.isEmpty() && t->client) dir = t->client->sessionCwd();
         cwds << dir;
         QString title = t->title;
         if (i == m_activeTab && !m_sessionTitle.isEmpty()) title = m_sessionTitle;
@@ -1175,89 +1220,103 @@ void MainWindow::clearPersistedTabs() {
     s.setValue(QStringLiteral("tabs/active"), -1);
 }
 
-void MainWindow::maybeRestoreTabs() {
-    if (m_restoreDone) return;
-    m_restoreDone = true;
-    if (m_restoring || m_conn != Conn::Connected) return;
+QList<MainWindow::RestoreEntry> MainWindow::readRestoreEntries(int *activeIndex) const {
+    QList<RestoreEntry> out;
+    if (activeIndex) *activeIndex = 0;
     QSettings s;
     const QStringList ids = s.value(QStringLiteral("tabs/open")).toStringList();
-    if (ids.isEmpty()) return;
-    // A command-line/rail action that already started a session wins; never
-    // fight the user's explicit choice.
-    if (!isPristine(activeTab())) return;
-    if (m_client && !m_client->canResumeSessions()) return;
+    if (ids.isEmpty()) return out;
     const QStringList cwds = s.value(QStringLiteral("tabs/cwds")).toStringList();
     const QStringList titles = s.value(QStringLiteral("tabs/titles")).toStringList();
     const int active = s.value(QStringLiteral("tabs/active"), -1).toInt();
     const QString ws = QSettings().value(QStringLiteral("session/workspace")).toString();
     const QString fallbackDir = (!ws.isEmpty() && QDir(ws).exists()) ? ws : QDir::homePath();
+    QString activeId;
     for (int i = 0; i < ids.size(); ++i) {
         const QString id = ids.at(i).trimmed();
         if (id.isEmpty()) continue;
         bool duplicate = false;
-        for (const auto &e : qAsConst(m_restoreQueue))
+        for (const auto &e : qAsConst(out))
             if (e.id == id) duplicate = true;
         if (duplicate) continue;
         QString dir = i < cwds.size() ? cwds.at(i) : QString();
         if (dir.isEmpty() || !QDir(dir).exists()) dir = fallbackDir;
         const QString title = i < titles.size() ? titles.at(i) : QString();
-        m_restoreQueue.append(RestoreEntry{id, dir, title});
-        if (i == active) m_restoreActiveId = id;
+        if (i == active) activeId = id;
+        out.append(RestoreEntry{id, dir, title});
     }
-    if (m_restoreQueue.isEmpty()) {
-        persistTabs();
-        return;
+    if (activeIndex) {
+        int idx = 0;
+        if (!activeId.isEmpty()) {
+            for (int i = 0; i < out.size(); ++i)
+                if (out.at(i).id == activeId) { idx = i; break; }
+        }
+        *activeIndex = idx;
     }
-    m_restoring = true;
-    restoreNextTab();
+    return out;
 }
 
-void MainWindow::restoreNextTab() {
-    if (m_restoreQueue.isEmpty()) {
-        finishRestoreTabs();
-        return;
+void MainWindow::maybeRestoreTabs() {
+    if (m_restoreDone) return;
+    m_restoreDone = true;
+    if (m_conn != Conn::Connected) return;
+    if (!m_client || m_client->canResumeSessions()) return;
+    // The agent can't re-open saved sessions: drop the placeholders and leave
+    // one clean tab, as the old eager restore failed to do.
+    bool anyRestored = false;
+    for (const auto &t : qAsConst(m_tabs))
+        if (t && (t->restoring || t->lazy)) { anyRestored = true; break; }
+    if (anyRestored) collapseRestoredTabs();
+}
+
+void MainWindow::collapseRestoredTabs() {
+    const int keep = qBound(0, m_activeTab, m_tabs.size() - 1);
+    const auto active = m_tabs.value(keep);
+    for (int i = m_tabs.size() - 1; i >= 0; --i) {
+        if (i == keep) continue;
+        auto tab = m_tabs.at(i);
+        closeTabCleanup(tab);
+        m_tabs.removeAt(i);
     }
-    const RestoreEntry e = m_restoreQueue.takeFirst();
-    auto *cur = activeTab();
-    if (!cur) {
-        m_restoring = false;
-        return;
+    m_activeTab = 0;
+    if (active) {
+        active->lazy = false;
+        active->pendingOpen = 0;
+        active->pendingResumeId.clear();
+        active->pendingCwd.clear();
+        if (active->chat) active->chat->cancelRestoreReplay();
+        m_client = active->client;
+        m_chat = active->chat;
+        if (m_stack) m_stack->setCurrentWidget(m_chat);
+        resetTabToPristine(active);
     }
-    if (isPristine(cur)) {
-        // Reuse the pristine initial tab for the first session that opens.
-        auto shared = activeTabShared();
-        shared->restoring = true;
-        shared->restoreId = e.id;
-        shared->resumeTitle = e.title;
-        openResumeOnTab(shared, e.id, e.cwd);
-        // openResumeOnTab clears title for a fresh open; restore the saved one.
-        shared->restoring = true;
-        shared->restoreId = e.id;
-        shared->resumeTitle = e.title;
-        shared->title = e.title;
-        m_sessionTitle = e.title;
-        m_cwd = shared->cwd;
-        updateTabChrome(shared.get());
-        if (m_rail) m_rail->setSessionActive(false, e.title.isEmpty() ? tr("New session") : e.title,
-                                              e.cwd, QString());
-    } else {
-        auto tab = createTab(e.cwd);
-        tab->restoring = true;
-        tab->restoreId = e.id;
-        tab->resumeTitle = e.title;
-        tab->title = e.title;
-        tab->pendingOpen = 2;
-        tab->pendingResumeId = e.id;
-        tab->pendingCwd = e.cwd;
-        updateTabChrome(tab.get());
-        startTabClient(tab);
-    }
+    emit tabCountChanged(m_tabs.size());
+    updateAllTabChromes();
+    updateUiState();
+    persistTabs();
+}
+
+void MainWindow::activateLazyTab(const std::shared_ptr<Tab> &tab) {
+    if (!tab || !tab->lazy) return;
+    tab->lazy = false;
+    tab->conn = Conn::Connecting;
+    tab->connError.clear();
+    tab->opening = true;
+    // Keep the saved title/restore metadata: onTabConnected resumes the saved
+    // session once this tab's agent finishes its handshake.
+    if (tab->chat) tab->chat->setComposerEnabled(false, tr("Restoring saved session…"));
+    updateTabChrome(tab.get());
+    startTabClient(tab);
 }
 
 void MainWindow::handleRestoreSuccess(const std::shared_ptr<Tab> &tab) {
     if (!tab || !tab->restoring) return;
     tab->restoring = false;
-    restoreNextTab();
+    tab->lazy = false;
+    tab->opening = false;
+    tab->restoreId.clear();
+    updateTabChrome(tab.get());
+    persistTabs();
 }
 
 void MainWindow::resetTabToPristine(const std::shared_ptr<Tab> &tab) {
@@ -1302,41 +1361,21 @@ void MainWindow::handleRestoreFailure(const std::shared_ptr<Tab> &tab) {
     if (!tab || !tab->restoring) return;
     if (tab->chat) tab->chat->cancelRestoreReplay();
     ++m_restoreDropped;
-    const bool wasActive = isActiveTab(tab.get());
+    const int idx = indexOfTab(tab.get());
     tab->restoring = false;
-    if (wasActive) {
-        resetTabToPristine(tab);
+    tab->lazy = false;
+    tab->opening = false;
+    if (m_tabs.size() > 1 && idx >= 0) {
+        // Drop the dead saved tab; closeTab activates a neighbour (which may
+        // itself be a lazy placeholder waiting to restore).
+        closeTab(idx);
     } else {
-        const int idx = indexOfTab(tab.get());
-        if (idx >= 0) closeTab(idx);
+        resetTabToPristine(tab);
     }
-    restoreNextTab();
-}
-
-void MainWindow::finishRestoreTabs() {
-    m_restoring = false;
-    m_restoreQueue.clear();
-    int target = -1;
-    int firstRestored = -1;
-    for (int i = 0; i < m_tabs.size(); ++i) {
-        const auto &t = m_tabs.at(i);
-        if (!t || !t->alive || !t->client) continue;
-        if (t->client->sessionId().isEmpty()) continue;
-        if (firstRestored < 0) firstRestored = i;
-        if (target < 0 && !m_restoreActiveId.isEmpty() && t->restoreId == m_restoreActiveId)
-            target = i;
-    }
-    if (target < 0) target = firstRestored;
-    if (target >= 0) {
-        if (target != m_activeTab) activateTab(target);
-    }
-    updateAllTabChromes();
-    persistTabs();
     if (m_restoreDropped > 0) {
         showToast(tr("%n saved session(s) were no longer available.", nullptr, m_restoreDropped), 6000);
+        m_restoreDropped = 0;
     }
-    m_restoreDropped = 0;
-    m_restoreActiveId.clear();
 }
 
 bool MainWindow::isPristine(const Tab *tab) const {
@@ -1383,6 +1422,7 @@ void MainWindow::activateTab(int index) {
     m_client = tab->client;
     m_chat = tab->chat;
     if (m_stack) m_stack->setCurrentWidget(m_chat);
+    if (tab->lazy) activateLazyTab(tab);
     loadTabState(tab.get());
 
     if (m_turnTimer) {
@@ -1716,6 +1756,10 @@ void MainWindow::onTabConnected(const std::shared_ptr<Tab> &tab) {
         tab->pendingCwd.clear();
         if (isActiveTab(tab.get())) {
             onConnected();
+            if (kind == 2 && !m_client->canResumeSessions()) {
+                collapseRestoredTabs();
+                return;
+            }
             if (kind == 1) startSession(dir);
             else resumeSession(sid, dir, tab->resumeTitle.isEmpty() ? m_sessionTitles.value(sid) : tab->resumeTitle);
         } else {
@@ -3532,6 +3576,8 @@ void MainWindow::onConnected() {
         });
     }
     maybeRestoreTabs();
+    // A restored active tab is resumed right after this in onTabConnected();
+    // apply its saved title/pickers state once it is ready.
 }
 
 void MainWindow::onSessionsListed(QList<AcpClient::SessionInfo> sessions) {

@@ -188,8 +188,13 @@ needs a configured model provider.
   it in a new tab, or switches to its tab if that Hermes session id is already open.
   Open tab session ids (in order) and the active tab are remembered in settings
   (`tabs/open`, `tabs/active`) and restored on the next launch after the client
-  connects; ids Hermes no longer knows are dropped, an empty "New session" tab is
-  never saved, and a restore never fights a session the user already started.
+  connects. Restore is lazy: the whole tab strip (titles, folders, active tab)
+  is rebuilt from saved metadata immediately, but only the active restored tab
+  starts a Hermes ACP process at launch; each background restored tab spawns
+  and resumes its session when first selected (closing it before that spawns
+  nothing). Ids Hermes no longer knows are dropped when their tab is restored,
+  an empty "New session" tab is never saved, and a restore never fights a
+  session the user already started.
   Closing the last tab closes the window. A busy tab asks before closing/stopping.
   Right-clicking a tab offers Rename… / Close / Close Other Tabs / Close All Tabs;
   the active tab has an accent border. The toolbar's config
