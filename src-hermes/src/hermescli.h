@@ -19,7 +19,8 @@ class HermesCli {
 public:
     // The user's executable override ("" = automatic).
     static QString executableOverride();
-    static void setExecutableOverride(const QString &path);
+    // Returns false (leaving settings untouched) when blocked.
+    static bool setExecutableOverride(const QString &path);
     static QString executable();
     // The hermes this run of Consiglio uses for the agent (--hermes PATH).
     // Every CLI and terminal action uses the same one. Not saved.

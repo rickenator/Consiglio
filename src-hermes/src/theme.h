@@ -45,13 +45,16 @@ public:
     void apply(QApplication *app);
 
     Mode mode() const { return m_mode; }
-    void setMode(Mode mode);              // persists + re-applies + emits changed()
+    // Persists + re-applies + emits changed(). Returns false (and leaves the
+    // current mode untouched) when the config-history backup blocks the write.
+    bool setMode(Mode mode);
     bool isDark() const { return m_tokens.dark; }
     const Tokens &tokens() const { return m_tokens; }
 
     // Interface size multiplier (0.85 … 1.6), persisted.
     double scale() const { return m_scale; }
-    void setScale(double scale);
+    // Returns false (and leaves the current scale untouched) when blocked.
+    bool setScale(double scale);
     // A pixel size scaled from the base UI font (DPI-aware).
     int px(double basePx) const;
 

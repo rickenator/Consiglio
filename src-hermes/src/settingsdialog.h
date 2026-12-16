@@ -82,6 +82,9 @@ private:
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
     void refreshAgent();
+    // Put the Appearance controls back on the values that are actually applied:
+    // called when a config-history-gated settings write was blocked.
+    void syncAppearanceControls();
     // Detect the existing Hermes environment, confirm (Cancel default), back
     // up config.yaml/.env, then run `hermes update --yes`.
     void confirmAndUpdateHermes();

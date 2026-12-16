@@ -213,10 +213,10 @@ void Theme::apply(QApplication *app) {
     rebuild();
 }
 
-void Theme::setMode(Mode mode) {
-    if (mode == m_mode) return;
+bool Theme::setMode(Mode mode) {
+    if (mode == m_mode) return true;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_mode = mode;
     QSettings().setValue("appearance/theme", modeName(mode));
     QSettings().sync();
@@ -224,19 +224,21 @@ void Theme::setMode(Mode mode) {
         QStringLiteral("Consiglio settings: appearance/theme -> %1").arg(modeName(mode)));
     m_tokens = tokensFor(m_mode == Mode::Dark || (m_mode == Mode::System && systemPrefersDark()));
     rebuild();
+    return true;
 }
 
-void Theme::setScale(double scale) {
+bool Theme::setScale(double scale) {
     scale = qBound(0.85, scale, 1.6);
-    if (qFuzzyCompare(scale, m_scale)) return;
+    if (qFuzzyCompare(scale, m_scale)) return true;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_scale = scale;
     QSettings().setValue("appearance/scale", scale);
     QSettings().sync();
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: appearance/scale -> %1").arg(QString::number(scale, 'f', 2)));
     rebuild();
+    return true;
 }
 
 int Theme::px(double basePx) const {

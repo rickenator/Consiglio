@@ -1595,8 +1595,12 @@ QMenu *ChatPane::composerContextMenu(const QPoint &viewportPos, QWidget *parent)
     toggle->setChecked(spellOn);
     toggle->setData(QStringLiteral("toggle"));
     toggle->setToolTip(tr("Underline misspelled words while typing"));
-    connect(toggle, &QAction::toggled, this, [this](bool on) {
-        if (m_spellChecker) m_spellChecker->setEnabled(on);
+    connect(toggle, &QAction::toggled, this, [this, toggle](bool on) {
+        if (m_spellChecker && !m_spellChecker->setEnabled(on)) {
+            const QSignalBlocker block(toggle);
+            toggle->setChecked(!on);
+            return;
+        }
         if (m_spellHighlighter) {
             m_spellHighlighter->setEnabled(on);
             m_spellHighlighter->refresh();

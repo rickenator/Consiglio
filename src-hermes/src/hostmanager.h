@@ -32,11 +32,13 @@ public:
     static HostProfile profile(const QString &id);   // empty + invalid if unknown
     static HostProfile active();                     // local when unset/unknown
     static QString activeId();
-    static void setActiveId(const QString &id);
+    // Return false (leaving settings untouched) when config-history blocks.
+    static bool setActiveId(const QString &id);
 
+    // Returns empty on failure (blocked).
     static QString addProfile(const QString &destination, const QString &label = QString());
-    static void updateProfile(const HostProfile &profile);
-    static void removeProfile(const QString &id);
+    static bool updateProfile(const HostProfile &profile);
+    static bool removeProfile(const QString &id);
 
     // Settings written by the single-connection version (#80): one enabled
     // remote becomes one profile, and is made active. Idempotent.

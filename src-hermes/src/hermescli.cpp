@@ -19,11 +19,11 @@ QString HermesCli::executableOverride() {
     return QSettings().value("hermes/executable").toString().trimmed();
 }
 
-void HermesCli::setExecutableOverride(const QString &path) {
+bool HermesCli::setExecutableOverride(const QString &path) {
     const QString trimmed = path.trimmed();
-    if (trimmed == executableOverride()) return;
+    if (trimmed == executableOverride()) return true;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     QSettings settings;
     if (trimmed.isEmpty()) settings.remove("hermes/executable");
     else settings.setValue("hermes/executable", trimmed);
@@ -31,6 +31,7 @@ void HermesCli::setExecutableOverride(const QString &path) {
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: hermes/executable -> %1")
             .arg(trimmed.isEmpty() ? QStringLiteral("(automatic)") : trimmed));
+    return true;
 }
 
 namespace {

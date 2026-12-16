@@ -23,6 +23,8 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QSlider>
+#include <QSpinBox>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -36,8 +38,10 @@
 #include "fontsettings.h"
 #include "hermescli.h"
 #include "hermesconfig.h"
+#include "hostmanager.h"
 #include "localprovider.h"
 #include "settingsdialog.h"
+#include "spellcheck.h"
 #include "theme.h"
 
 #ifndef FAKE_ACP_SCRIPT
@@ -623,6 +627,124 @@ private slots:
         QCOMPARE(QSettings().value("fonts/chat", oldPx).toInt(), oldPx);
 
         setTreeWritable(repoPath);
+    }
+
+    // #167: a blocked Consiglio settings write must leave the Settings controls
+    // showing the value that is actually applied/persisted, not the attempted one.
+    void blockedSettingsWriteRevertsAppearanceControls() {
+        if (!gitPresent()) QSKIP("git required");
+        if (isWindows()) QSKIP("permission bits are POSIX-only");
+        QVERIFY(writeAll(hermesCfg(), sampleConfig()));
+        QVERIFY(ConfigHistory::instance().ensureInitialized().committed());
+        QVERIFY(Theme::instance().setMode(Theme::Mode::System));
+        QVERIFY(Theme::instance().setMode(Theme::Mode::Light));
+        QVERIFY(Theme::instance().setScale(1.0));
+        FontSettings fonts;
+        QVERIFY(fonts.setChatPx(18));
+        QVERIFY(fonts.setThinkingPx(16));
+        QVERIFY(fonts.setToolPx(14));
+        QSettings().setValue("hermes/autoRestart", true);
+        QSettings().sync();
+
+        SettingsDialog dlg(nullptr, &fonts);
+        dlg.showPage(QStringLiteral("appearance"));
+        dlg.show();
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+        auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+        auto *light = dlg.findChild<QPushButton *>(QStringLiteral("theme-light"));
+        auto *scale = dlg.findChild<QSlider *>(QStringLiteral("interfaceScale"));
+        auto *scaleLabel = dlg.findChild<QLabel *>(QStringLiteral("interfaceScaleLabel"));
+        auto *chatSpin = dlg.findChild<QSpinBox *>(QStringLiteral("chatPxSpin"));
+        auto *autoRestart = dlg.findChild<QCheckBox *>(QStringLiteral("autoRestartCheck"));
+        QVERIFY(dark && light && scale && scaleLabel && chatSpin && autoRestart);
+        QVERIFY(light->isChecked());
+        QVERIFY(!dark->isChecked());
+        QCOMPARE(scale->value(), 100);
+        QCOMPARE(scaleLabel->text(), QStringLiteral("100%"));
+        QCOMPARE(chatSpin->value(), 18);
+        QVERIFY(autoRestart->isChecked());
+
+        QDir(repo() + QStringLiteral("/snapshots")).removeRecursively();
+        const QString repoPath = repo();
+        setTreeReadOnly(repoPath);
+        const QByteArray before = readAll(settingsFile());
+        QSignalSpy notices(&ConfigHistory::instance(), &ConfigHistory::notice);
+
+        // Clicking a blocked theme must revert both chips and leave the app light.
+        dark->click();
+        QTRY_VERIFY_WITH_TIMEOUT(light->isChecked() && !dark->isChecked(), 3000);
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        // Dragging/releasing the scale slider must snap back to the applied scale.
+        scale->setValue(140);
+        QCOMPARE(scaleLabel->text(), QStringLiteral("140%"));
+        scale->sliderReleased();
+        QTRY_VERIFY_WITH_TIMEOUT(scale->value() == 100
+                                     && scaleLabel->text() == QStringLiteral("100%"), 3000);
+        QCOMPARE(Theme::instance().scale(), 1.0);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        // Font-size steppers must revert to the persisted size.
+        chatSpin->setValue(20);
+        QTRY_VERIFY_WITH_TIMEOUT(chatSpin->value() == 18, 3000);
+        QCOMPARE(fonts.chatPx(), 18);
+        QCOMPARE(QSettings().value("fonts/chat").toInt(), 18);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        // Restore Defaults must not leave the controls on rejected defaults.
+        QPushButton *reset = nullptr;
+        for (QPushButton *b : dlg.findChildren<QPushButton *>())
+            if (b->text() == QStringLiteral("Restore Defaults")) reset = b;
+        QVERIFY(reset);
+        reset->click();
+        QTRY_VERIFY_WITH_TIMEOUT(chatSpin->value() == 18 && scale->value() == 100, 3000);
+        QCOMPARE(fonts.chatPx(), 18);
+        QCOMPARE(Theme::instance().scale(), 1.0);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        // The reconnect checkbox must revert as well.
+        autoRestart->click();
+        QTRY_VERIFY_WITH_TIMEOUT(autoRestart->isChecked(), 3000);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        // Other config-history-gated setters report the block and keep state.
+        QVERIFY(!fonts.resetToDefaults());
+        QCOMPARE(fonts.chatPx(), 18);
+        QVERIFY(!HermesCli::setExecutableOverride(m_root + QStringLiteral("/other-hermes")));
+        QCOMPARE(HermesCli::executableOverride(), QString());
+        QVERIFY(!HostManager::setActiveId(QStringLiteral("missing-host")));
+        QCOMPARE(HostManager::activeId(), QStringLiteral("local"));
+        QVERIFY(HostManager::addProfile(QStringLiteral("user@example.invalid")).isEmpty());
+        QCOMPARE(HostManager::profiles().size(), 1);
+        SpellChecker checker;
+        const bool spellWasEnabled = checker.isEnabled();
+        QVERIFY(!checker.setEnabled(!spellWasEnabled));
+        QCOMPARE(checker.isEnabled(), spellWasEnabled);
+
+        bool warned = false;
+        for (int i = 0; i < notices.count(); ++i) if (notices.at(i).at(1).toBool()) warned = true;
+        QVERIFY(warned);
+        QCOMPARE(readAll(settingsFile()), before);
+
+        dlg.close();
+        setTreeWritable(repoPath);
+    }
+
+    void configVersionsStatusUsesSingularForOneVersion() {
+        if (!gitPresent()) QSKIP("git required");
+        QVERIFY(writeAll(hermesCfg(), sampleConfig()));
+        QVERIFY(ConfigHistory::instance().ensureInitialized().committed());
+        QCOMPARE(ConfigHistory::instance().history().size(), 1);
+        FontSettings fonts;
+        SettingsDialog dlg(nullptr, &fonts);
+        dlg.showPage(QStringLiteral("confighistory"));
+        dlg.refreshConfigHistory();
+        QCOMPARE(dlg.configHistoryCount(), 1);
+        QVERIFY2(dlg.configHistoryStatus().contains(QStringLiteral("1 configuration version")),
+                 qPrintable(dlg.configHistoryStatus()));
+        QVERIFY(!dlg.configHistoryStatus().contains(QStringLiteral("1 configuration versions")));
+        dlg.close();
     }
 
     void readOnlyGitDirFallsBackWithWarningAndCompletesWrite() {

@@ -25,6 +25,7 @@
 #include <QTextCursor>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QAbstractButton>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
@@ -278,6 +279,32 @@ void SettingsDialog::showPage(const QString &id) {
 
 QString SettingsDialog::currentPage() const { return m_pageIds.value(m_nav->currentRow()); }
 
+void SettingsDialog::syncAppearanceControls() {
+    if (m_themeGroup) {
+        const int modeId = int(th().mode());
+        for (QAbstractButton *b : m_themeGroup->buttons()) {
+            const QSignalBlocker block(b);
+            b->setChecked(m_themeGroup->id(b) == modeId);
+        }
+    }
+    if (m_scale) {
+        const QSignalBlocker block(m_scale);
+        const int value = qRound(th().scale() * 100.0);
+        m_scale->setValue(value);
+        if (m_scaleLabel) m_scaleLabel->setText(QStringLiteral("%1%").arg(value));
+    }
+    if (m_fonts) {
+        auto syncSpin = [](QSpinBox *spin, int value) {
+            if (!spin) return;
+            const QSignalBlocker block(spin);
+            spin->setValue(value);
+        };
+        syncSpin(m_chatPx, m_fonts->chatPx());
+        syncSpin(m_thinkingPx, m_fonts->thinkingPx());
+        syncSpin(m_toolPx, m_fonts->toolPx());
+    }
+}
+
 void SettingsDialog::checkForUpdates() {
     showPage(QStringLiteral("agent"));
     if (!m_outputCard) return;
@@ -331,13 +358,16 @@ QWidget *SettingsDialog::buildAppearance() {
         b->setCheckable(true);
         b->setProperty("role", "chip");
         b->setCursor(Qt::PointingHandCursor);
+        b->setObjectName(QStringLiteral("theme-") + Theme::modeName(m.mode));
         b->setChecked(th().mode() == m.mode);
         ui::describe(b, tr("%1 theme").arg(m.text), m.tip);
         m_themeGroup->addButton(b, int(m.mode));
         tr_->addWidget(b);
     }
     connect(m_themeGroup, QOverload<int>::of(&QButtonGroup::buttonClicked), this,
-            [](int id) { th().setMode(Theme::Mode(id)); });
+            [this](int id) {
+                if (!th().setMode(Theme::Mode(id))) syncAppearanceControls();
+            });
     cl->addWidget(settingRow(tr("Theme"), tr("Light, dark, or match your desktop."), themeRow, themeCard));
     cl->addWidget(divider(themeCard));
 
@@ -345,6 +375,7 @@ QWidget *SettingsDialog::buildAppearance() {
     auto *sl = new QHBoxLayout(scaleBox);
     sl->setContentsMargins(0, 0, 0, 0);
     m_scale = new QSlider(Qt::Horizontal, scaleBox);
+    m_scale->setObjectName(QStringLiteral("interfaceScale"));
     m_scale->setRange(85, 160);
     m_scale->setSingleStep(5);
     m_scale->setPageStep(10);
@@ -352,6 +383,7 @@ QWidget *SettingsDialog::buildAppearance() {
     m_scale->setFixedWidth(th().px(200));
     ui::describe(m_scale, tr("Interface size"), ui::withShortcut(tr("Zoom in"), QKeySequence::ZoomIn));
     m_scaleLabel = new QLabel(QStringLiteral("%1%").arg(m_scale->value()), scaleBox);
+    m_scaleLabel->setObjectName(QStringLiteral("interfaceScaleLabel"));
     m_scaleLabel->setMinimumWidth(th().px(44));
     m_scaleLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     sl->addWidget(m_scale);
@@ -359,10 +391,14 @@ QWidget *SettingsDialog::buildAppearance() {
     connect(m_scale, &QSlider::valueChanged, this, [this](int v) {
         m_scaleLabel->setText(QStringLiteral("%1%").arg(v));
     });
-    connect(m_scale, &QSlider::sliderReleased, this, [this]() { th().setScale(m_scale->value() / 100.0); });
+    connect(m_scale, &QSlider::sliderReleased, this, [this]() {
+        if (!th().setScale(m_scale->value() / 100.0)) syncAppearanceControls();
+    });
     connect(m_scale, &QSlider::actionTriggered, this, [this](int action) {
         if (action != QAbstractSlider::SliderMove) {
-            QTimer::singleShot(0, this, [this]() { th().setScale(m_scale->value() / 100.0); });
+            QTimer::singleShot(0, this, [this]() {
+                if (!th().setScale(m_scale->value() / 100.0)) syncAppearanceControls();
+            });
         }
     });
     cl->addWidget(settingRow(tr("Interface size"), tr("Scales all text and controls (Ctrl + / Ctrl − / Ctrl 0)."),
@@ -385,15 +421,24 @@ QWidget *SettingsDialog::buildAppearance() {
     m_chatPx = spin(m_fonts ? m_fonts->chatPx() : 16, tr("Conversation text size"));
     m_thinkingPx = spin(m_fonts ? m_fonts->thinkingPx() : 15, tr("Reasoning text size"));
     m_toolPx = spin(m_fonts ? m_fonts->toolPx() : 13, tr("Tool output text size"));
+    m_chatPx->setObjectName(QStringLiteral("chatPxSpin"));
+    m_thinkingPx->setObjectName(QStringLiteral("thinkingPxSpin"));
+    m_toolPx->setObjectName(QStringLiteral("toolPxSpin"));
     cl->addWidget(settingRow(tr("Messages"), tr("Your prompts and Hermes's answers."), m_chatPx, textCard));
     cl->addWidget(divider(textCard));
     cl->addWidget(settingRow(tr("Reasoning"), tr("The collapsible “Thinking” stream."), m_thinkingPx, textCard));
     cl->addWidget(divider(textCard));
     cl->addWidget(settingRow(tr("Tool output"), tr("Commands Hermes runs and their output."), m_toolPx, textCard));
     if (m_fonts) {
-        connect(m_chatPx, QOverload<int>::of(&QSpinBox::valueChanged), m_fonts, &FontSettings::setChatPx);
-        connect(m_thinkingPx, QOverload<int>::of(&QSpinBox::valueChanged), m_fonts, &FontSettings::setThinkingPx);
-        connect(m_toolPx, QOverload<int>::of(&QSpinBox::valueChanged), m_fonts, &FontSettings::setToolPx);
+        connect(m_chatPx, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
+            if (!m_fonts->setChatPx(v)) syncAppearanceControls();
+        });
+        connect(m_thinkingPx, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
+            if (!m_fonts->setThinkingPx(v)) syncAppearanceControls();
+        });
+        connect(m_toolPx, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int v) {
+            if (!m_fonts->setToolPx(v)) syncAppearanceControls();
+        });
     }
     auto *resetRow = new QHBoxLayout();
     resetRow->addStretch();
@@ -404,6 +449,7 @@ QWidget *SettingsDialog::buildAppearance() {
         m_toolPx->setValue(13);
         m_scale->setValue(100);
         th().setScale(1.0);
+        syncAppearanceControls();
     });
     resetRow->addWidget(reset);
     cl->addLayout(resetRow);
@@ -684,12 +730,16 @@ QWidget *SettingsDialog::buildAgent() {
     });
     connect(m_override, &QLineEdit::editingFinished, this, [this]() {
         if (m_override->text().trimmed() == HermesCli::executableOverride()) return;
-        HermesCli::setExecutableOverride(m_override->text());
+        if (!HermesCli::setExecutableOverride(m_override->text())) {
+            m_override->setText(HermesCli::executableOverride());
+            return;
+        }
         refreshAgent();
         emit executableChanged();
     });
     cl->addWidget(divider(exe));
     m_autoRestart = new QCheckBox(tr("Reconnect automatically"), exe);
+    m_autoRestart->setObjectName(QStringLiteral("autoRestartCheck"));
     m_autoRestart->setChecked(QSettings().value("hermes/autoRestart", true).toBool());
     ui::describe(m_autoRestart, tr("Reconnect automatically"),
                  tr("Relaunch Hermes with backoff and reopen the session if it exits unexpectedly"));
@@ -1018,7 +1068,9 @@ QWidget *SettingsDialog::buildConnection() {
             m_remoteHosts->addItem(p.isLocal() ? tr("This machine") : p.displayName(), p.id);
         }
         const int idx = m_remoteHosts->findData(keep.isEmpty() ? HostManager::activeId() : keep);
+        const int fallback = m_remoteHosts->findData(HostManager::activeId());
         if (idx >= 0) m_remoteHosts->setCurrentIndex(idx);
+        else if (fallback >= 0) m_remoteHosts->setCurrentIndex(fallback);
     };
     const auto loadFields = [this]() {
         const HostProfile p = HostManager::profile(m_remoteHosts->currentData().toString());
@@ -1039,14 +1091,30 @@ QWidget *SettingsDialog::buildConnection() {
     connect(m_remoteHosts, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, loadFields](int) {
         const QString id = m_remoteHosts->currentData().toString();
         if (id.isEmpty()) return;
-        HostManager::setActiveId(id);
+        if (!HostManager::setActiveId(id)) {
+            {
+                const QSignalBlocker block(m_remoteHosts);
+                const int current = m_remoteHosts->findData(HostManager::activeId());
+                if (current >= 0) m_remoteHosts->setCurrentIndex(current);
+            }
+            loadFields();
+            return;
+        }
         loadFields();
         emit connectionChanged();
     });
 
     connect(m_remoteAdd, &QPushButton::clicked, this, [this, fillHosts, loadFields]() {
         const QString id = HostManager::addProfile(QString());
-        HostManager::setActiveId(id);
+        if (id.isEmpty()) {
+            loadFields();
+            return;
+        }
+        if (!HostManager::setActiveId(id)) {
+            fillHosts();
+            loadFields();
+            return;
+        }
         fillHosts();
         m_remoteHosts->setCurrentIndex(m_remoteHosts->findData(id));
         loadFields();
@@ -1057,7 +1125,7 @@ QWidget *SettingsDialog::buildConnection() {
     connect(m_remoteRemove, &QPushButton::clicked, this, [this, fillHosts, loadFields]() {
         const QString id = m_remoteHosts->currentData().toString();
         if (id.isEmpty() || id == QLatin1String(HostManager::localId())) return;
-        HostManager::removeProfile(id);
+        if (!HostManager::removeProfile(id)) return;
         HostManager::setActiveId(QLatin1String(HostManager::localId()));
         fillHosts();
         loadFields();
@@ -1071,7 +1139,18 @@ QWidget *SettingsDialog::buildConnection() {
         if (p.label.isEmpty() || p.label == p.destination) p.label = p.destination;
         p.options = m_remoteOptions->text().trimmed();
         p.launcher = m_remoteLauncher->text().trimmed();
-        HostManager::updateProfile(p);
+        if (!HostManager::updateProfile(p)) {
+            // Restore the fields to the profile that is actually saved.
+            const auto reload = m_remoteHosts->currentData().toString();
+            for (const HostProfile &saved : HostManager::profiles()) {
+                if (saved.id != reload) continue;
+                m_remoteDestination->setText(saved.destination);
+                m_remoteOptions->setText(saved.options);
+                m_remoteLauncher->setText(saved.launcher);
+                return;
+            }
+            return;
+        }
         // Keep the host list readable while typing: the label follows the destination.
         const int idx = m_remoteHosts->currentIndex();
         if (idx >= 0) m_remoteHosts->setItemText(idx, p.displayName());
@@ -1656,10 +1735,15 @@ void SettingsDialog::refreshConfigHistory() {
                         "configuration setting.");
         role = "faint";
     } else {
-        statusText = tr("%1 configuration versions%2")
-                         .arg(commits.size())
-                         .arg(snapshots.isEmpty() ? QString()
-                                                  : tr(" · %1 timestamped fallback snapshots").arg(snapshots.size()));
+        QString versionText = commits.size() == 1
+            ? tr("1 configuration version")
+            : tr("%1 configuration versions").arg(commits.size());
+        if (!snapshots.isEmpty()) {
+            versionText += snapshots.size() == 1
+                ? tr(" · 1 timestamped fallback snapshot")
+                : tr(" · %1 timestamped fallback snapshots").arg(snapshots.size());
+        }
+        statusText = versionText;
         if (!m_chCommits.isEmpty()) {
             const auto &c = m_chCommits.first();
             statusText += tr(" · Latest %1 — %2").arg(c.shortId, c.message);

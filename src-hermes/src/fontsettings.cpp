@@ -21,10 +21,10 @@ int FontSettings::chatPx() const { return m_chat; }
 int FontSettings::thinkingPx() const { return m_thinking; }
 int FontSettings::toolPx() const { return m_tool; }
 
-void FontSettings::setChatPx(int px) {
-    if (px < 8 || px > 72) return;
+bool FontSettings::setChatPx(int px) {
+    if (px < 8 || px > 72) return false;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_chat = px;
     QSettings s;
     s.setValue("fonts/chat", px);
@@ -32,12 +32,13 @@ void FontSettings::setChatPx(int px) {
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: fonts/chat -> %1").arg(px));
     emit changed();
+    return true;
 }
 
-void FontSettings::setThinkingPx(int px) {
-    if (px < 8 || px > 72) return;
+bool FontSettings::setThinkingPx(int px) {
+    if (px < 8 || px > 72) return false;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_thinking = px;
     QSettings s;
     s.setValue("fonts/thinking", px);
@@ -45,12 +46,13 @@ void FontSettings::setThinkingPx(int px) {
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: fonts/thinking -> %1").arg(px));
     emit changed();
+    return true;
 }
 
-void FontSettings::setToolPx(int px) {
-    if (px < 8 || px > 72) return;
+bool FontSettings::setToolPx(int px) {
+    if (px < 8 || px > 72) return false;
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_tool = px;
     QSettings s;
     s.setValue("fonts/tool", px);
@@ -58,11 +60,12 @@ void FontSettings::setToolPx(int px) {
     ConfigHistory::instance().settingsChanged(
         QStringLiteral("Consiglio settings: fonts/tool -> %1").arg(px));
     emit changed();
+    return true;
 }
 
-void FontSettings::resetToDefaults() {
+bool FontSettings::resetToDefaults() {
     QString error;
-    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_chat = kChatDefault;
     m_thinking = kThinkingDefault;
     m_tool = kToolDefault;
@@ -72,4 +75,6 @@ void FontSettings::resetToDefaults() {
     s.setValue("fonts/tool", m_tool);
     s.sync();
     ConfigHistory::instance().settingsChanged(QStringLiteral("Consiglio settings: fonts reset to defaults"));
+    emit changed();
+    return true;
 }
