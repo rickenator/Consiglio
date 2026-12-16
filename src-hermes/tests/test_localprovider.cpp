@@ -615,7 +615,11 @@ private slots:
                 QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains(QStringLiteral("qwen-test")), 15000);
             }
         }
-        QVERIFY2(panel.statusText().contains("Found"), qPrintable(panel.statusText()));
+        // Auto-detect says "Found"; the explicit-check fallback says
+        // "answered with N model(s)". Both prove the probe filled the list.
+        QVERIFY2(panel.statusText().contains(QStringLiteral("Found"))
+                     || panel.statusText().contains(QStringLiteral("answered with")),
+                 qPrintable(panel.statusText()));
         QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
     }
 };
