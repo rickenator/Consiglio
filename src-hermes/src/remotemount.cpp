@@ -30,6 +30,32 @@ QString decodeMountPath(const QString &escaped) {
     }
     return out;
 }
+
+QString cleanRemote(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return QStringLiteral("/");
+    const QString cleaned = QDir::cleanPath(trimmed);
+    return cleaned.isEmpty() ? QStringLiteral("/") : cleaned;
+}
+
+QString activeMountsFile() {
+    return g_mountsFile.isEmpty() ? QStringLiteral("/proc/mounts") : g_mountsFile;
+}
+
+struct MountRow { QString source, target, fstype; };
+QList<MountRow> readMountRows(const QString &file) {
+    QList<MountRow> rows;
+    QFile f(file);
+    if (!f.open(QIODevice::ReadOnly)) return rows;
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.isEmpty()) continue;
+        const QStringList fields = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (fields.size() < 3) continue;
+        rows.append(MountRow{decodeMountPath(fields.at(0)), decodeMountPath(fields.at(1)), fields.at(2)});
+    }
+    return rows;
+}
 }  // namespace
 
 QStringList RemoteMount::sshfsArgv(const QString &destination, const QStringList &sshOptions,
@@ -42,40 +68,56 @@ QStringList RemoteMount::sshfsArgv(const QString &destination, const QStringList
                      QStringLiteral("follow_symlinks")};
     opts += sshOptions;
     QStringList argv{QStringLiteral("-f"), QStringLiteral("-o"), opts.join(QLatin1Char(','))};
-    argv << QStringLiteral("%1:%2").arg(destination, remotePath.isEmpty() ? QStringLiteral("/")
-                                                                        : remotePath)
+    argv << QStringLiteral("%1:%2").arg(destination, cleanRemote(remotePath))
          << mountPoint;
     return argv;
 }
 
-QString RemoteMount::mountPointFor(const QString &destination) {
-    const QString base = g_mountBase.isEmpty()
-                             ? QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
-                                   .filePath(QStringLiteral("mounts"))
-                             : g_mountBase;
+QString RemoteMount::mountBase() {
+    return g_mountBase.isEmpty()
+               ? QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation))
+                     .filePath(QStringLiteral("mounts"))
+               : g_mountBase;
+}
+
+QString RemoteMount::mountPointFor(const QString &destination, const QString &remotePath) {
+    // Both the destination and the remote path are part of the key: changing
+    // the workspace on the same host gets its own verified mount point.
+    const QString key = destination.trimmed() + QLatin1Char('\n') + cleanRemote(remotePath);
     const QString id = QString::fromLatin1(
-        QCryptographicHash::hash(destination.toUtf8(), QCryptographicHash::Sha1).toHex().left(12));
-    return QDir(base).filePath(id);
+        QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex().left(12));
+    return QDir(mountBase()).filePath(id);
 }
 
 bool RemoteMount::isMounted(const QString &path, const QString &mountsFile) {
     if (path.trimmed().isEmpty()) return false;
-    const QString file = mountsFile.isEmpty()
-                             ? (g_mountsFile.isEmpty() ? QStringLiteral("/proc/mounts") : g_mountsFile)
-                             : mountsFile;
-    QFile f(file);
-    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QString file = mountsFile.isEmpty() ? activeMountsFile() : mountsFile;
     const QString wanted = QFileInfo(path).canonicalFilePath().isEmpty()
                                ? QDir::cleanPath(path)
                                : QFileInfo(path).canonicalFilePath();
-    while (!f.atEnd()) {
-        const QString line = QString::fromUtf8(f.readLine()).trimmed();
-        if (line.isEmpty()) continue;
-        const QStringList fields = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        if (fields.size() < 2) continue;
-        const QString target = decodeMountPath(fields.at(1));
+    for (const MountRow &row : readMountRows(file)) {
+        const QString target = row.target;
         const QString canonical = QFileInfo(target).canonicalFilePath();
         if (target == path || target == wanted || canonical == wanted) return true;
+    }
+    return false;
+}
+
+bool RemoteMount::isMountedFor(const QString &destination, const QString &remotePath,
+                               const QString &mountsFile) {
+    const QString point = mountPointFor(destination, remotePath);
+    if (!isMounted(point, mountsFile)) return false;
+    const QString file = mountsFile.isEmpty() ? activeMountsFile() : mountsFile;
+    const QString wanted = QFileInfo(point).canonicalFilePath().isEmpty()
+                               ? QDir::cleanPath(point)
+                               : QFileInfo(point).canonicalFilePath();
+    const QString expected = destination.trimmed() + QStringLiteral(":") + cleanRemote(remotePath);
+    const QString destPrefix = destination.trimmed() + QStringLiteral(":");
+    for (const MountRow &row : readMountRows(file)) {
+        const QString canonical = QFileInfo(row.target).canonicalFilePath();
+        if (row.target == point || row.target == wanted || canonical == wanted) {
+            if (row.source == expected || row.source.startsWith(destPrefix)) return true;
+        }
     }
     return false;
 }
@@ -94,11 +136,17 @@ MountResult RemoteMount::mount(const QString &destination, const QStringList &ss
                                    "to browse them locally.");
         return result;
     }
-    const QString point = mountPointFor(destination);
+    const QString point = mountPointFor(destination, remotePath);
+    // Already mounted from the exact same destination+path: reuse the verified
+    // mount. A mount at this key from somewhere else is stale and replaced.
     if (isMounted(point)) {
-        result.ok = true;
-        result.localPath = point;
-        return result;
+        if (isMountedFor(destination, remotePath)) {
+            result.ok = true;
+            result.localPath = point;
+            return result;
+        }
+        QString ignored;
+        unmount(point, &ignored);
     }
     QDir().mkpath(point);
     QProcess p;
@@ -109,15 +157,24 @@ MountResult RemoteMount::mount(const QString &destination, const QStringList &ss
         return result;
     }
     // sshfs stays in the foreground with -f; it is ready once the mount exists.
+    auto verify = [&]() {
+        if (!isMounted(point)) return false;
+        result.ok = true;
+        result.localPath = point;
+        return true;
+    };
     for (int i = 0; i < 40; ++i) {
-        if (isMounted(point)) {
+        if (verify()) {
             p.kill();   // detached mount survives; we only wanted it established
             p.waitForFinished(1000);
-            result.ok = true;
-            result.localPath = point;
             return result;
         }
-        if (p.waitForFinished(500)) break;   // exited: failed
+        if (p.waitForFinished(500)) {
+            // The child may have mounted and exited between the check above
+            // and waitForFinished; check once more before treating it as failed.
+            if (verify()) return result;
+            break;   // exited without mounting: failed
+        }
         QThread::msleep(500);
     }
     p.kill();
@@ -153,5 +210,41 @@ bool RemoteMount::unmount(const QString &mountPoint, QString *error) {
     return true;
 }
 
+bool RemoteMount::sshfsAvailable() {
+    return !QStandardPaths::findExecutable(QStringLiteral("sshfs")).isEmpty();
+}
+
+QString RemoteMount::sshfsMissingHint() {
+    return QObject::tr("sshfs isn't installed — remote folders can't be mounted or browsed here. "
+                       "Install sshfs (user space, no root) to browse remote locations and use "
+                       "remote workspaces from this machine.");
+}
+
+QStringList RemoteMount::ownedMountPoints(const QString &mountsFile) {
+    QStringList out;
+    const QString base = QDir::cleanPath(mountBase());
+    const QString file = mountsFile.isEmpty() ? activeMountsFile() : mountsFile;
+    for (const MountRow &row : readMountRows(file)) {
+        const QString target = QDir::cleanPath(row.target);
+        if (target == base || target.startsWith(base + QLatin1Char('/'))) {
+            if (!out.contains(row.target)) out << row.target;
+        }
+    }
+    return out;
+}
+
+bool RemoteMount::cleanupOwned(QString *error) {
+    bool ok = true;
+    for (const QString &point : ownedMountPoints()) {
+        QString err;
+        if (!unmount(point, &err)) {
+            ok = false;
+            if (error) *error = err;
+        }
+    }
+    return ok;
+}
+
 void RemoteMount::setMountsFileForTests(const QString &path) { g_mountsFile = path; }
 void RemoteMount::setMountBaseForTests(const QString &path) { g_mountBase = path; }
+QString RemoteMount::mountsFileForTests() { return g_mountsFile; }

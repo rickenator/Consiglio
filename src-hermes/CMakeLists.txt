@@ -28,6 +28,8 @@ add_library(HermesAcp STATIC
     src/hermesremote.h
     src/hostmanager.cpp
     src/hostmanager.h
+    src/locations.cpp
+    src/locations.h
     src/localmodel.cpp
     src/localmodel.h
     src/appsandbox.cpp
@@ -90,6 +92,8 @@ add_library(HermesUi STATIC
     src/remotemount.h
     src/filepane.cpp
     src/filepane.h
+    src/workspacepicker.cpp
+    src/workspacepicker.h
     src/fontsettings.cpp
     src/fontsettings.h
     src/mainwindow.cpp
@@ -224,6 +228,13 @@ add_test(NAME LocalModelTests COMMAND test_localmodel)
 add_executable(test_hostmanager tests/test_hostmanager.cpp)
 target_link_libraries(test_hostmanager PRIVATE Qt5::Test HermesAcp)
 add_test(NAME HostManagerTests COMMAND test_hostmanager)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_locations.cpp")
+    add_executable(test_locations tests/test_locations.cpp)
+    target_link_libraries(test_locations PRIVATE Qt5::Test HermesUi)
+    add_test(NAME LocationsTests COMMAND test_locations)
+    set_tests_properties(LocationsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS posix)
+endif()
 
 add_executable(test_hermesremote tests/test_hermesremote.cpp)
 target_link_libraries(test_hermesremote PRIVATE Qt5::Test HermesAcp)

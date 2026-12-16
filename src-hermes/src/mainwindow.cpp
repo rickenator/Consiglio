@@ -20,12 +20,14 @@
 #include "localprovider.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
+#include "locations.h"
 #include "remotemount.h"
 #include "sessionmetrics.h"
 #include "settingsdialog.h"
 #include "sparkline.h"
 #include "theme.h"
 #include "uiutil.h"
+#include "workspacepicker.h"
 
 #include <QAction>
 #include <QProcess>
@@ -414,7 +416,16 @@ void MainWindow::connectToHermes() {
     // A remote Hermes is found the same way the local one is: by asking, every
     // time. The lookup runs asynchronously so an unreachable host is an error
     // banner, not a frozen window.
-    const HostProfile host = HostManager::active();
+    HostProfile host = HostManager::active();
+    const bool hostSwitched = host.id != m_activeHostId;
+    if (hostSwitched) {
+        m_activeHostId = host.id;
+        // Host switch: unmount any sshfs workspace mounts we own and update the
+        // rail's clear host label.
+        if (m_files) m_files->releaseRemote();
+        RemoteMount::cleanupOwned();
+        if (m_rail) m_rail->setHost(host.displayName(), !host.isLocal());
+    }
     if (!host.isLocal()) {
         const QString dest = host.destination.trimmed();
         if (dest.isEmpty()) {
@@ -482,6 +493,7 @@ void MainWindow::setupUI() {
     m_rail = new SessionRail(central);
     m_rail->setFixedWidth(t.px(268));
     m_rail->setWorkspace(m_cwd.isEmpty() ? QDir::homePath() : m_cwd);
+    m_rail->setHost(HostManager::active().displayName(), !HostManager::active().isLocal());
     m_rail->setVisible(QSettings().value(QStringLiteral("view/sidebar"), true).toBool());
     layout->addWidget(m_rail, 0);
 
@@ -535,12 +547,9 @@ void MainWindow::setupUI() {
     connect(m_rail, &SessionRail::startRequested, this, &MainWindow::onSessionStarted);
     connect(m_rail, &SessionRail::stopRequested, this, &MainWindow::onStopRequested);
     connect(m_rail, &SessionRail::resumeRequested, this, &MainWindow::onResumeRequested);
+    connect(m_rail, &SessionRail::chooseWorkspaceRequested, this, &MainWindow::openWorkspacePicker);
     connect(m_rail, &SessionRail::dirChanged, this, [this](const QString &dir) {
-        m_cwd = dir;
-        if (m_files && m_files->isVisible()) m_files->setRoot(dir);
-        QSettings().setValue(QStringLiteral("session/workspace"), dir);
-        refreshSessionList();
-        updateEmptyState();
+        applyWorkspace(dir, HostManager::active());
     });
 }
 
@@ -3812,12 +3821,24 @@ void MainWindow::onContextUsage(int used, int size) {
 // paths locally, and an sshfs mount of the remote workspace for a remote host.
 void MainWindow::openFilesPanel() {
     if (!m_files) return;
+    m_files->refreshLocations();
+    refreshFilesForWorkspace();
+}
+
+void MainWindow::refreshFilesForWorkspace() {
+    if (!m_files) return;
     const HostProfile host = HostManager::active();
     if (!host.isLocal()) {
-        const QString remote = cwd();
-        m_files->openRemote(host.destination.trimmed(), QProcess::splitCommand(host.options), remote);
+        const QString dest = host.destination.trimmed();
+        if (dest.isEmpty()) {
+            m_files->showMessage(tr("Settings → Connection: “%1” has no SSH destination.").arg(host.displayName()));
+            return;
+        }
+        m_files->setRemoteWorkspaceHint(dest, cwd());
+        m_files->openRemote(dest, QProcess::splitCommand(host.options), cwd());
         return;
     }
+    m_files->setRemoteWorkspaceHint(QString(), QString());
     m_files->setRoot(cwd());
     m_files->refresh();
 }
@@ -4159,14 +4180,7 @@ void MainWindow::onPaletteAction(const QString &id) {
     else if (id == QLatin1String("app:agent-settings")) openSettings(QStringLiteral("agent"));
     else if (id == QLatin1String("app:quit")) close();
     else if (id == QLatin1String("app:workspace")) {
-        const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose Workspace Folder"), cwd());
-        if (!dir.isEmpty()) {
-            m_cwd = dir;
-            m_rail->setWorkspace(dir);
-            QSettings().setValue(QStringLiteral("session/workspace"), dir);
-            refreshSessionList();
-            updateEmptyState();
-        }
+        openWorkspacePicker();
     }
     else if (id == QLatin1String("app:palette") || id == QLatin1String("app:all-commands")) openPalette();
     else if (id == QLatin1String("app:command-console")) {
@@ -4822,9 +4836,55 @@ void MainWindow::updateResponsive() {
 
 void MainWindow::closeEvent(QCloseEvent *event) {
     if (!m_suppressPersist) persistTabs();
+    // Lazy cleanup: unmount owned sshfs mounts on app exit.
+    if (m_files) m_files->releaseRemote();
+    RemoteMount::cleanupOwned();
     for (const auto &tab : qAsConst(m_tabs))
         if (tab && tab->client) tab->client->shutdown();
     event->accept();
+}
+
+// ─── Unified workspace picker (affinity rule + sshfs anchor) ──────────────
+
+WorkspacePicker *MainWindow::createWorkspacePicker(QWidget *parent) {
+    const HostProfile host = HostManager::active();
+    QString start = QSettings().value(QStringLiteral("workspace/last/%1").arg(host.id)).toString();
+    if (start.isEmpty()) start = cwd();
+    return new WorkspacePicker(host, start, parent ? parent : this);
+}
+
+void MainWindow::applyWorkspace(const QString &dir, const HostProfile &host) {
+    if (dir.trimmed().isEmpty()) return;
+    m_cwd = QDir::cleanPath(dir);
+    if (m_rail) {
+        m_rail->setWorkspace(m_cwd);
+        m_rail->setHost(host.displayName(), !host.isLocal());
+    }
+    QSettings settings;
+    settings.setValue(QStringLiteral("session/workspace"), m_cwd);
+    settings.setValue(QStringLiteral("workspace/last/%1").arg(host.id), m_cwd);
+    if (m_files && m_files->isVisible()) refreshFilesForWorkspace();
+    refreshSessionList();
+    updateEmptyState();
+}
+
+void MainWindow::openWorkspacePicker() {
+    QScopedPointer<WorkspacePicker> dlg(createWorkspacePicker(this));
+    if (dlg->exec() != QDialog::Accepted) return;
+    const WorkspacePicker::Result r = dlg->result();
+    if (!r.accepted) return;
+    if (r.switchToLocal) {
+        if (!HostManager::setActiveId(QLatin1String(HostManager::localId()))) {
+            showToast(tr("Couldn't switch the Hermes connection (config backup blocked)."), 6000);
+            return;
+        }
+        const HostProfile local = HostManager::active();
+        applyWorkspace(r.workspacePath, local);
+        connectToHermes();   // switching host is a reconnect
+        showToast(tr("Switched Hermes connection to This machine."), 5000);
+        return;
+    }
+    applyWorkspace(r.workspacePath, HostManager::active());
 }
 
 // ─── File picker ──────────────────────────────────────────────────────────
@@ -4832,6 +4892,29 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 void MainWindow::onFilePathRequested(int column, bool relative) {
     m_filePickerColumn = column;
     m_filePickerRelative = relative;
+    const HostProfile host = HostManager::active();
+    if (!host.isLocal()) {
+        // Remote-aware: browse the REMOTE workspace over sshfs and insert
+        // remote paths (relative to the remote cwd for "./"). Never silently
+        // scan the local disk for a remote session.
+        const QString dest = host.destination.trimmed();
+        const QString remoteRoot = cwd();
+        if (dest.isEmpty()) {
+            m_filePicker->showUnavailable(remoteRoot,
+                                          tr("Settings → Connection: “%1” has no SSH destination.")
+                                              .arg(host.displayName()));
+            return;
+        }
+        const MountResult m = RemoteMount::mount(dest, QProcess::splitCommand(host.options), remoteRoot);
+        if (!m.ok) {
+            m_filePicker->showUnavailable(remoteRoot, m.error);
+            return;
+        }
+        m_filePicker->setRemoteMapping(remoteRoot, m.localPath);
+        m_filePicker->open(m.localPath);
+        return;
+    }
+    m_filePicker->clearRemoteMapping();
     const QString root = relative ? cwd() : QDir::rootPath();
     if (m_filePicker) m_filePicker->open(root);
 }

@@ -9,7 +9,7 @@
 #include "localprovider.h"
 #include "hostmanager.h"
 #include "hermesremote.h"
-#include "hostmanager.h"
+#include "remotemount.h"
 #include "localmodel.h"
 #include "hermessetup.h"
 #include "hermessetupdialog.h"
@@ -1058,6 +1058,22 @@ QWidget *SettingsDialog::buildConnection() {
     l->addWidget(label(tr("Hermes keeps its configuration, keys and sessions on the machine it runs on. "
                           "SSH must already work non-interactively (key-based, no password prompt)."),
                        "faint", w));
+    {
+        // Earlier sshfs detection: remote workspaces and the Files pane browse
+        // remote folders through sshfs, so say up front whether it's present.
+        auto *sshfs = new QLabel(w);
+        sshfs->setObjectName(QStringLiteral("connectionSshfsHint"));
+        sshfs->setWordWrap(true);
+        sshfs->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        if (RemoteMount::sshfsAvailable()) {
+            sshfs->setProperty("role", "faint");
+            sshfs->setText(tr("sshfs is installed: remote workspaces and the Files pane can mount remote folders."));
+        } else {
+            sshfs->setProperty("role", "warning");
+            sshfs->setText(RemoteMount::sshfsMissingHint());
+        }
+        l->addWidget(sshfs);
+    }
     l->addStretch(1);
 
     // ── behaviour ────────────────────────────────────────────────────────
