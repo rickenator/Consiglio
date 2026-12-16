@@ -515,6 +515,28 @@ int main(int argc, char **argv) {
             "```diff\n@@ -1,2 +1,2 @@\n-old line\n+new line\n```\n"));
         settle(300);
         shot(&w, "syntax-highlighting");
+        // #169: clickable links in rendered markdown + link context menu.
+        const QString linkUrl = QStringLiteral("https://hermes-agent.nousresearch.com/docs");
+        w.chat()->appendAgentReply(QStringLiteral(
+            "Documentation lives at [Hermes docs](%1) and you can [email support](mailto:help@example.com).")
+            .arg(linkUrl));
+        settle(300);
+        shot(&w, "chat-links");
+        for (ChatBlock *b : w.chat()->blocks()) {
+            if (b->kind() != ChatBlock::Agent || !b->plainText().contains(QStringLiteral("Hermes docs"))) continue;
+            QMenu *linkMenu = b->linkContextMenu(linkUrl, b);
+            const QSize ms = linkMenu->sizeHint();
+            const QPoint anchor = b->mapTo(&w, QPoint(40, 20));
+            QPoint at = anchor + QPoint(24, 18);
+            at.setX(qBound(12, at.x(), qMax(12, w.width() - ms.width() - 12)));
+            at.setY(qBound(12, at.y(), qMax(12, w.height() - ms.height() - 12)));
+            linkMenu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{linkMenu, at}}, "chat-links-menu");
+            linkMenu->hide();
+            linkMenu->deleteLater();
+            break;
+        }
         w.chat()->setComposerText(QStringLiteral(
             "Teh quick brown foz jumps over the lazy dog. See https://example.com or /usr/bin/foo and `helo` for details."));
         settle(250);

@@ -12,10 +12,22 @@
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <functional>
+
 namespace ui { class Spinner; class ElidedLabel; }
+
+// External-link helpers shared by the transcript. Only http/https/mailto URLs
+// are ever handed to the system browser; tests can install an opener to
+// capture URLs without launching a browser.
+namespace ui {
+bool isSafeExternalUrl(const QString &url);
+bool openExternalUrl(const QString &url);
+void setExternalUrlOpener(std::function<bool(const QUrl &)> opener);
+}
 class QGridLayout;
 class QMenu;
 class QSpacerItem;
@@ -67,10 +79,23 @@ public:
     // For Tool blocks: the captured output text (empty for other kinds).
     QString toolOutput() const;
 
+    // Link helpers (rendered markdown anchors in the QTextEdit body).
+    // viewportPos is in the body viewport's coordinates.
+    QString linkAt(const QPoint &viewportPos) const;
+    // Build the right-click link menu for `url`. The caller owns the menu.
+    QMenu *linkContextMenu(const QString &url, QWidget *parent = nullptr);
+    // Open a rendered link in the system browser (safe schemes only). Returns
+    // true only when the URL was accepted and passed to the opener.
+    bool openLink(const QString &url);
+
 signals:
     // The user selected (or cleared) text in this block's body. `rect` is the
     // selection's bounding rectangle in ChatBlock coordinates.
     void textSelectionChanged(const QString &text, const QRect &rect);
+    // A link context-menu action copied/quoted a link (ChatPane shows the
+    // confirmation toast / inserts the quote).
+    void linkCopied(const QString &url);
+    void linkQuoted(const QString &url);
 
 protected:
     void resizeEvent(QResizeEvent *e) override;
@@ -85,6 +110,8 @@ private:
     void updateBubbleWidth();
     void watchSelection();
     void reportSelection();
+    void handleLinkHover(QMouseEvent *me);
+    void clearLinkHover();
 
     Kind m_kind;
     int m_chatPx, m_thinkingPx, m_toolPx;
@@ -112,6 +139,13 @@ private:
     int m_thoughtSecs = -1;
     QString m_lastSelectionText;
     QRect m_lastSelectionRect;
+
+    // Link click/drag tracking (left button) and hover state.
+    QPoint m_linkPressPos;
+    QString m_linkPressAnchor;
+    bool m_linkPressed = false;
+    bool m_linkDragging = false;
+    QString m_hoverAnchor;
 
     friend class ChatPane;
 };
@@ -259,6 +293,8 @@ private:
     void hideSelectionBubble();
     void addSelectionToChat();
     void copySelection();
+    void showLinkCopiedToast();
+    void quoteLink(const QString &url);
     void updateQuoteUi();
     QString outgoingPrompt(const QString &typed) const;
 
@@ -320,6 +356,8 @@ private:
     QString m_selAttribution;
     QRect m_selRect;
     QPointer<ChatBlock> m_selBlock;
+    QLabel *m_linkToast = nullptr;     // transient "Link copied" confirmation
+    QTimer *m_linkToastTimer = nullptr;
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;
     SpellChecker *m_spellChecker = nullptr;

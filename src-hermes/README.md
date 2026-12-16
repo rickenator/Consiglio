@@ -233,6 +233,17 @@ needs a configured model provider.
   focus. Selecting inside the composer itself never opens the bubble. Blockquote
   context is ordinary prompt text: slash commands still work normally, and a
   quote can be sent with or without a follow-up.
+- **Clickable links in the transcript:** markdown links (`http`, `https`,
+  `mailto`) in Hermes replies and reasoning render accented and underlined.
+  Hovering shows a pointing-hand cursor and the URL tooltip; a plain left click
+  opens the URL in the system default browser. Dragging to select text never
+  opens a link, so selection and the quote bubble keep working. Right-clicking
+  a link opens a link menu — **Open Link in Browser**, **Copy Link Address**
+  (with a brief "Link copied" confirmation), **Add link to chat** (puts the
+  link in the removable quote block, attributed as `Link`, above the composer),
+  plus **Copy** for a current text selection. Unsafe schemes (`javascript:`,
+  `data:`, `file:`, etc.) are never opened externally; their Open action is
+  disabled.
 - **Session settings** that Hermes reports as ACP `configOptions` (model, reasoning
   effort, approval policy, plus anything a future Hermes adds) become toolbar pickers.
   They are also listed under Settings → Session. When the window is narrow, the

@@ -11,6 +11,7 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -82,6 +83,47 @@ QString statusLabel(const QString &status) {
     return s;
 }
 
+} // namespace
+
+// ─── External links ────────────────────────────────────────────────────────
+namespace {
+std::function<bool(const QUrl &)> &externalUrlOpener() {
+    static std::function<bool(const QUrl &)> opener;
+    return opener;
+}
+} // namespace
+
+namespace ui {
+bool isSafeExternalUrl(const QString &url) {
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed != url) return false;
+    for (const QChar c : trimmed) {
+        if (c.unicode() < 0x20 || c.unicode() == 0x7f) return false;
+    }
+    const QUrl u(trimmed, QUrl::TolerantMode);
+    if (!u.isValid()) return false;
+    const QString scheme = u.scheme().toLower();
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+        return !u.host().isEmpty();
+    if (scheme == QLatin1String("mailto"))
+        return !u.path().trimmed().isEmpty();
+    return false;
+}
+
+bool openExternalUrl(const QString &url) {
+    if (!isSafeExternalUrl(url)) return false;
+    const QUrl target(url);
+    auto &opener = externalUrlOpener();
+    if (opener) return opener(target);
+    return QDesktopServices::openUrl(target);
+}
+
+void setExternalUrlOpener(std::function<bool(const QUrl &)> opener) {
+    externalUrlOpener() = std::move(opener);
+}
+} // namespace ui
+
+namespace {
 // A QTextEdit used as a read-only, auto-height text block.
 QTextEdit *makeBody(const QString &objectName, QWidget *parent) {
     auto *body = new QTextEdit(parent);
@@ -91,7 +133,9 @@ QTextEdit *makeBody(const QString &objectName, QWidget *parent) {
     body->setLineWrapMode(QTextEdit::WidgetWidth);
     body->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     body->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    body->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    // Selectable text without Qt's built-in link handling: ChatBlock owns
+    // click/hover/context-menu behaviour so only safe schemes ever open.
+    body->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     body->setContextMenuPolicy(Qt::DefaultContextMenu);
     body->document()->setDocumentMargin(0);
     body->viewport()->setAutoFillBackground(false);
@@ -141,6 +185,7 @@ void ChatBlock::build() {
             label->setObjectName("userBubbleText");
             label->setWordWrap(true);
             label->setTextFormat(Qt::PlainText);
+            label->setOpenExternalLinks(false);
             label->setTextInteractionFlags(Qt::TextSelectableByMouse);
             label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
             bl->addWidget(label, 1);
@@ -276,6 +321,7 @@ void ChatBlock::build() {
             label->setObjectName("noticeText");
             label->setWordWrap(true);
             label->setTextFormat(Qt::PlainText);
+            label->setOpenExternalLinks(false);
             label->setTextInteractionFlags(Qt::TextSelectableByMouse);
             row->addWidget(label, 0);
             row->addStretch(1);
@@ -292,10 +338,99 @@ void ChatBlock::watchSelection() {
     if (!m_body) return;
     if (auto *te = qobject_cast<QTextEdit *>(m_body)) {
         te->viewport()->installEventFilter(this);
+        te->installEventFilter(this);
         connect(te, &QTextEdit::selectionChanged, this, [this]() { reportSelection(); });
     } else if (m_body->inherits("QLabel")) {
         m_body->installEventFilter(this);
     }
+}
+
+QString ChatBlock::linkAt(const QPoint &viewportPos) const {
+    if (auto *te = qobject_cast<QTextEdit *>(m_body))
+        return te->anchorAt(viewportPos);
+    return QString();
+}
+
+bool ChatBlock::openLink(const QString &url) {
+    return ui::openExternalUrl(url);
+}
+
+void ChatBlock::handleLinkHover(QMouseEvent *me) {
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    if (!te) return;
+    const QString anchor = te->anchorAt(me->pos());
+    if (anchor.isEmpty()) {
+        clearLinkHover();
+        return;
+    }
+    QWidget *vp = te->viewport();
+    if (m_hoverAnchor != anchor) {
+        m_hoverAnchor = anchor;
+        vp->setToolTip(anchor);
+    }
+    if (vp->cursor().shape() != Qt::PointingHandCursor)
+        vp->setCursor(Qt::PointingHandCursor);
+}
+
+void ChatBlock::clearLinkHover() {
+    if (m_hoverAnchor.isEmpty()) return;
+    m_hoverAnchor.clear();
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    if (!te) return;
+    te->viewport()->setToolTip(QString());
+    te->viewport()->unsetCursor();
+}
+
+QMenu *ChatBlock::linkContextMenu(const QString &url, QWidget *parent) {
+    auto *menu = new QMenu(parent);
+    menu->setObjectName(QStringLiteral("linkContextMenu"));
+    menu->setAccessibleName(tr("Link actions"));
+    const bool safe = ui::isSafeExternalUrl(url);
+
+    QAction *open = menu->addAction(tr("Open Link in Browser"));
+    open->setData(QStringLiteral("linkOpen"));
+    open->setEnabled(safe);
+    open->setToolTip(safe ? tr("Open this link in your default browser")
+                          : tr("Only http, https and mailto links can be opened in the browser"));
+    open->setStatusTip(open->toolTip());
+    open->setWhatsThis(open->toolTip());
+    connect(open, &QAction::triggered, this, [this, url]() { openLink(url); });
+
+    QAction *copy = menu->addAction(tr("Copy Link Address"));
+    copy->setData(QStringLiteral("linkCopy"));
+    copy->setToolTip(tr("Copy the link address to the clipboard"));
+    copy->setStatusTip(copy->toolTip());
+    copy->setWhatsThis(copy->toolTip());
+    connect(copy, &QAction::triggered, this, [this, url]() {
+        QApplication::clipboard()->setText(url);
+        emit linkCopied(url);
+    });
+
+    QAction *quote = menu->addAction(tr("Add link to chat"));
+    quote->setData(QStringLiteral("linkQuote"));
+    quote->setToolTip(tr("Add this link to your message as a quote"));
+    quote->setStatusTip(quote->toolTip());
+    quote->setWhatsThis(quote->toolTip());
+    connect(quote, &QAction::triggered, this, [this, url]() { emit linkQuoted(url); });
+
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    const bool hasSel = te && te->textCursor().hasSelection();
+    if (te) {
+        menu->addSeparator();
+        QAction *copySel = menu->addAction(tr("Copy"));
+        copySel->setData(QStringLiteral("copySelection"));
+        copySel->setEnabled(hasSel);
+        copySel->setToolTip(tr("Copy the selected text"));
+        copySel->setStatusTip(copySel->toolTip());
+        copySel->setWhatsThis(copySel->toolTip());
+        connect(copySel, &QAction::triggered, te, [te]() {
+            QString text = te->textCursor().selectedText();
+            text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+            text.replace(QChar::LineSeparator, QLatin1Char('\n'));
+            QApplication::clipboard()->setText(text);
+        });
+    }
+    return menu;
 }
 
 void ChatBlock::reportSelection() {
@@ -387,15 +522,66 @@ bool ChatBlock::eventFilter(QObject *obj, QEvent *event) {
         if (me->button() == Qt::LeftButton) setExpanded(m_collapsed);
         return true;
     }
-    if (m_body && (obj == m_body || (qobject_cast<QTextEdit *>(m_body)
-                                     && obj == static_cast<QTextEdit *>(m_body)->viewport()))) {
-        if (event->type() == QEvent::MouseButtonRelease
-            || event->type() == QEvent::MouseButtonDblClick) {
-            reportSelection();
+    auto *bodyEdit = qobject_cast<QTextEdit *>(m_body);
+    const bool isViewport = bodyEdit && obj == bodyEdit->viewport();
+    const bool isBody = m_body && (obj == m_body || isViewport);
+    if (isBody && bodyEdit) {
+        auto viewportPos = [&](const QPoint &p) {
+            return obj == bodyEdit ? bodyEdit->viewport()->mapFrom(bodyEdit, p) : p;
+        };
+        if (event->type() == QEvent::Leave) {
+            clearLinkHover();
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                const QPoint vp = viewportPos(me->pos());
+                m_linkPressed = true;
+                m_linkDragging = false;
+                m_linkPressPos = vp;
+                m_linkPressAnchor = bodyEdit->anchorAt(vp);
+            }
         } else if (event->type() == QEvent::MouseMove) {
             auto *me = static_cast<QMouseEvent *>(event);
-            if (me->buttons() & Qt::LeftButton) reportSelection();
+            if (me->buttons() & Qt::LeftButton) {
+                const QPoint vp = viewportPos(me->pos());
+                if (m_linkPressed
+                    && (vp - m_linkPressPos).manhattanLength() >= QApplication::startDragDistance())
+                    m_linkDragging = true;
+                reportSelection();
+            } else {
+                handleLinkHover(me);
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton && m_linkPressed) {
+                const QPoint vp = viewportPos(me->pos());
+                if ((vp - m_linkPressPos).manhattanLength() >= QApplication::startDragDistance())
+                    m_linkDragging = true;
+                const QString anchor = bodyEdit->anchorAt(vp);
+                const bool suppress = m_linkDragging || bodyEdit->textCursor().hasSelection();
+                if (!suppress && !anchor.isEmpty() && anchor == m_linkPressAnchor)
+                    openLink(anchor);
+                m_linkPressed = false;
+                m_linkDragging = false;
+                m_linkPressAnchor.clear();
+            }
+            reportSelection();
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            reportSelection();
+        } else if (event->type() == QEvent::ContextMenu) {
+            auto *ce = static_cast<QContextMenuEvent *>(event);
+            const QPoint vp = viewportPos(ce->pos());
+            const QString anchor = bodyEdit->anchorAt(vp);
+            if (!anchor.isEmpty()) {
+                QMenu *menu = linkContextMenu(anchor, bodyEdit);
+                connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+                menu->popup(ce->globalPos());
+                return true;
+            }
+            return false; // ordinary QTextEdit selection/copy menu
         }
+    } else if (m_body && obj == m_body && event->type() == QEvent::MouseButtonRelease) {
+        reportSelection();
     }
     return QWidget::eventFilter(obj, event);
 }
@@ -589,6 +775,7 @@ void ChatBlock::styleMarkdown() {
                 fc.setCharFormat(cf);
             } else if (cf.isAnchor()) {
                 cf.setForeground(tk.accent);
+                cf.setFontUnderline(true);
                 fc.setCharFormat(cf);
             }
         }
@@ -1069,6 +1256,16 @@ void ChatPane::setupUI() {
     sbl->addWidget(m_selCopyBtn);
     connect(m_selQuoteBtn, &QPushButton::clicked, this, [this]() { addSelectionToChat(); });
     connect(m_selCopyBtn, &QPushButton::clicked, this, [this]() { copySelection(); });
+
+    // Transient confirmation shown when a link address is copied.
+    m_linkToast = new QLabel(this);
+    m_linkToast->setObjectName(QStringLiteral("linkCopiedToast"));
+    m_linkToast->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_linkToast->setVisible(false);
+    m_linkToastTimer = new QTimer(this);
+    m_linkToastTimer->setSingleShot(true);
+    m_linkToastTimer->setInterval(1600);
+    connect(m_linkToastTimer, &QTimer::timeout, m_linkToast, &QWidget::hide);
     connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
         updateComposerHeight();
         updateSendButton();
@@ -1520,6 +1717,32 @@ bool ChatPane::isSelectionBubbleVisible() const {
     return m_selBubble && m_selBubble->isVisible();
 }
 
+void ChatPane::showLinkCopiedToast() {
+    if (!m_linkToast) return;
+    auto &t = theme();
+    m_linkToast->setText(tr("Link copied"));
+    m_linkToast->setAccessibleName(tr("Link copied"));
+    m_linkToast->setToolTip(tr("The link address is on the clipboard"));
+    m_linkToast->adjustSize();
+    m_linkToast->resize(m_linkToast->sizeHint());
+    const int x = qMax(t.px(6), (width() - m_linkToast->width()) / 2);
+    const int y = qMax(t.px(6), height() - m_linkToast->height() - t.px(96));
+    m_linkToast->move(x, y);
+    m_linkToast->raise();
+    m_linkToast->show();
+    if (m_linkToastTimer) m_linkToastTimer->start();
+}
+
+void ChatPane::quoteLink(const QString &url) {
+    setQuote(url, tr("Link"));
+    if (m_input) {
+        m_input->setFocus();
+        QTextCursor c = m_input->textCursor();
+        c.movePosition(QTextCursor::End);
+        m_input->setTextCursor(c);
+    }
+}
+
 QMenu *ChatPane::composerContextMenu(const QPoint &viewportPos, QWidget *parent) {
     auto *menu = new QMenu(parent);
     if (!m_input) return menu;
@@ -1726,6 +1949,12 @@ void ChatPane::addBlock(ChatBlock *block) {
         }
         const QRect paneRect(block->mapTo(this, rectInBlock.topLeft()), rectInBlock.size());
         showSelectionBubble(text, paneRect, attr, block);
+    });
+    connect(block, &ChatBlock::linkCopied, this, [this](const QString &) {
+        showLinkCopiedToast();
+    });
+    connect(block, &ChatBlock::linkQuoted, this, [this](const QString &url) {
+        quoteLink(url);
     });
 }
 

@@ -635,6 +635,8 @@ QLabel#quoteAttribution { color: %textMuted; font-size: %p11px; font-weight: 600
 QLabel#quotePreview { color: %text; background: transparent; }
 QToolButton#quoteRemove { background: transparent; border: none; padding: %p3px; border-radius: %p6px; }
 QToolButton#quoteRemove:hover { background: %hover; }
+QLabel#linkCopiedToast { background: %raised; color: %text; border: 1px solid %borderStrong;
+    border-radius: %p8px; padding: %p6px %p10px; font-weight: 500; }
 )QSS"
 R"QSS(QLabel#toolTitle { color: %text; background: transparent;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
