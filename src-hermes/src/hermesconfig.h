@@ -85,6 +85,8 @@ struct Result {
     Outcome outcome = Outcome::Failed;
     QList<Change> changes;     // the ones that were (or would have been) written
     QString backupPath;
+    QString commitId;          // config-history commit (short hash) when made
+    QString historyWarning;    // fallback/damage warning to surface to the user
     QString error;
 };
 

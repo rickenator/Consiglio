@@ -1,5 +1,6 @@
 #include "acpclient.h"
 #include "acptransport.h"
+#include "confighistory.h"
 #include "sessioncatalog.h"
 #include "hermessetup.h"
 
@@ -450,6 +451,19 @@ bool AcpClient::sendPrompt(const QString &text) {
 
 int AcpClient::runQuietCommand(const QString &text) {
     if (!m_sessionReady || text.trimmed().isEmpty()) return 0;
+    const QString trimmed = text.trimmed();
+    // Configuration-changing commands must be backed up before they run.
+    if (!isRemote()) {
+        const QString cmd = trimmed.section(QLatin1Char(' '), 0, 0).toLower();
+        const bool mutatesConfig = cmd == QLatin1String("/approvals") || cmd == QLatin1String("/personality")
+            || cmd == QLatin1String("/busy") || cmd == QLatin1String("/autoprune")
+            || (cmd == QLatin1String("/model") && trimmed.contains(QLatin1String("--global")));
+        if (mutatesConfig) {
+            const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
+                QStringLiteral("Snapshot before %1").arg(trimmed));
+            if (!prep.ok()) return 0;
+        }
+    }
     const int token = ++m_nextQuietToken;
     m_quietQueue.append(QuietJob{text, token, false});
     pumpQuietQueue();
@@ -496,6 +510,29 @@ void AcpClient::finishQuiet(bool ok) {
     m_quietUrgent = false;
     m_quietCommand.clear();
     m_quietOutput.clear();
+    // Record configuration-changing slash commands in the config history with
+    // a message describing the operation. The command output is also ingested
+    // by the normal command UI path.
+    const QString trimmed = command.trimmed();
+    if (ok && !trimmed.isEmpty() && !isRemote()) {
+        const QString cmd = trimmed.section(QLatin1Char(' '), 0, 0).toLower();
+        const QString arg = trimmed.section(QLatin1Char(' '), 1).trimmed();
+        QString msg;
+        if (cmd == QLatin1String("/approvals") && !arg.isEmpty())
+            msg = QStringLiteral("/approvals: %1").arg(arg);
+        else if (cmd == QLatin1String("/personality") && !arg.isEmpty())
+            msg = QStringLiteral("/personality: %1").arg(arg);
+        else if (cmd == QLatin1String("/busy") && !arg.isEmpty())
+            msg = QStringLiteral("/busy: %1").arg(arg);
+        else if (cmd == QLatin1String("/autoprune") && !arg.isEmpty())
+            msg = QStringLiteral("/autoprune: %1").arg(arg);
+        else if (cmd == QLatin1String("/model") && trimmed.contains(QLatin1String("--global"))) {
+            const QString model = trimmed.section(QLatin1Char(' '), 1, 1);
+            msg = QStringLiteral("model.default -> %1").arg(model);
+        }
+        if (!msg.isEmpty())
+            ConfigHistory::instance().snapshot(msg, true);
+    }
     emit quietCommandFinished(command, output, ok, token);
     if (m_hasDeferredPrompt) {
         const QString text = m_deferredPrompt;
@@ -576,6 +613,15 @@ bool AcpClient::setConfigOption(const QString &configId, const QString &value) {
     if (index < 0) return false;
     const QString previous = m_configOptions[index].currentValue;
     if (previous == value) return true;
+    if (!isRemote()) {
+        const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
+            QStringLiteral("Snapshot before changing %1").arg(configId));
+        if (!prep.ok()) {
+            emit configChangeFailed(configId, QStringLiteral("Couldn't back up the configuration before "
+                                                             "changing it: %1").arg(prep.error));
+            return false;
+        }
+    }
     QJsonObject params;
     params["sessionId"] = m_sessionId;
     params["configId"] = configId;
@@ -1198,12 +1244,19 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         // ours (the optimistic value already stands).
         const QJsonArray options = result.value("configOptions").toArray();
         if (!options.isEmpty()) parseConfigOptions(options);
+        if (!isRemote())
+            ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
+                                                   .arg(change.id, change.previous, change.value), true);
         emit configChangeSucceeded(change.id);
         break;
     }
-    case ReqKind::SetMode:
-        m_configChanges.remove(key);
+    case ReqKind::SetMode: {
+        const ConfigChange change = m_configChanges.take(key);
+        if (!isRemote())
+            ConfigHistory::instance().snapshot(QStringLiteral("mode: %1 -> %2")
+                                                   .arg(change.previous, change.value), true);
         break;
+    }
     case ReqKind::ForkSession: {
         QString child = result.value("sessionId").toString();
         if (child.isEmpty()) child = result.value("session_id").toString();

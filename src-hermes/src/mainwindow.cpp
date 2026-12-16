@@ -4,6 +4,7 @@
 #include <QLocale>
 #include <QSaveFile>
 #include "appsandbox.h"
+#include "confighistory.h"
 
 #include "commanddialog.h"
 #include "commandui.h"
@@ -321,6 +322,18 @@ void MainWindow::init(const Options &options) {
     setupMenuBar();
     setupToolbar();
     setupStatusBar();
+
+    // Every config-history operation (commit, fallback warning, failure) is
+    // surfaced as a visible status-bar notice; the startup snapshot notice is
+    // shown once the window is up.
+    connect(&ConfigHistory::instance(), &ConfigHistory::notice, this,
+            [this](const QString &text, bool warning) { showToast(text, warning ? 9000 : 6000); });
+    const QString startupNotice = ConfigHistory::instance().takeStartupNotice();
+    if (!startupNotice.isEmpty()) {
+        QTimer::singleShot(0, this, [this, startupNotice]() {
+            showToast(startupNotice, 9000);
+        });
+    }
 
     // Restored tabs: build the whole tab strip from the saved metadata at once
     // (titles, working directories, saved active index) but only start the

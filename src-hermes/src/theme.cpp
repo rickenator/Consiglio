@@ -1,5 +1,7 @@
 #include "theme.h"
 
+#include "confighistory.h"
+
 #include <QApplication>
 #include <QDir>
 #include <QFile>
@@ -213,8 +215,13 @@ void Theme::apply(QApplication *app) {
 
 void Theme::setMode(Mode mode) {
     if (mode == m_mode) return;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
     m_mode = mode;
     QSettings().setValue("appearance/theme", modeName(mode));
+    QSettings().sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: appearance/theme -> %1").arg(modeName(mode)));
     m_tokens = tokensFor(m_mode == Mode::Dark || (m_mode == Mode::System && systemPrefersDark()));
     rebuild();
 }
@@ -222,8 +229,13 @@ void Theme::setMode(Mode mode) {
 void Theme::setScale(double scale) {
     scale = qBound(0.85, scale, 1.6);
     if (qFuzzyCompare(scale, m_scale)) return;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
     m_scale = scale;
     QSettings().setValue("appearance/scale", scale);
+    QSettings().sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: appearance/scale -> %1").arg(QString::number(scale, 'f', 2)));
     rebuild();
 }
 

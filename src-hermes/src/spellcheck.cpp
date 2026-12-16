@@ -1,5 +1,6 @@
 #include "spellcheck.h"
 
+#include "confighistory.h"
 #include "theme.h"
 
 #include <QFile>
@@ -210,15 +211,30 @@ void SpellChecker::addWord(const QString &word) {
     bool present = false;
     for (const QString &x : list) if (x.trimmed().toLower() == w) { present = true; break; }
     if (!present) {
+        QString error;
+        if (!ConfigHistory::instance().settingsAboutToChange(&error)) {
+            m_personal.remove(w);
+            return;
+        }
         list << w;
         list.sort();
         settings.setValue(kPersonalKey, list);
+        settings.sync();
+        ConfigHistory::instance().settingsChanged(
+            QStringLiteral("Consiglio settings: spellcheck/personal += %1").arg(w));
     }
 }
 
 void SpellChecker::setEnabled(bool enabled) {
+    if (m_enabled == enabled) return;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
     m_enabled = enabled;
     QSettings().setValue(kEnabledKey, enabled);
+    QSettings().sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: spellcheck/enabled -> %1").arg(enabled ? QStringLiteral("true")
+                                                                                   : QStringLiteral("false")));
 }
 
 QString SpellChecker::dictionarySource() const { return m_source; }

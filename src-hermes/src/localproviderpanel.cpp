@@ -468,15 +468,21 @@ void LocalProviderPanel::apply() {
                                 QStringLiteral("error"));
                 self->refreshCurrent();
                 return;
-            case HermesConfig::Outcome::Applied:
-                self->setStatus(r.backupPath.isEmpty()
-                                    ? tr("✓ Hermes now uses %1 at %2.").arg(model, base)
-                                    : tr("✓ Hermes now uses %1 at %2. Previous config saved as %3.")
-                                          .arg(model, base, QFileInfo(r.backupPath).fileName()),
-                                QStringLiteral("faint"));
+            case HermesConfig::Outcome::Applied: {
+                QString text = r.backupPath.isEmpty()
+                    ? tr("✓ Hermes now uses %1 at %2.")
+                          .arg(model, base)
+                    : tr("✓ Hermes now uses %1 at %2. Previous config saved as %3.")
+                          .arg(model, base, QFileInfo(r.backupPath).fileName());
+                if (!r.commitId.isEmpty())
+                    text += QLatin1Char(' ') + tr("Config version %1 saved in Config Versions history.").arg(r.commitId);
+                if (!r.historyWarning.isEmpty())
+                    text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
+                self->setStatus(text, QStringLiteral("faint"));
                 self->refreshCurrent();
                 emit self->applied(model, base);
                 return;
+            }
             }
         });
 }

@@ -1,6 +1,7 @@
 #include "settingsdialog.h"
 
 #include "acpclient.h"
+#include "confighistory.h"
 #include "fontsettings.h"
 #include "hermescli.h"
 #include "hermesconfig.h"
@@ -42,8 +43,11 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QDir>
 #include <QScrollArea>
+#include <QStyle>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -113,6 +117,24 @@ QPushButton *button(const QString &text, const QString &icon, const QString &too
     return b;
 }
 
+// Config-history diff view: reports a compact preferred height so the
+// Settings page fits without a page scroll at 720p, while Expanding stretches
+// it to fill the window on larger displays.
+class HistoryDiffEdit : public QPlainTextEdit {
+public:
+    using QPlainTextEdit::QPlainTextEdit;
+    QSize sizeHint() const override {
+        QSize s = QPlainTextEdit::sizeHint();
+        s.setHeight(130);
+        return s;
+    }
+    QSize minimumSizeHint() const override {
+        QSize s = QPlainTextEdit::minimumSizeHint();
+        s.setHeight(110);
+        return s;
+    }
+};
+
 } // namespace
 
 SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *parent)
@@ -150,6 +172,7 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         {"provider", "plug", tr("Model Provider"), &SettingsDialog::buildProvider},
         {"connection", "network", tr("Connection"), &SettingsDialog::buildConnection},
         {"config", "file-code", tr("Configuration"), &SettingsDialog::buildConfig},
+        {"confighistory", "history", tr("Config Versions"), &SettingsDialog::buildConfigHistory},
         {"shortcuts", "keyboard", tr("Shortcuts"), &SettingsDialog::buildShortcuts},
     };
     if (LocalModel::supported())
@@ -166,6 +189,7 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         m_pages->setCurrentIndex(row);
         if (m_pageIds.value(row) == "config" && !m_configLoaded && !m_configLoading) loadConfiguration();
         if (m_pageIds.value(row) == "agent") refreshAgent();
+        if (m_pageIds.value(row) == "confighistory") refreshConfigHistory();
     });
 
     auto *footer = new QWidget(this);
@@ -203,6 +227,9 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
         });
         connect(m_client, &AcpClient::agentRestarting, this, &SettingsDialog::refreshAgent);
     }
+    connect(&ConfigHistory::instance(), &ConfigHistory::changed, this, [this]() {
+        if (m_chList) refreshConfigHistory();
+    });
     m_nav->setCurrentRow(0);
     m_scaleAtLayout = th().scale();
     connect(&Theme::instance(), &Theme::changed, this, &SettingsDialog::restyle);
@@ -667,7 +694,18 @@ QWidget *SettingsDialog::buildAgent() {
     ui::describe(m_autoRestart, tr("Reconnect automatically"),
                  tr("Relaunch Hermes with backoff and reopen the session if it exits unexpectedly"));
     connect(m_autoRestart, &QCheckBox::toggled, this, [this](bool on) {
-        QSettings().setValue("hermes/autoRestart", on);
+        QString error;
+        if (!ConfigHistory::instance().settingsAboutToChange(&error)) {
+            const QSignalBlocker block(m_autoRestart);
+            m_autoRestart->setChecked(!on);
+            return;
+        }
+        QSettings settings;
+        settings.setValue("hermes/autoRestart", on);
+        settings.sync();
+        ConfigHistory::instance().settingsChanged(
+            QStringLiteral("Consiglio settings: hermes/autoRestart -> %1")
+                .arg(on ? QStringLiteral("true") : QStringLiteral("false")));
         emit autoRestartChanged(on);
     });
     cl->addWidget(m_autoRestart);
@@ -1155,9 +1193,14 @@ QWidget *SettingsDialog::buildLocalModel() {
             case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed."); break;
             case HermesConfig::Outcome::Unchanged: text = tr("Hermes already uses %1.").arg(LocalModel::modelName()); break;
             case HermesConfig::Outcome::Failed: text = tr("Failed: %1").arg(r.error); break;
-            case HermesConfig::Outcome::Applied:
+            case HermesConfig::Outcome::Applied: {
                 text = tr("Hermes now uses %1. Starting a new session with it.").arg(LocalModel::modelName());
+                if (!r.commitId.isEmpty())
+                    text += QLatin1Char(' ') + tr("Config version %1 recorded.").arg(r.commitId);
+                if (!r.historyWarning.isEmpty())
+                    text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
                 break;
+            }
             }
             self->refreshLocalModel();
             self->m_lmProgress->setText(text);
@@ -1300,17 +1343,21 @@ QWidget *SettingsDialog::buildConfig() {
     auto *row = new QHBoxLayout();
     row->setSpacing(th().px(8));
     m_setKey = new QLineEdit(setCard);
+    m_setKey->setObjectName(QStringLiteral("configSetKey"));
     m_setKey->setPlaceholderText(tr("Key, e.g. model.default"));
     ui::describe(m_setKey, tr("Setting key"));
     m_setValue = new QLineEdit(setCard);
+    m_setValue->setObjectName(QStringLiteral("configSetValue"));
     m_setValue->setPlaceholderText(tr("Value"));
     ui::describe(m_setValue, tr("Setting value"));
     auto *apply = button(tr("Set"), "check", tr("Run hermes config set <key> <value>"), setCard, "primary");
+    apply->setObjectName(QStringLiteral("configSetApply"));
     row->addWidget(m_setKey, 2);
     row->addWidget(m_setValue, 3);
     row->addWidget(apply);
     sl->addLayout(row);
     m_setResult = label(QString(), "faint", setCard);
+    m_setResult->setObjectName(QStringLiteral("configSetResult"));
     m_setResult->setVisible(false);
     sl->addWidget(m_setResult);
     auto doSet = [this]() {
@@ -1340,13 +1387,19 @@ QWidget *SettingsDialog::buildConfig() {
             case HermesConfig::Outcome::Failed:
                 self->m_setResult->setText(tr("Couldn't set %1: %2").arg(key, r.error));
                 break;
-            case HermesConfig::Outcome::Applied:
-                self->m_setResult->setText(r.backupPath.isEmpty()
+            case HermesConfig::Outcome::Applied: {
+                QString text = r.backupPath.isEmpty()
                     ? tr("✓ Saved %1. New sessions use it; some settings need an agent restart.").arg(key)
                     : tr("✓ Saved %1 (previous config: %2). New sessions use it; some settings need an agent "
-                         "restart.").arg(key, QFileInfo(r.backupPath).fileName()));
+                         "restart.").arg(key, QFileInfo(r.backupPath).fileName());
+                if (!r.commitId.isEmpty())
+                    text += QLatin1Char(' ') + tr("Config version %1 recorded in Config Versions.").arg(r.commitId);
+                if (!r.historyWarning.isEmpty())
+                    text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
+                self->m_setResult->setText(text);
                 self->loadConfiguration();
                 break;
+            }
             }
         });
     };
@@ -1426,6 +1479,305 @@ void SettingsDialog::renderConfig(const QString &output) {
                                                        : ui::maskSecrets(output.trimmed()), "mono", c));
         m_configLayout->addWidget(c);
     }
+}
+
+// ─── Config Versions ─────────────────────────────────────────────────────
+
+QWidget *SettingsDialog::buildConfigHistory() {
+    QWidget *w;
+    QVBoxLayout *l;
+    QWidget *pageWidget = page(tr("Config Versions"),
+                               tr("Git history of Hermes config.yaml and Consiglio settings; restore any version."),
+                               &w, &l);
+    l->setSpacing(th().px(5));
+
+    QVBoxLayout *cl;
+    auto *statusCard = card(w, &cl);
+    cl->setContentsMargins(th().px(14), th().px(7), th().px(14), th().px(7));
+    cl->setSpacing(th().px(4));
+    m_chStatus = label(tr("Loading…"), "muted", statusCard);
+    m_chStatus->setObjectName(QStringLiteral("configHistoryStatus"));
+    m_chStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_chStatus->setToolTip(tr("Dedicated configuration-history repository (never inside ~/.hermes): %1\n"
+                              "Tracked files: hermes/config.yaml, consiglio/Consiglio.ini")
+                               .arg(ConfigHistory::repoDir()));
+    cl->addWidget(m_chStatus);
+    m_chExcluded = label(tr("Never stored: .env, auth.json, sessions/, state.db, skills/, caches/, "
+                            "logs/, backups/, metrics.json"),
+                         "faint", statusCard);
+    m_chExcluded->setObjectName(QStringLiteral("configHistoryExcluded"));
+    m_chExcluded->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_chExcluded->setToolTip(tr("Tracked: hermes/config.yaml, consiglio/Consiglio.ini\n"
+                                "Never stored in history: %1")
+                                 .arg(ConfigHistory::excludedLabels().join(QStringLiteral(", "))));
+    cl->addWidget(m_chExcluded);
+    l->addWidget(statusCard);
+
+    auto *buttonsBox = new QWidget(w);
+    auto *bar = new ui::FlowLayout(buttonsBox, th().px(8), th().px(8));
+    bar->setContentsMargins(0, 0, 0, 0);
+    auto *refresh = button(tr("Refresh"), "refresh-cw", tr("Reload the configuration version list"), buttonsBox);
+    refresh->setObjectName(QStringLiteral("configHistoryRefresh"));
+    m_chSnapshot = button(tr("Snapshot"), "camera", tr("Record the current configuration as a new version"), buttonsBox);
+    m_chSnapshot->setObjectName(QStringLiteral("configHistorySnapshot"));
+    auto *openFolder = button(tr("Open Folder"), "folder-open",
+                              tr("Show the configuration history repository in your file manager"), buttonsBox);
+    openFolder->setObjectName(QStringLiteral("configHistoryOpenFolder"));
+    m_chRestore = button(tr("Restore…"), "archive-restore",
+                         tr("Restore the selected configuration version (asks first; current state is saved)"),
+                         buttonsBox, "primary");
+    m_chRestore->setObjectName(QStringLiteral("configHistoryRestore"));
+    m_chRestore->setEnabled(false);
+    bar->addWidget(refresh);
+    bar->addWidget(m_chSnapshot);
+    bar->addWidget(openFolder);
+    bar->addWidget(m_chRestore);
+    l->addWidget(buttonsBox);
+
+    l->addWidget(label(tr("VERSIONS"), "section", w));
+    m_chList = new QListWidget(w);
+    m_chList->setObjectName(QStringLiteral("configHistoryList"));
+    m_chList->setMinimumHeight(th().px(84));
+    m_chList->setMaximumHeight(th().px(110));
+    m_chList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_chList->setWordWrap(true);
+    m_chList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_chList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    ui::describe(m_chList, tr("Configuration versions"),
+                 tr("Each entry is a snapshot commit with its time, hash, message and changed files"));
+    l->addWidget(m_chList, 1);
+
+    l->addWidget(label(tr("DIFF / DETAILS"), "section", w));
+    m_chDiff = new HistoryDiffEdit(w);
+    m_chDiff->setObjectName(QStringLiteral("configHistoryDiff"));
+    m_chDiff->setReadOnly(true);
+    m_chDiff->setMinimumHeight(th().px(110));
+    m_chDiff->setPlaceholderText(tr("Select a version to view its diff."));
+    m_chDiff->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
+    ui::describe(m_chDiff, tr("Configuration version details"), tr("Diff and metadata for the selected version"));
+    l->addWidget(m_chDiff, 3);
+
+    connect(refresh, &QPushButton::clicked, this, &SettingsDialog::refreshConfigHistory);
+    connect(m_chSnapshot, &QPushButton::clicked, this, [this]() {
+        const ConfigHistory::Result r =
+            ConfigHistory::instance().snapshot(QStringLiteral("Manual snapshot by user"), false);
+        refreshConfigHistory();
+        if (!m_chStatus) return;
+        if (r.outcome == ConfigHistory::Outcome::Committed) {
+            m_chStatus->setText(tr("✓ Snapshot %1 recorded: %2").arg(r.commitId, r.message));
+            m_chStatus->setProperty("role", "muted");
+        } else if (r.outcome == ConfigHistory::Outcome::Unchanged) {
+            m_chStatus->setText(tr("No configuration changes to snapshot."));
+            m_chStatus->setProperty("role", "faint");
+        } else {
+            m_chStatus->setText(r.warning.isEmpty() ? r.error : r.warning);
+            m_chStatus->setProperty("role", "warning");
+        }
+        m_chStatus->style()->unpolish(m_chStatus);
+        m_chStatus->style()->polish(m_chStatus);
+    });
+    connect(openFolder, &QPushButton::clicked, this, []() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(ConfigHistory::repoDir()));
+    });
+    connect(m_chRestore, &QPushButton::clicked, this, &SettingsDialog::restoreSelectedConfigHistory);
+    connect(m_chList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (!m_chDiff || !m_chRestore || !m_chList) return;
+        if (row < 0 || row >= m_chList->count()) {
+            m_chDiff->clear();
+            m_chRestore->setEnabled(false);
+            return;
+        }
+        const QString id = m_chList->item(row)->data(Qt::UserRole).toString();
+        if (id.startsWith(QLatin1String("__fallback__:"))) {
+            m_chDiff->setPlainText(tr("Timestamped fallback snapshot (git was unavailable):\n%1")
+                                       .arg(id.mid(QStringLiteral("__fallback__:").size())));
+            m_chRestore->setEnabled(false);
+            return;
+        }
+        QString error;
+        const QString d = ConfigHistory::instance().diff(id, &error);
+        m_chDiff->setPlainText(error.isEmpty() ? d : tr("Couldn't load details: %1").arg(error));
+        m_chRestore->setEnabled(error.isEmpty());
+    });
+    return pageWidget;
+}
+
+void SettingsDialog::refreshConfigHistory() {
+    if (!m_chList) return;
+    QString error;
+    const QList<ConfigHistory::Commit> commits = ConfigHistory::instance().history(&error);
+    const QList<ConfigHistory::Snapshot> snapshots = ConfigHistory::instance().fallbackSnapshots();
+    m_chCommits = commits;
+    m_chFallbackCount = snapshots.size();
+
+    QSignalBlocker listBlock(m_chList);
+    m_chList->clear();
+    const QDateTime now = QDateTime::currentDateTime();
+    for (const auto &c : commits) {
+        const QString files = c.files.isEmpty() ? tr("(no tracked file changes)") : c.files.join(QStringLiteral(", "));
+        auto *item = new QListWidgetItem(
+            tr("%1  ·  %2  ·  %3\nFiles: %4  ·  %5")
+                .arg(QLocale().toString(c.when, QLocale::ShortFormat), c.shortId, c.message,
+                     files, ui::relativeTime(c.when, now)),
+            m_chList);
+        item->setData(Qt::UserRole, c.id);
+        item->setToolTip(QStringLiteral("%1\n%2\n%3").arg(c.id, c.message, files));
+    }
+    for (const auto &s : snapshots) {
+        auto *item = new QListWidgetItem(
+            tr("[timestamped snapshot] %1  ·  %2  ·  %3\nFolder: %4")
+                .arg(QLocale().toString(s.when, QLocale::ShortFormat),
+                     s.message.isEmpty() ? tr("configuration snapshot") : s.message,
+                     ui::relativeTime(s.when, now), s.path),
+            m_chList);
+        item->setData(Qt::UserRole, QStringLiteral("__fallback__:") + s.path);
+        item->setToolTip(s.path);
+    }
+    const int row = m_chList->count() > 0 ? 0 : -1;
+    m_chList->setCurrentRow(row);
+    listBlock.unblock();
+
+    // Compute status and sync the details pane for the selection.
+    QString gitExe;
+    const bool haveGit = ConfigHistory::instance().gitAvailable(&gitExe);
+    QString statusText;
+    QString role = "muted";
+    if (!haveGit) {
+        statusText = tr("git is not available on PATH, so versioned history is disabled. Consiglio writes "
+                        "timestamped fallback snapshots instead (%1 found in %2).")
+                         .arg(snapshots.size())
+                         .arg(QDir(ConfigHistory::repoDir()).filePath(QStringLiteral("snapshots")));
+        role = "warning";
+    } else if (!error.isEmpty()) {
+        statusText = tr("Configuration history couldn't be read: %1").arg(error);
+        role = "error";
+    } else if (commits.isEmpty()) {
+        statusText = tr("No configuration versions yet. One is created the first time Consiglio writes a "
+                        "configuration setting.");
+        role = "faint";
+    } else {
+        statusText = tr("%1 configuration versions%2")
+                         .arg(commits.size())
+                         .arg(snapshots.isEmpty() ? QString()
+                                                  : tr(" · %1 timestamped fallback snapshots").arg(snapshots.size()));
+        if (!m_chCommits.isEmpty()) {
+            const auto &c = m_chCommits.first();
+            statusText += tr(" · Latest %1 — %2").arg(c.shortId, c.message);
+        }
+    }
+    if (m_chStatus) {
+        m_chStatus->setText(statusText);
+        m_chStatus->setProperty("role", role);
+        m_chStatus->style()->unpolish(m_chStatus);
+        m_chStatus->style()->polish(m_chStatus);
+    }
+    if (m_chRestore) {
+        const QString id = m_chList->currentItem() ? m_chList->currentItem()->data(Qt::UserRole).toString() : QString();
+        m_chRestore->setEnabled(!id.isEmpty() && !id.startsWith(QLatin1String("__fallback__:")));
+    }
+    if (m_chDiff) {
+        const QString id = m_chList->currentItem() ? m_chList->currentItem()->data(Qt::UserRole).toString() : QString();
+        if (id.isEmpty()) m_chDiff->clear();
+        else if (id.startsWith(QLatin1String("__fallback__:")))
+            m_chDiff->setPlainText(tr("Timestamped fallback snapshot (git was unavailable):\n%1")
+                                       .arg(id.mid(QStringLiteral("__fallback__:").size())));
+        else {
+            QString diffErr;
+            const QString d = ConfigHistory::instance().diff(id, &diffErr);
+            m_chDiff->setPlainText(diffErr.isEmpty() ? d : tr("Couldn't load details: %1").arg(diffErr));
+        }
+    }
+}
+
+int SettingsDialog::configHistoryCount() const {
+    return m_chList ? m_chList->count() : 0;
+}
+
+void SettingsDialog::selectConfigHistory(int row) {
+    if (m_chList) m_chList->setCurrentRow(row);
+}
+
+QString SettingsDialog::configHistoryStatus() const {
+    return m_chStatus ? m_chStatus->text() : QString();
+}
+
+QString SettingsDialog::configHistoryDiffText() const {
+    return m_chDiff ? m_chDiff->toPlainText() : QString();
+}
+
+bool SettingsDialog::restoreSelectedConfigHistory() {
+    if (!m_chList) return false;
+    const int row = m_chList->currentRow();
+    if (row < 0 || row >= m_chList->count()) return false;
+    const QString id = m_chList->item(row)->data(Qt::UserRole).toString();
+    if (id.startsWith(QLatin1String("__fallback__:"))) {
+        if (m_chStatus) m_chStatus->setText(tr("Timestamped fallback snapshots can't be restored from here."));
+        return false;
+    }
+    ConfigHistory::Commit commit;
+    bool found = false;
+    for (const auto &c : m_chCommits) if (c.id == id) { commit = c; found = true; break; }
+    if (!found) {
+        refreshConfigHistory();
+        if (m_chStatus) m_chStatus->setText(tr("That configuration version no longer exists."));
+        return false;
+    }
+    auto confirmRestore = [this](const ConfigHistory::Commit &c) -> bool {
+        if (const auto handler = ConfigHistory::restoreConfirmHandler()) return handler(this, c);
+        const QString files = c.files.isEmpty() ? tr("(no tracked files)") : c.files.join(QStringLiteral(", "));
+        QMessageBox box(QMessageBox::Warning, tr("Restore this configuration version?"),
+                        tr("Replace the current configuration with this historical version?\n\n"
+                           "Commit: %1\nDate: %2\nMessage: %3\nFiles changed: %4\n\n"
+                           "Are you sure? The current configuration files will be replaced. Consiglio "
+                           "snapshots the current state first, so this restore can itself be undone from "
+                           "this page.")
+                            .arg(c.shortId, QLocale().toString(c.when, QLocale::LongFormat), c.message, files),
+                        QMessageBox::Cancel, this);
+        box.setTextFormat(Qt::PlainText);
+        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        QPushButton *ok = box.addButton(tr("Restore"), QMessageBox::AcceptRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.setEscapeButton(QMessageBox::Cancel);
+        box.exec();
+        return box.clickedButton() == ok;
+    };
+    if (!confirmRestore(commit)) {
+        if (m_chStatus) m_chStatus->setText(tr("Nothing was restored."));
+        return false;
+    }
+    if (!ConfigHistory::instance().commitExists(commit.id)) {
+        refreshConfigHistory();
+        if (m_chStatus) {
+            m_chStatus->setText(tr("Restore cancelled: that configuration version no longer exists."));
+            m_chStatus->setProperty("role", "error");
+            m_chStatus->style()->unpolish(m_chStatus);
+            m_chStatus->style()->polish(m_chStatus);
+        }
+        return false;
+    }
+    QString error;
+    if (!ConfigHistory::instance().restore(commit.id, &error)) {
+        if (m_chStatus) {
+            m_chStatus->setText(tr("Restore failed: %1").arg(error));
+            m_chStatus->setProperty("role", "error");
+            m_chStatus->style()->unpolish(m_chStatus);
+            m_chStatus->style()->polish(m_chStatus);
+        }
+        return false;
+    }
+    refreshConfigHistory();
+    if (m_chStatus) {
+        m_chStatus->setText(error.isEmpty()
+            ? tr("✓ Restored configuration version %1 (%2). New sessions use the restored Hermes settings; "
+                 "restart Consiglio if you restored Consiglio settings.").arg(commit.shortId, commit.message)
+            : error);
+        m_chStatus->setProperty("role", error.isEmpty() ? "muted" : "warning");
+        m_chStatus->style()->unpolish(m_chStatus);
+        m_chStatus->style()->polish(m_chStatus);
+    }
+    if (m_configLoaded) loadConfiguration();
+    emit configRestored();
+    return true;
 }
 
 // ─── Shortcuts ────────────────────────────────────────────────────────────

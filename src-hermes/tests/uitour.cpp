@@ -8,6 +8,7 @@
 #include "chatpane.h"
 #include "commanddialog.h"
 #include "commandui.h"
+#include "confighistory.h"
 #include "mainwindow.h"
 #include "settingsdialog.h"
 #include "theme.h"
@@ -261,14 +262,40 @@ static void tourDialogs(MainWindow &w, bool real) {
     }
 
     // Settings pages.
+    {
+        // Demo config history for the Config Versions page screenshot: a
+        // couple of meaningful commits in the isolated temp home.
+        QSettings().sync();
+        if (!real) {
+            QFile cfg(QDir(qgetenv("HERMES_HOME")).filePath(QStringLiteral("config.yaml")));
+            if (cfg.open(QIODevice::WriteOnly)) {
+                cfg.write("# demo Hermes config\nmodel:\n  provider: custom\n  default: fake/model\n");
+                cfg.close();
+            }
+            ConfigHistory::instance().snapshot(QStringLiteral("Initial configuration snapshot"), false);
+            if (cfg.open(QIODevice::WriteOnly)) {
+                cfg.write("# demo Hermes config\nmodel:\n  provider: custom\n  default: qwen-demo\n");
+                cfg.close();
+            }
+            ConfigHistory::instance().snapshot(
+                QStringLiteral("model.default: fake/model -> qwen-demo"), false);
+        } else {
+            ConfigHistory::instance().snapshot(QStringLiteral("Initial configuration snapshot"), true);
+            ConfigHistory::instance().snapshot(QStringLiteral("Manual snapshot by user"), true);
+        }
+    }
     SettingsDialog *s = w.openSettings(QStringLiteral("appearance"));
     s->resize(980, 720);
-    for (const char *page : {"appearance", "session", "agent", "provider", "connection", "localmodel", "config", "shortcuts"}) {
+    for (const char *page : {"appearance", "session", "agent", "provider", "connection", "localmodel", "config", "confighistory", "shortcuts"}) {
         s->showPage(QString::fromLatin1(page));
         if (QLatin1String(page) == QLatin1String("config")) {
             s->loadConfiguration();
             waitFor([&]() { return s->configurationLoaded(); }, real ? 30000 : 8000);
             settle(real ? 1500 : 400);
+        }
+        if (QLatin1String(page) == QLatin1String("confighistory")) {
+            s->refreshConfigHistory();
+            settle(250);
         }
         if (QLatin1String(page) == QLatin1String("agent")) settle(real ? 1500 : 400);
         shot(s, QStringLiteral("settings-%1").arg(QLatin1String(page)));
@@ -294,9 +321,13 @@ int main(int argc, char **argv) {
     g_prefix = (real ? QStringLiteral("real-") : QStringLiteral("mock-")) + themeName;
     QDir().mkpath(g_out);
 
-    // Isolated Consiglio settings (never the user's).
+    // Isolated Consiglio settings (never the user's). Also isolate Hermes's
+    // home so the tour never reads or snapshots the real ~/.hermes.
     QTemporaryDir config;
     qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+    QTemporaryDir hermesHome;
+    QDir().mkpath(hermesHome.path());
+    if (!real) qputenv("HERMES_HOME", hermesHome.path().toUtf8());
     QTemporaryDir fakeDir;
     if (!real) {
         const QString wrapper = fakeDir.filePath(QStringLiteral("hermes"));

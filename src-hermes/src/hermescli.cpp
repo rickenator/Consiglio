@@ -1,6 +1,7 @@
 #include "hermescli.h"
 
 #include "acpclient.h"
+#include "confighistory.h"
 #include "hermessetup.h"
 #include "uiutil.h"
 
@@ -19,9 +20,17 @@ QString HermesCli::executableOverride() {
 }
 
 void HermesCli::setExecutableOverride(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed == executableOverride()) return;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return;
     QSettings settings;
-    if (path.trimmed().isEmpty()) settings.remove("hermes/executable");
-    else settings.setValue("hermes/executable", path.trimmed());
+    if (trimmed.isEmpty()) settings.remove("hermes/executable");
+    else settings.setValue("hermes/executable", trimmed);
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: hermes/executable -> %1")
+            .arg(trimmed.isEmpty() ? QStringLiteral("(automatic)") : trimmed));
 }
 
 namespace {
