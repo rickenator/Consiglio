@@ -33,6 +33,10 @@ public:
         QColor accent, accentHover, accentText, accentSoft;
         QColor success, warning, danger, dangerSoft, warningSoft;
         QColor userBubble, userBubbleText, code, overlay, focus, focusRing, selection;
+        // Syntax highlighting tokens for transcript code blocks / tool output.
+        QColor syntaxKeyword, syntaxString, syntaxNumber, syntaxComment;
+        QColor syntaxType, syntaxBuiltin, syntaxFunction, syntaxPunctuation;
+        QColor syntaxAdded, syntaxRemoved, syntaxHunk;
     };
 
     static Theme &instance();

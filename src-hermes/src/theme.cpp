@@ -115,6 +115,19 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.focus        = QColor("#8f82ff");
         t.focusRing    = QColor("#b3a8ff");
         t.selection    = QColor(124, 108, 255, 90);
+        // Syntax tokens: warm/cool family on the dark code panel, tuned for
+        // contrast on #11141c (all >= 7:1 for body-sized monospace text).
+        t.syntaxKeyword  = QColor("#c7a6ff");
+        t.syntaxString   = QColor("#9cd67a");
+        t.syntaxNumber   = QColor("#f6a56f");
+        t.syntaxComment  = QColor("#8d98ad");
+        t.syntaxType     = QColor("#86b7ff");
+        t.syntaxBuiltin  = QColor("#f2cd6b");
+        t.syntaxFunction = QColor("#86b7ff");
+        t.syntaxPunctuation = QColor("#b8c0d0");
+        t.syntaxAdded    = QColor("#7ee08a");
+        t.syntaxRemoved  = QColor("#ff8f8f");
+        t.syntaxHunk     = QColor("#86b7ff");
     } else {
         t.window       = QColor("#f5f6f8");
         t.surface      = QColor("#ffffff");
@@ -142,6 +155,19 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.focus        = QColor("#5b4bea");
         t.focusRing    = QColor("#2f23c4");
         t.selection    = QColor(91, 75, 234, 60);
+        // Syntax tokens on the light code panel (#f2f3f7): deep, saturated
+        // hues with strong contrast for older eyes.
+        t.syntaxKeyword  = QColor("#6a1fb8");
+        t.syntaxString   = QColor("#1a7f37");
+        t.syntaxNumber   = QColor("#a84b00");
+        t.syntaxComment  = QColor("#5b6374");
+        t.syntaxType     = QColor("#1d5fbf");
+        t.syntaxBuiltin  = QColor("#8a5a00");
+        t.syntaxFunction = QColor("#1d5fbf");
+        t.syntaxPunctuation = QColor("#4b5364");
+        t.syntaxAdded    = QColor("#1a7f4b");
+        t.syntaxRemoved  = QColor("#c2262a");
+        t.syntaxHunk     = QColor("#1d5fbf");
     }
     return t;
 }

@@ -47,6 +47,10 @@ add_library(HermesUi STATIC
     src/uiutil.h
     src/theme.cpp
     src/theme.h
+    src/syntax.cpp
+    src/syntax.h
+    src/spellcheck.cpp
+    src/spellcheck.h
     src/chatpane.cpp
     src/chatpane.h
     src/commandpalette.cpp
@@ -225,6 +229,20 @@ add_test(NAME HermesRemoteTests COMMAND test_hermesremote)
 
 add_executable(setuptour tests/setuptour.cpp)
 target_link_libraries(setuptour PRIVATE Qt5::Test HermesUi)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_syntax.cpp")
+    add_executable(test_syntax tests/test_syntax.cpp)
+    target_link_libraries(test_syntax PRIVATE Qt5::Test HermesUi)
+    add_test(NAME SyntaxTests COMMAND test_syntax)
+    set_tests_properties(SyntaxTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spellcheck.cpp")
+    add_executable(test_spellcheck tests/test_spellcheck.cpp)
+    target_link_libraries(test_spellcheck PRIVATE Qt5::Test HermesUi)
+    add_test(NAME SpellCheckTests COMMAND test_spellcheck)
+    set_tests_properties(SpellCheckTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 # Offscreen screenshot tour (not a test; run manually / in CI artifacts).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/uitour.cpp")
