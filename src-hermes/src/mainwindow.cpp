@@ -384,6 +384,7 @@ void MainWindow::init(const Options &options) {
         const QRect geo = screen->availableGeometry();
         move(geo.x() + (geo.width() - width()) / 2, geo.y() + (geo.height() - height()) / 2);
     }
+    revealActiveTab();
 }
 
 QString MainWindow::currentLocalExecutable() const {
@@ -947,7 +948,11 @@ void MainWindow::updateTabChrome(Tab *tab) {
         d->setState(dot);
         ui::describe(d, tr("Status: %1").arg(dotText), tr("Status: %1").arg(dotText));
     }
-    if (auto *el = qobject_cast<ui::ElidedLabel *>(tab->label.data())) el->setFullText(title);
+    QString oldTitle;
+    if (auto *el = qobject_cast<ui::ElidedLabel *>(tab->label.data())) {
+        oldTitle = el->fullText();
+        el->setFullText(title);
+    }
     if (auto *frame = tab->button.data()) {
         const bool active = isActiveTab(tab);
         if (frame->property("active").toBool() != active) {
@@ -967,6 +972,8 @@ void MainWindow::updateTabChrome(Tab *tab) {
         if (auto *closeBtn = frame->findChild<QToolButton *>(QStringLiteral("tabClose")))
             ui::describe(closeBtn, tr("Close session: %1").arg(title),
                          ui::withShortcut(tr("Close this session tab"), QKeySequence(Qt::CTRL | Qt::Key_W)));
+        // A title change can grow/shrink the active tab button; keep it on-screen.
+        if (oldTitle != title && active) revealActiveTab();
     }
 }
 
@@ -1293,6 +1300,7 @@ void MainWindow::collapseRestoredTabs() {
     emit tabCountChanged(m_tabs.size());
     updateAllTabChromes();
     updateUiState();
+    revealActiveTab();
     persistTabs();
 }
 
@@ -1386,8 +1394,41 @@ bool MainWindow::isPristine(const Tab *tab) const {
     return true;
 }
 
+// Scroll the tab strip so the active tab button is fully inside the viewport.
+// The strip has a hidden horizontal scrollbar; the wheel and this auto-reveal
+// are the only ways it moves.
+void MainWindow::ensureActiveTabVisible() {
+    if (!m_tabRow || !m_tabScroll || m_activeTab < 0 || m_activeTab >= m_tabs.size()) return;
+    const auto tab = m_tabs.at(m_activeTab);
+    if (!tab || !tab->button) return;
+    QWidget *btn = tab->button.data();
+    QWidget *vp = m_tabScroll->viewport();
+    if (!vp || vp->width() <= 0 || !btn->isVisible()) return;
+    QScrollBar *sb = m_tabScroll->horizontalScrollBar();
+    if (!sb) return;
+    const QRect r(btn->mapTo(m_tabRow, QPoint(0, 0)), btn->size());
+    const int vpW = vp->width();
+    const int cur = sb->value();
+    int target = cur;
+    if (r.width() >= vpW) target = r.left();
+    else if (r.left() < cur) target = r.left();
+    else if (r.right() > cur + vpW - 1) target = r.right() - vpW + 1;
+    target = qBound(sb->minimum(), target, sb->maximum());
+    if (target != cur) sb->setValue(target);
+}
+
+void MainWindow::revealActiveTab() {
+    ensureActiveTabVisible();
+    // Layout of a just-added/resized tab can settle after this event; follow up.
+    QTimer::singleShot(0, this, [this]() { ensureActiveTabVisible(); });
+}
+
 void MainWindow::activateTab(int index) {
-    if (index < 0 || index >= m_tabs.size() || index == m_activeTab) return;
+    if (index < 0 || index >= m_tabs.size()) return;
+    if (index == m_activeTab) {
+        revealActiveTab();
+        return;
+    }
     if (m_activeTab >= 0 && m_activeTab < m_tabs.size()) {
         saveActiveTabState();
         if (auto *old = m_tabs.at(m_activeTab).get()) updateTabChrome(old);
@@ -1442,7 +1483,7 @@ void MainWindow::activateTab(int index) {
     if (m_rail) m_rail->setConnected(m_conn == Conn::Connected);
     refreshSessionList();
     updateAllTabChromes();
-    if (tab->button && m_tabScroll) m_tabScroll->ensureWidgetVisible(tab->button.data(), theme().px(24), 0);
+    revealActiveTab();
     emit activeTabChanged(index);
     persistTabs();
 }
@@ -2181,6 +2222,7 @@ bool MainWindow::closeTab(int index) {
         --m_activeTab;
     }
     emit tabCountChanged(m_tabs.size());
+    if (m_activeTab >= 0) revealActiveTab();
     persistTabs();
     return true;
 }
@@ -4688,9 +4730,15 @@ QList<QPair<QString, QString>> MainWindow::shortcutList() const {
     return list;
 }
 
+void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    revealActiveTab();
+}
+
 void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
     updateResponsive();
+    revealActiveTab();
 }
 
 void MainWindow::updateResponsive() {

@@ -1564,6 +1564,102 @@ private slots:
         QCOMPARE(QSettings().value(QStringLiteral("tabs/active")).toInt(), 1);
     }
 
+    static bool tabButtonFullyVisible(MainWindow *w, int index) {
+        QWidget *btn = w->tabButton(index);
+        if (!btn || btn->width() <= 0 || btn->height() <= 0) return false;
+        auto *scroll = w->tabStrip() ? w->tabStrip()->findChild<QScrollArea *>(QStringLiteral("tabScroll")) : nullptr;
+        if (!scroll || !scroll->viewport()) return false;
+        const QRect inView(btn->mapTo(scroll->viewport(), QPoint(0, 0)), btn->size());
+        return scroll->viewport()->rect().contains(inView);
+    }
+
+    // #163: the tab strip scrolls the active tab into view on restore, resize,
+    // shortcuts and all other activation paths.
+    void restoredActiveTabScrolledIntoView() {
+        writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        const int count = 13;
+        QStringList ids, cwds, titles;
+        for (int i = 0; i < count; ++i) {
+            ids << QStringLiteral("S-tab%1").arg(i);
+            cwds << QStringLiteral("/tmp");
+            titles << QStringLiteral("Restored session %1").arg(i + 1);
+        }
+        QSettings s;
+        s.remove(QStringLiteral("tabs"));
+        s.setValue(QStringLiteral("tabs/open"), ids);
+        s.setValue(QStringLiteral("tabs/cwds"), cwds);
+        s.setValue(QStringLiteral("tabs/titles"), titles);
+        s.setValue(QStringLiteral("tabs/active"), count - 1);
+
+        QScopedPointer<MainWindow> w(makeWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabCount() == count && w->activeTabIndex() == count - 1, 15000);
+        auto *scroll = w->tabStrip()->findChild<QScrollArea *>(QStringLiteral("tabScroll"));
+        QVERIFY(scroll && scroll->viewport());
+        QVERIFY2(scroll->horizontalScrollBar()->maximum() > 0,
+                 "test setup needs more tabs than fit in the strip");
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+        QCOMPARE(w->tabButton(count - 1)->property("active").toBool(), true);
+
+        // Wide and narrow window sizes keep the active tab fully visible.
+        w->resize(1920, 1080);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+        w->resize(720, 480);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+        w->resize(1280, 820);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+        // Strip caption and + button stay in place at the narrow size too.
+        w->resize(720, 480);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+        auto *caption = w->tabStrip()->findChild<QLabel *>(QStringLiteral("tabStripCaption"));
+        auto *plus = w->tabStrip()->findChild<QToolButton *>(QStringLiteral("newTabButton"));
+        QVERIFY(caption && caption->isVisible());
+        QVERIFY(plus && plus->isVisible());
+        w->resize(1280, 820);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+
+        // Keyboard shortcuts reveal the activated tab.
+        w->action(QStringLiteral("app:tab-1"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), 0), 5000);
+        w->action(QStringLiteral("app:next-tab"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), 1), 5000);
+        w->action(QStringLiteral("app:prev-tab"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), 0), 5000);
+        w->action(QStringLiteral("app:tab-9"))->trigger();
+        QCOMPARE(w->activeTabIndex(), 8);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), 8), 5000);
+
+        // Clicking a tab and activating the far end both keep it on-screen.
+        QTest::mouseClick(w->tabButton(0), Qt::LeftButton, Qt::NoModifier, QPoint(5, 5));
+        QTRY_COMPARE_WITH_TIMEOUT(w->activeTabIndex(), 0, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), 0), 5000);
+        w->activateTab(count - 1);
+        QCOMPARE(w->activeTabIndex(), count - 1);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+
+        // A title change that resizes the active tab keeps it fully visible.
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->runCommand(QStringLiteral("/title A very long restored session title that resizes the active tab")));
+        QTRY_VERIFY_WITH_TIMEOUT(w->tabTitle(count - 1).startsWith(QStringLiteral("A very long restored")), 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 1), 5000);
+
+        // Closing the active tab activates and reveals its neighbor.
+        QVERIFY(w->closeTab(count - 1));
+        QCOMPARE(w->activeTabIndex(), count - 2);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), count - 2), 5000);
+        QVERIFY(waitTabReady(w.data(), count - 2));
+
+        // Ctrl+T creates and reveals a new tab at the end.
+        const int before = w->tabCount();
+        QVERIFY(w->newTab());
+        QTRY_COMPARE_WITH_TIMEOUT(w->tabCount(), before + 1, 5000);
+        QCOMPARE(w->activeTabIndex(), before);
+        QTRY_VERIFY_WITH_TIMEOUT(tabButtonFullyVisible(w.data(), before), 5000);
+        QVERIFY(waitTabReady(w.data(), before));
+    }
+
     void closingTabClearsItsPersistedId() {
         writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
         QSettings().remove(QStringLiteral("tabs"));
