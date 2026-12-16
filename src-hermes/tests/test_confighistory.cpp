@@ -508,6 +508,7 @@ private slots:
 
     void restoreBuiltInDialogDefaultsToCancelAndNamesCommit() {
         if (!gitPresent()) QSKIP("git required");
+        if (isWindows()) QSKIP("native QMessageBox click under the Windows offscreen plugin crashes QtTest");
         QVERIFY(writeAll(hermesCfg(), sampleConfig(QStringLiteral("v1"))));
         const auto c1 = ConfigHistory::instance().ensureInitialized();
         QVERIFY(c1.committed());
