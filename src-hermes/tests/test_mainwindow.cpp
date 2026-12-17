@@ -521,6 +521,133 @@ private slots:
         QCOMPARE(p.value("value").toString(), QString("high"));
     }
 
+    void customProviderModelChoiceSwitchesSession() {
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo("model") != nullptr, 5000);
+        QComboBox *combo = w->configCombo("model");
+        const int lefty = combo->findData("custom:lefty:DeepSeek-V4.1-Flash-1214");
+        const int godzilla = combo->findData("custom:godzilla:Qwen4-35B-A3B-ablate2way");
+        QVERIFY2(lefty >= 0 && godzilla >= 0, "custom provider choices missing from model picker");
+        QVERIFY(combo->itemText(lefty).contains("DeepSeek-V4.1-Flash-1214"));
+        QVERIFY(combo->itemText(godzilla).contains("Qwen4-35B-A3B-ablate2way"));
+
+        combo->setCurrentIndex(lefty);
+        emit combo->activated(lefty);
+        QTRY_VERIFY_WITH_TIMEOUT(!logged("session/set_config_option").isEmpty(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo("model")->currentData().toString(),
+                                  QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"), 5000);
+        const auto req = logged("session/set_config_option").last().value("params").toObject();
+        QCOMPARE(req.value("configId").toString(), QStringLiteral("model"));
+        QCOMPARE(req.value("value").toString(), QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+        QCOMPARE(req.value("sessionId").toString(), w->client()->sessionId());
+
+        combo = w->configCombo("model");
+        const int godzillaNow = combo->findData("custom:godzilla:Qwen4-35B-A3B-ablate2way");
+        QVERIFY(godzillaNow >= 0);
+        const int before = logged("session/set_config_option").size();
+        combo->setCurrentIndex(godzillaNow);
+        emit combo->activated(godzillaNow);
+        QTRY_VERIFY_WITH_TIMEOUT(logged("session/set_config_option").size() > before, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo("model")->currentData().toString(),
+                                  QStringLiteral("custom:godzilla:Qwen4-35B-A3B-ablate2way"), 5000);
+        const auto req2 = logged("session/set_config_option").last().value("params").toObject();
+        QCOMPARE(req2.value("value").toString(), QStringLiteral("custom:godzilla:Qwen4-35B-A3B-ablate2way"));
+    }
+
+    void customProviderModelGuardPermissionAllowsSwitch() {
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_MODEL_GUARD=1 "
+                                    "FAKE_ACP_MODEL_GUARD_ALIAS_SID=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo("model") != nullptr, 5000);
+        QComboBox *combo = w->configCombo("model");
+        const int lefty = combo->findData("custom:lefty:DeepSeek-V4.1-Flash-1214");
+        QVERIFY(lefty >= 0);
+        combo->setCurrentIndex(lefty);
+        emit combo->activated(lefty);
+        QDialog *perm = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((perm = [&]() -> QDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<QDialog *>(t);
+                    d && d->isVisible() && d->objectName() == QLatin1String("permissionDialog"))
+                    return d;
+            }
+            return nullptr;
+        }()) != nullptr, 5000);
+        QPushButton *allow = nullptr;
+        for (auto *b : perm->findChildren<QPushButton *>())
+            if (b->property("acpOptionId").toString() == QLatin1String("allow_once")) allow = b;
+        QVERIFY2(allow, "model confirmation dialog has no allow_once choice");
+        QSignalSpy succeeded(w->client(), &AcpClient::configChangeSucceeded);
+        QSignalSpy failed(w->client(), &AcpClient::configChangeFailed);
+        QTest::mouseClick(allow, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() == 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(w->configCombo("model")->currentData().toString(),
+                 QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+        QVERIFY2(!logged("session/set_model").size(), "confirmed set_config_option should not need fallback");
+    }
+
+    void customProviderModelGuardPermissionDenyRollsBack() {
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_MODEL_GUARD=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo("model") != nullptr, 5000);
+        QComboBox *combo = w->configCombo("model");
+        const int lefty = combo->findData("custom:lefty:DeepSeek-V4.1-Flash-1214");
+        QVERIFY(lefty >= 0);
+        combo->setCurrentIndex(lefty);
+        emit combo->activated(lefty);
+        QDialog *perm = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((perm = [&]() -> QDialog * {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                if (auto *d = qobject_cast<QDialog *>(t);
+                    d && d->isVisible() && d->objectName() == QLatin1String("permissionDialog"))
+                    return d;
+            }
+            return nullptr;
+        }()) != nullptr, 5000);
+        QPushButton *deny = nullptr;
+        for (auto *b : perm->findChildren<QPushButton *>())
+            if (b->property("acpOptionId").toString() == QLatin1String("deny")) deny = b;
+        QVERIFY2(deny, "model confirmation dialog has no deny choice");
+        QSignalSpy failed(w->client(), &AcpClient::configChangeFailed);
+        QTest::mouseClick(deny, Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(failed.count() == 1, 5000);
+        QCOMPARE(failed.first().at(0).toString(), QStringLiteral("model"));
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo("model")->currentData().toString(),
+                                  QStringLiteral("fake/model"), 5000);
+    }
+
+    void customProviderModelSwitchFallsBackToSetModel() {
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_MODEL_SET_CONFIG_UNSUPPORTED=1 "
+                                    "FAKE_ACP_ECHO_CONFIG_OPTIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo("model") != nullptr, 5000);
+        QComboBox *combo = w->configCombo("model");
+        const int lefty = combo->findData("custom:lefty:DeepSeek-V4.1-Flash-1214");
+        QVERIFY(lefty >= 0);
+        QSignalSpy succeeded(w->client(), &AcpClient::configChangeSucceeded);
+        QSignalSpy failed(w->client(), &AcpClient::configChangeFailed);
+        combo->setCurrentIndex(lefty);
+        emit combo->activated(lefty);
+        QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() == 1, 5000);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(!logged("session/set_config_option").isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!logged("session/set_model").isEmpty(), 5000);
+        const auto p = logged("session/set_model").last().value("params").toObject();
+        QCOMPARE(p.value("sessionId").toString(), w->client()->sessionId());
+        QCOMPARE(p.value("modelId").toString(), QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+        QCOMPARE(w->configCombo("model")->currentData().toString(),
+                 QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+    }
+
     void stopCancelsTurn() {
         QScopedPointer<MainWindow> w(makeWindow());
         QVERIFY(waitDiscovered(w.data()));
