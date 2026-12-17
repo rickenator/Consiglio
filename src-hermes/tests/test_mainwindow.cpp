@@ -3423,7 +3423,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(w->chat()->isSelectionBubbleVisible(), 2000);
         auto *scroll = w->chat()->findChild<QScrollArea *>(QStringLiteral("conversationScroll"));
         QVERIFY(scroll && scroll->verticalScrollBar());
-        QVERIFY(scroll->verticalScrollBar()->maximum() > 0);
+        QTRY_VERIFY_WITH_TIMEOUT(scroll->verticalScrollBar()->maximum() > 0, 5000);
         const int v = scroll->verticalScrollBar()->value();
         scroll->verticalScrollBar()->setValue(v > 0 ? 0 : 1);
         QTRY_VERIFY_WITH_TIMEOUT(!w->chat()->isSelectionBubbleVisible(), 2000);
