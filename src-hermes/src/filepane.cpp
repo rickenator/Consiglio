@@ -7,7 +7,10 @@
 #include "uiutil.h"
 #include "workspacepicker.h"
 
+#include <QClipboard>
 #include <QDesktopServices>
+#include <QScopedPointer>
+#include <QGuiApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -410,48 +413,95 @@ void FilePane::openLocation(const Location &loc) {
     refreshLocations();
 }
 
-void FilePane::onSidebarContextMenu(const QPoint &pos) {
-    QListWidgetItem *item = m_sidebar->itemAt(pos);
-    if (!item) return;
+QMenu *FilePane::createSidebarContextMenu(QListWidgetItem *item) {
+    if (!item) return nullptr;
     const QString kind = item->data(Locations::KindRole).toString();
-    if (kind.isEmpty() || kind == QLatin1String("header")) return;
-    QMenu menu(this);
+    if (kind.isEmpty() || kind == QLatin1String("header")) return nullptr;
+    auto *menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("fileSidebarContextMenu"));
     const QString detail = item->data(Locations::DetailRole).toString();
-    if (kind == QLatin1String("fstab") || kind == QLatin1String("mount") || kind == QLatin1String("bookmark")
-        || kind == QLatin1String("ssh") || kind == QLatin1String("hermes")) {
+    const QString dest = item->data(Locations::DestinationRole).toString();
+    const QString path = item->data(Locations::PathRole).toString();
+    const QString localPath = item->data(Locations::LocalPathRole).toString();
+    const bool remoteKind = kind == QLatin1String("bookmark") || kind == QLatin1String("ssh")
+                            || kind == QLatin1String("hermes");
+    QString point;
+    if (remoteKind)
+        point = RemoteMount::mountPointFor(dest, path.isEmpty() ? QStringLiteral("/") : path);
+    else
+        point = localPath.isEmpty() ? path : localPath;
+    if (kind == QLatin1String("fstab") || kind == QLatin1String("mount") || remoteKind) {
+        // Mounted sshfs rows carry RemoteRole too (Locations::sshfsMounts), so
+        // they get the same remote/mounted context actions as bookmarks/fstab.
         const bool remote = item->data(Locations::RemoteRole).toBool()
                             || kind == QLatin1String("bookmark") || kind == QLatin1String("ssh");
         if (remote) {
-            menu.addAction(tr("Connect / Mount"), this, [this, item]() { onSidebarItemClicked(item); });
-            QString point;
-            if (kind == QLatin1String("bookmark") || kind == QLatin1String("ssh") || kind == QLatin1String("hermes")) {
-                const QString dest = item->data(Locations::DestinationRole).toString();
-                const QString rp = item->data(Locations::PathRole).toString();
-                point = RemoteMount::mountPointFor(dest, rp.isEmpty() ? QStringLiteral("/") : rp);
+            if (kind == QLatin1String("mount")) {
+                auto *open = menu->addAction(tr("Open"));
+                open->setObjectName(QStringLiteral("sidebarOpenMount"));
+                open->setToolTip(tr("Open %1").arg(point));
+                connect(open, &QAction::triggered, this, [this, item]() { onSidebarItemClicked(item); });
             } else {
-                point = item->data(Locations::LocalPathRole).toString();
+                auto *connectAction = menu->addAction(tr("Connect / Mount"));
+                connectAction->setObjectName(QStringLiteral("sidebarConnectMount"));
+                connectAction->setToolTip(tr("Mount %1").arg(point));
+                connect(connectAction, &QAction::triggered, this, [this, item]() { onSidebarItemClicked(item); });
             }
-            if (!point.isEmpty() && RemoteMount::isMounted(point)) {
-                menu.addAction(tr("Unmount"), this, [this, point]() {
-                    QString err;
-                    m_scanner->setRoot(QString());
-                    if (!RemoteMount::unmount(point, &err) && !err.isEmpty()) showMessage(err);
-                    m_mountedPoint.clear();
-                    m_clampRoot.clear();
-                    refreshLocations();
+            const bool mounted = !point.isEmpty() && RemoteMount::isMounted(point);
+            auto *unmount = menu->addAction(tr("Unmount"));
+            unmount->setObjectName(QStringLiteral("sidebarUnmount"));
+            unmount->setToolTip(mounted ? tr("Unmount %1").arg(point)
+                                        : tr("%1 is not mounted").arg(point));
+            unmount->setEnabled(mounted);
+            connect(unmount, &QAction::triggered, this, [this, point]() { unmountSidebarPoint(point); });
+            if (!point.isEmpty()) {
+                auto *copy = menu->addAction(tr("Copy path"));
+                copy->setObjectName(QStringLiteral("sidebarCopyPath"));
+                copy->setToolTip(point);
+                connect(copy, &QAction::triggered, this, [point]() {
+                    if (QClipboard *cb = QGuiApplication::clipboard()) cb->setText(point);
                 });
             }
         }
     }
     if (kind == QLatin1String("bookmark")) {
-        menu.addAction(tr("Remove bookmark"), this, [this, item]() {
+        auto *remove = menu->addAction(tr("Remove bookmark"));
+        remove->setObjectName(QStringLiteral("sidebarRemoveBookmark"));
+        connect(remove, &QAction::triggered, this, [this, item]() {
             Locations::removeBookmark(item->data(Locations::DestinationRole).toString(),
                                       item->data(Locations::PathRole).toString());
             refreshLocations();
         });
     }
-    if (!detail.isEmpty()) menu.addAction(tr("Details: %1").arg(detail))->setEnabled(false);
-    if (!menu.actions().isEmpty()) menu.exec(m_sidebar->mapToGlobal(pos));
+    if (!detail.isEmpty()) {
+        auto *details = menu->addAction(tr("Details: %1").arg(detail));
+        details->setObjectName(QStringLiteral("sidebarDetails"));
+        details->setEnabled(false);
+    }
+    return menu;
+}
+
+void FilePane::onSidebarContextMenu(const QPoint &pos) {
+    QListWidgetItem *item = m_sidebar->itemAt(pos);
+    if (!item) return;
+    QScopedPointer<QMenu> menu(createSidebarContextMenu(item));
+    if (menu && !menu->actions().isEmpty()) menu->exec(m_sidebar->mapToGlobal(pos));
+}
+
+void FilePane::unmountSidebarPoint(const QString &point) {
+    if (point.isEmpty()) return;
+    const QString root = m_scanner->root();
+    const bool rootInMount = !root.isEmpty()
+                             && (root == point || root.startsWith(point + QLatin1Char('/')));
+    if (rootInMount) m_scanner->setRoot(QString());
+    QString err;
+    const bool ok = RemoteMount::unmount(point, &err);
+    if (!ok && !err.isEmpty()) showMessage(err);
+    if (m_mountedPoint == point || rootInMount) {
+        m_mountedPoint.clear();
+        m_clampRoot.clear();
+    }
+    refreshLocations();
 }
 
 void FilePane::openConnectDialog() {
