@@ -475,19 +475,24 @@ bool SettingsDialog::saveChanges() {
     }
 
     // Stage every changed key in one QSettings batch before the single commit.
-    QSettings settings;
-    if (modeChanged) settings.setValue(QStringLiteral("appearance/theme"), Theme::modeName(m_draftMode));
-    if (scaleChanged) settings.setValue(QStringLiteral("appearance/scale"), newScale);
-    if (chatChanged) settings.setValue(QStringLiteral("fonts/chat"), m_draftChat);
-    if (thinkingChanged) settings.setValue(QStringLiteral("fonts/thinking"), m_draftThinking);
-    if (toolChanged) settings.setValue(QStringLiteral("fonts/tool"), m_draftTool);
-    if (autoRestartDiffer) settings.setValue(QStringLiteral("hermes/autoRestart"), m_draftAutoRestart);
-    if (spellDiffer) settings.setValue(QStringLiteral("spellcheck/enabled"), m_draftSpell);
-    if (exeDiffer) {
-        if (newExe.isEmpty()) settings.remove(QStringLiteral("hermes/executable"));
-        else settings.setValue(QStringLiteral("hermes/executable"), newExe);
+    // Scope the QSettings object so it is destroyed/flushed before ConfigHistory
+    // snapshots the settings file (on macOS the native plist is flushed on
+    // destruction, and syncWorktree must see the new bytes).
+    {
+        QSettings settings;
+        if (modeChanged) settings.setValue(QStringLiteral("appearance/theme"), Theme::modeName(m_draftMode));
+        if (scaleChanged) settings.setValue(QStringLiteral("appearance/scale"), newScale);
+        if (chatChanged) settings.setValue(QStringLiteral("fonts/chat"), m_draftChat);
+        if (thinkingChanged) settings.setValue(QStringLiteral("fonts/thinking"), m_draftThinking);
+        if (toolChanged) settings.setValue(QStringLiteral("fonts/tool"), m_draftTool);
+        if (autoRestartDiffer) settings.setValue(QStringLiteral("hermes/autoRestart"), m_draftAutoRestart);
+        if (spellDiffer) settings.setValue(QStringLiteral("spellcheck/enabled"), m_draftSpell);
+        if (exeDiffer) {
+            if (newExe.isEmpty()) settings.remove(QStringLiteral("hermes/executable"));
+            else settings.setValue(QStringLiteral("hermes/executable"), newExe);
+        }
+        settings.sync();
     }
-    settings.sync();
     if (hostsDiffer) HostManager::writeSettings(persistHosts, activeHost);
 
     QStringList parts;
