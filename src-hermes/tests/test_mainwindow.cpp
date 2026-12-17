@@ -348,6 +348,11 @@ private slots:
         qputenv("HERMES_HOME", m_dir.filePath("hermes-home").toUtf8());
         QCoreApplication::setOrganizationName("AnivizaTest");
         QCoreApplication::setApplicationName("ConsiglioMainWindowTest");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        const QString cfgDir = m_dir.filePath(QStringLiteral("config"));
+        QDir().mkpath(cfgDir);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, cfgDir);
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, cfgDir);
         m_log = m_dir.filePath("acp.log");
     }
     void init() {
