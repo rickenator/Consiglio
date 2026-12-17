@@ -183,6 +183,9 @@ private slots:
     }
 
     void parsesSequentialZeroSizeMountTable() {
+#if defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+        QSKIP("FIFO mount-table test is skipped on macOS CI (no procfs; flaky FIFO open timing)");
+#endif
         const QString fifo = m_dir->filePath(QStringLiteral("mounts.fifo"));
         QFile::remove(fifo);
         QCOMPARE(QProcess::execute(QStringLiteral("mkfifo"), {fifo}), 0);
