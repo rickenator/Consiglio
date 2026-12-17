@@ -113,15 +113,23 @@ bool equivalentResults(const ProbeResult &a, const ProbeResult &b) {
 
 // Append `r` unless an equivalent result is already listed. Prefer the
 // loopback URL when the same server is seen through both loopback and own IP.
-bool appendUniqueResult(QList<ProbeResult> &list, const ProbeResult &r) {
+enum class DedupeAction { Appended, Replaced, Kept };
+struct DedupeOutcome {
+    DedupeAction action;
+    int index;
+};
+
+DedupeOutcome appendUniqueResult(QList<ProbeResult> &list, const ProbeResult &r) {
     for (int i = 0; i < list.size(); ++i) {
         if (!equivalentResults(list[i], r)) continue;
-        if (!isLoopbackHost(QUrl(list[i].baseUrl).host()) && isLoopbackHost(QUrl(r.baseUrl).host()))
+        if (!isLoopbackHost(QUrl(list[i].baseUrl).host()) && isLoopbackHost(QUrl(r.baseUrl).host())) {
             list[i] = r;
-        return false;
+            return {DedupeAction::Replaced, i};
+        }
+        return {DedupeAction::Kept, i};
     }
     list.append(r);
-    return true;
+    return {DedupeAction::Appended, list.size() - 1};
 }
 
 ProbeResult interpret(const QString &base, QNetworkReply *reply, bool timedOut) {
@@ -524,7 +532,11 @@ void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QOb
         ++st->pendingHttp;
         probe(base, context, [st](const ProbeResult &r) {
             if (r.ok() || r.error == ProbeError::NoModels) {
-                if (appendUniqueResult(st->results, r) && st->onResult) st->onResult(r);
+                // Forward the canonical entry, including when a later loopback
+                // hit replaces an earlier own-IP entry for the same server.
+                const DedupeOutcome d = appendUniqueResult(st->results, r);
+                if (d.action != DedupeAction::Kept && st->onResult)
+                    st->onResult(st->results.at(d.index));
             }
             --st->pendingHttp;
             st->maybeDone();
