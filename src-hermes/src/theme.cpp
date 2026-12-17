@@ -241,6 +241,15 @@ bool Theme::setScale(double scale) {
     return true;
 }
 
+void Theme::applyState(Mode mode, double scale) {
+    scale = qBound(0.85, scale, 1.6);
+    if (mode == m_mode && qFuzzyCompare(scale, m_scale)) return;
+    m_mode = mode;
+    m_scale = scale;
+    m_tokens = tokensFor(m_mode == Mode::Dark || (m_mode == Mode::System && systemPrefersDark()));
+    rebuild();
+}
+
 int Theme::px(double basePx) const {
     // Sizes are authored for a 13 px base font; scale to the real (DPI-aware)
     // base and the user's interface-size preference.

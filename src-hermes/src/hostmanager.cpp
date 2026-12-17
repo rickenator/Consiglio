@@ -104,9 +104,29 @@ bool HostManager::setActiveId(const QString &id) {
     return true;
 }
 
+QString HostManager::newProfileId() {
+    return QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+}
+
+void HostManager::writeSettings(const QList<HostProfile> &profiles, const QString &activeId) {
+    QJsonArray arr;
+    for (const HostProfile &p : profiles) {
+        if (p.isLocal() || p.id.isEmpty()) continue;
+        arr.append(toJson(p));
+    }
+    QSettings settings;
+    settings.setValue(QLatin1String(kProfiles),
+                      QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    if (activeId.isEmpty() || activeId == QLatin1String(localId()))
+        settings.remove(QLatin1String(kActive));
+    else
+        settings.setValue(QLatin1String(kActive), activeId);
+    settings.sync();
+}
+
 QString HostManager::addProfile(const QString &destination, const QString &label) {
     HostProfile p;
-    p.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    p.id = newProfileId();
     p.destination = destination.trimmed();
     p.label = label.trimmed();
     if (p.label.isEmpty()) p.label = p.destination;

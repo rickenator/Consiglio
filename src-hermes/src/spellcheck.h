@@ -45,6 +45,8 @@ public:
     bool isEnabled() const { return m_enabled; }
     // Returns false (and leaves the setting untouched) when blocked.
     bool setEnabled(bool enabled);
+    // Update the live flag only; the caller persists it (Settings batch Save).
+    void applyEnabled(bool enabled) { m_enabled = enabled; }
     QString dictionarySource() const;
 
     // Words in `line` that the highlighter should check. Skips inline `code`

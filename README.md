@@ -83,7 +83,31 @@ Hermes is powerful, but serious work rarely fits into one terminal session. Cons
 | **Setup and health** | Settings → Hermes Agent finds the executable, runs `hermes doctor`, `hermes status` and `hermes update`, and opens `hermes setup` / `hermes model` in a terminal. Settings → Configuration shows `hermes config show` (API keys are never displayed) and changes a setting with `hermes config set`. |
 | **Local models** | Settings → Model Provider (also offered right after an install, and when Hermes has no provider) finds Ollama, LM Studio, a llama.cpp server or any OpenAI-compatible URL, checks that it lists models, and points Hermes at the one you pick: no account, no key. |
 | **Config changes you can undo** | Every Hermes setting Consiglio changes is shown first as setting / current value / new value, and nothing is written until you confirm. Before writing, `config.yaml` is copied to `config.yaml.consiglio-bak-YYYYMMDD-HHMMSS`. **Config Backups…** (Hermes menu, Settings → Configuration) lists those copies and restores one byte for byte, after its own confirm, saving the current file first. Hermes's own wizards (`hermes setup`, `hermes model`) are backed up the same way before they open. |
-| **Appearance** | Light, dark and system themes, interface zoom, adjustable text sizes, and a keyboard shortcut for every common action. |
+| **Appearance** | Light, dark and system themes, interface zoom, adjustable text sizes, and a keyboard shortcut for every common action. Settings changes are staged: theme, size and text sizes preview live, Save persists them and Cancel reverts the preview. |
+| **Settings Save / Cancel** | Settings dialog edits a staged draft across Appearance (theme, interface size, text sizes, Restore Defaults, Check spelling), Hermes Agent (executable override, Reconnect automatically) and Connection (active host and host profiles). Save applies all staged changes in one batch with one config-history backup gate/commit; it is disabled while unchanged. Cancel, Esc and the window close button revert all staged edits and live previews and write nothing, asking first when there are unsaved changes (default: Cancel). Command/action buttons on the pages (Session options, updates/doctor/wizards, Model Provider “Use This Model”, Configuration Set, Config Versions Snapshot/Restore, Local Model actions) keep their own confirmations and run immediately — see [Settings: staged vs immediate](#settings-staged-vs-immediate). |
+
+## Settings: staged vs immediate
+
+Settings uses an explicit **Save / Cancel** footer for settings edits. The content of the dialog is a draft: nothing is written to `QSettings` (`Consiglio.ini`), Hermes config or the config-history repository until **Save**.
+
+**Staged — applied by Save, discarded by Cancel/Esc/X**
+
+- **Appearance:** theme (System/Light/Dark), interface size, conversation/reasoning/tool text sizes, **Restore Defaults**, and the **Check spelling** toggle. Theme, interface scale and text sizes preview live while editing; Cancel/Esc/X restores the previously applied appearance and writes nothing. **Restore Defaults** stages 100% size and 16/15/13 px text defaults; it does not change the theme and only persists on Save.
+- **Hermes Agent:** the executable override and **Reconnect automatically**. Changing the override only takes effect after Save and the next agent restart; **Detect Hermes again…** is an immediate action with its own setup dialog.
+- **Connection:** the active host and host profile edits (Add Host…, Remove, destination, SSH options, launcher). **Test** is a read-only immediate SSH probe of the typed destination; it never saves. Host profile edits and active-host changes are persisted together on Save, with no extra config-history commits.
+- **Dirty state:** Save is disabled when there are no changes. The footer shows “No unsaved changes” / “● Unsaved changes”. Cancel, Esc and closing the window with the X button all ask for confirmation when dirty (buttons **Cancel** / **Discard Changes**, default Cancel); **Discard Changes** reverts staged controls and live previews and writes nothing.
+- **Save:** one backup gate (`ConfigHistory::settingsAboutToChange`) covers all changed keys, writes the changed settings, and records **one** grouped config-history commit (for example `Consiglio settings saved: appearance/theme -> dark, fonts/chat -> 21, hosts profiles/active -> host01`). If the backup is blocked, the save is refused, live previews and controls revert to the persisted state, and nothing is written. Saved values survive dialog reopen and app restart.
+
+**Immediate actions — not queued by Save (they keep their own confirm flows)**
+
+- **Session:** Hermes session config options (model, reasoning, approvals, modes) apply immediately to the running session over ACP; they are session state, not persisted settings.
+- **Hermes Agent actions:** Restart Agent, Check for Updates, Update Hermes… (confirm + backup first), Run Doctor, Status, Configure Provider… / Choose Default Model… / Setup Wizard… (backup + terminal), Detect Hermes again….
+- **Model Provider:** Detect/Check/Recent servers/Check Current are immediate probes; **Use This Model** runs immediately after its current/new-value confirmation and Hermes config backup (remembered endpoints persist as checked/applied). It is not staged by the dialog's Save.
+- **Configuration:** Refresh / Open config.yaml / Backups… (restore has its own confirm) and **Set** (`hermes config set`, shown with current→new value and confirmation, config backed up first) execute immediately.
+- **Config Versions:** Refresh, Snapshot, Open Folder and **Restore…** execute immediately; Restore names the commit/date/files, defaults to Cancel and snapshots the current state first so it can be undone. Automatic snapshot-on-startup and backup-before-write remain in force; secrets (`.env`, `auth.json`, sessions, `state.db`, etc.) stay excluded from history.
+- **Local Model:** Install Model…, Start, Stop, Use with Hermes (probe + confirm) and Remove (confirm) act on the local server immediately.
+
+`--sandbox` isolates all of this: QSettings, the config-history repository and remembered endpoints live under the sandbox config directory and Hermes config under the sandbox `HERMES_HOME`.
 
 ## Start Here
 

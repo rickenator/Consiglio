@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "spellcheck.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QLocale>
@@ -3571,6 +3572,16 @@ SettingsDialog *MainWindow::openSettings(const QString &page) {
         connect(dlg, &SettingsDialog::connectionChanged, this, [this]() {
             if (m_conn == Conn::Failed || !m_client->isConnected()) connectToHermes();
             else showToast(tr("The connection setting is used the next time the agent restarts."), 6000);
+        });
+        connect(dlg, &SettingsDialog::spellCheckChanged, this, [this](bool on) {
+            for (const auto &tab : qAsConst(m_tabs)) {
+                if (!tab || !tab->chat) continue;
+                if (SpellChecker *checker = tab->chat->spellChecker()) checker->applyEnabled(on);
+                if (SpellHighlighter *highlighter = tab->chat->spellHighlighter()) {
+                    highlighter->setEnabled(on);
+                    highlighter->refresh();
+                }
+            }
         });
         connect(dlg, &SettingsDialog::providerChanged, this, &MainWindow::providerApplied);
         connect(dlg, &SettingsDialog::configRestored, this, &MainWindow::configRestored);

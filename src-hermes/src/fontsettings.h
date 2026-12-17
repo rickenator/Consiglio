@@ -27,6 +27,10 @@ public:
     // Restore the defaults (16 / 15 / 13). Returns false when blocked.
     bool resetToDefaults();
 
+    // Update the live sizes without persisting or recording config history.
+    // Used for Settings live previews and by the dialog's batch Save.
+    void applyValues(int chat, int thinking, int tool);
+
 signals:
     void changed();
 

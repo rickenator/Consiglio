@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 #include <QIcon>
+#include <QSettings>
 
 #include "appsandbox.h"
 #include "confighistory.h"
@@ -29,6 +30,10 @@ int main(int argc, char *argv[]) {
     app.setOrganizationName(QStringLiteral("Aniviza"));
     app.setApplicationVersion(QStringLiteral(CONSIGLIO_HERMES_VERSION));
     app.setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
+    // Keep Consiglio's settings in an explicit INI file on every platform:
+    // ConfigHistory versions that file, and native backends (macOS plist,
+    // Windows registry) do not expose a synchronously writable settings file.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
 
     QString sandboxDir;
     QStringList remaining;

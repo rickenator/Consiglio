@@ -40,6 +40,12 @@ public:
     static bool updateProfile(const HostProfile &profile);
     static bool removeProfile(const QString &id);
 
+    // Generate an id for a new profile without writing anything.
+    static QString newProfileId();
+    // Write a profile list and active id to QSettings only (no ConfigHistory
+    // commit); the Settings dialog uses this inside its batch save.
+    static void writeSettings(const QList<HostProfile> &profiles, const QString &activeId);
+
     // Settings written by the single-connection version (#80): one enabled
     // remote becomes one profile, and is made active. Idempotent.
     static void migrateLegacy();
