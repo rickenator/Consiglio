@@ -177,10 +177,39 @@ private slots:
         QCOMPARE(LocalProvider::normalizeBaseUrl("http://h:8080/v1/models"), QStringLiteral("http://h:8080/v1"));
         QCOMPARE(LocalProvider::normalizeBaseUrl("http://h:8080/v1/chat/completions"), QStringLiteral("http://h:8080/v1"));
         QCOMPARE(LocalProvider::normalizeBaseUrl("https://box.lan/api"), QStringLiteral("https://box.lan/api"));
+        // #178: a custom host:port (lefty's DeepSeek endpoint) works without a scheme.
+        QCOMPARE(LocalProvider::normalizeBaseUrl("192.168.1.249:8888"), QStringLiteral("http://192.168.1.249:8888/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl("lefty:8888"), QStringLiteral("http://lefty:8888/v1"));
+        QCOMPARE(LocalProvider::normalizeBaseUrl("lefty:8888/v1/models"), QStringLiteral("http://lefty:8888/v1"));
         QString err;
         QVERIFY(LocalProvider::normalizeBaseUrl("ftp://x", &err).isEmpty());
         QVERIFY(!err.isEmpty());
         QVERIFY(LocalProvider::normalizeBaseUrl("", &err).isEmpty());
+    }
+
+    void candidatePortsIncludeLeftyEndpoint() {
+        const QList<quint16> ports = LocalProvider::candidatePorts();
+        QVERIFY(ports.contains(8888));
+        QVERIFY(ports.contains(11434));
+        QVERIFY(ports.contains(1234));
+        QVERIFY(ports.size() <= 10);   // still a bounded sweep
+    }
+
+    void remembersEndpointsInSettings() {
+        QVERIFY(LocalProvider::rememberedEndpoints().isEmpty());
+        LocalProvider::rememberEndpoint(QStringLiteral("http://192.168.1.249:8888/v1/models"));
+        LocalProvider::rememberEndpoint(QStringLiteral("lefty:8888"));
+        LocalProvider::rememberEndpoint(QStringLiteral("http://127.0.0.1:1234/v1"));
+        const QStringList got = LocalProvider::rememberedEndpoints();
+        QCOMPARE(got.size(), 3);
+        QCOMPARE(got.first(), QStringLiteral("http://127.0.0.1:1234/v1"));
+        QVERIFY(got.contains(QStringLiteral("http://192.168.1.249:8888/v1")));
+        QVERIFY(got.contains(QStringLiteral("http://lefty:8888/v1")));
+        // Re-remembering normalizes/dedupes and moves the entry to the front.
+        LocalProvider::rememberEndpoint(QStringLiteral("lefty:8888/v1"));
+        const QStringList again = LocalProvider::rememberedEndpoints();
+        QCOMPARE(again.size(), 3);
+        QCOMPARE(again.first(), QStringLiteral("http://lefty:8888/v1"));
     }
 
     // Rick's case: a vLLM on another machine (not localhost), /v1/models in
@@ -577,6 +606,115 @@ private slots:
         QCOMPARE(got.size(), 1);
         QVERIFY(got.first().ok());
         QVERIFY(got.first().models.contains("qwen-test"));
+    }
+
+    // #178: the candidate port list includes 8888, and a server listening
+    // there is found by a sweep over candidatePorts().
+    void probeHostsFindsServerOnPort8888() {
+        FakeOpenAi server(8888);
+        if (!server.listening()) QSKIP("port 8888 is busy on this machine");
+        QList<LocalProvider::ProbeResult> got;
+        bool done = false;
+        LocalProvider::probeHosts(QStringList{QStringLiteral("127.0.0.1")}, LocalProvider::candidatePorts(),
+                                  this, [&](const QList<LocalProvider::ProbeResult> &r) { got = r; done = true; },
+                                  500);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 12000);
+        bool found = false;
+        for (const auto &r : got) {
+            if (r.baseUrl.endsWith(QStringLiteral(":8888/v1")) && r.ok()
+                && r.models.contains(QStringLiteral("qwen-test")))
+                found = true;
+        }
+        QVERIFY2(found, "port 8888 server was not discovered by candidatePorts() sweep");
+    }
+
+    // #178: the endpoint Hermes already uses is shown, remembered and can be
+    // checked/selected even when the automatic scan never found it.
+    void panelShowsCurrentAndRememberedEndpointAndChecksIt() {
+        FakeOpenAi server;
+        write(cfg(), QStringLiteral("model.provider: custom\nmodel.base_url: %1\nmodel.default: qwen-test\n")
+                        .arg(server.base()).toUtf8());
+        LocalProviderPanel panel;
+        panel.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(server.base()), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.rememberedUrls().contains(server.base()), 10000);
+        auto *combo = panel.findChild<QComboBox *>(QStringLiteral("providerRemembered"));
+        QVERIFY(combo);
+        QCOMPARE(combo->count(), panel.rememberedCount());
+        int comboIdx = -1;
+        for (int i = 0; i < combo->count(); ++i) {
+            if (combo->itemData(i).toString() == server.base()) comboIdx = i;
+        }
+        QVERIFY(comboIdx >= 0);
+        QVERIFY2(combo->itemText(comboIdx).contains("Hermes now uses"), qPrintable(combo->itemText(comboIdx)));
+
+        auto *checkCurrent = panel.findChild<QPushButton *>(QStringLiteral("providerCheckCurrent"));
+        QVERIFY(checkCurrent && !checkCurrent->isHidden());
+        panel.setUrl(QStringLiteral("http://127.0.0.1:1/v1"));
+        checkCurrent->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy() && panel.models().contains(QStringLiteral("qwen-test")), 10000);
+        QCOMPARE(panel.url(), server.base());
+        QVERIFY2(panel.statusText().contains("answered with"), qPrintable(panel.statusText()));
+
+        // Selecting a remembered entry from the combo does the same check.
+        panel.setUrl(QStringLiteral("http://127.0.0.1:2/v1"));
+        const int idx = panel.rememberedUrls().indexOf(server.base());
+        QVERIFY(idx >= 0);
+        panel.chooseRemembered(idx);
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy() && panel.models().contains(QStringLiteral("qwen-test")), 10000);
+        QCOMPARE(panel.url(), server.base());
+
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        QSignalSpy applied(&panel, &LocalProviderPanel::applied);
+        panel.apply();
+        QTRY_COMPARE_WITH_TIMEOUT(applied.count(), 1, 15000);
+        HermesConfig::setConfirmHandler({});
+        QCOMPARE(applied.first().at(1).toString(), server.base());
+        QVERIFY(bytes(cfg()).contains("model.base_url: " + server.base().toUtf8()));
+    }
+
+    // #178: Detect shows immediate busy/progress feedback and always re-enables.
+    void panelShowsBusyStateDuringDetectAndReenablesButton() {
+        LocalProviderPanel panel;
+        auto *detect = panel.findChild<QPushButton *>(QStringLiteral("providerDetect"));
+        auto *busy = panel.findChild<QLabel *>(QStringLiteral("providerBusyIndicator"));
+        QVERIFY(detect && busy);
+        panel.detect();
+        QVERIFY(panel.busy());
+        QVERIFY(!detect->isEnabled());
+        QVERIFY(!busy->isHidden());
+        QVERIFY2(busy->text().contains("Scanning"), qPrintable(busy->text()));
+        QVERIFY2(panel.statusText().contains("Scanning"), qPrintable(panel.statusText()));
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 15000);
+        QVERIFY(detect->isEnabled());
+        QVERIFY(busy->isHidden());
+        QVERIFY(!panel.statusText().isEmpty());
+    }
+
+    // #178: detectAll streams partial results (loopback first) before done.
+    void detectAllStreamsProgressBeforeDone() {
+        FakeOpenAi server(1234);   // LM Studio's usual port
+        if (!server.listening()) QSKIP("port 1234 is busy on this machine");
+        bool done = false;
+        bool progressSawLoopbackBeforeDone = false;
+        QList<LocalProvider::ProbeResult> finalResults;
+        LocalProvider::detectAll(this,
+            [&](const QList<LocalProvider::ProbeResult> &results) { finalResults = results; done = true; },
+            2500, 500,
+            [&](const QList<LocalProvider::ProbeResult> &found) {
+                if (done) return;
+                for (const auto &r : found) {
+                    if (r.baseUrl == server.base() && r.ok()
+                        && r.models.contains(QStringLiteral("qwen-test")))
+                        progressSawLoopbackBeforeDone = true;
+                }
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QVERIFY2(progressSawLoopbackBeforeDone, "progress callback did not surface the loopback server before done");
+        bool inFinal = false;
+        for (const auto &r : finalResults)
+            if (r.baseUrl == server.base() && r.ok()) inFinal = true;
+        QVERIFY(inFinal);
     }
 
     // Rick's Ollama box: /v1/models lists every installed model, but only one
