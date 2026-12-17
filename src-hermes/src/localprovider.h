@@ -63,8 +63,33 @@ void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> do
 // Studio, llama.cpp, vLLM, TensorFold's 8888, and the usual 8081/8084 ports
 // on a LAN box). Kept short so a /24 sweep stays bounded.
 QList<quint16> candidatePorts();
-// IPv4 hosts on the subnets this computer is directly attached to, one /24
-// per interface at most, never this computer itself and never loopback.
+
+// One snapshot of a network interface's IPv4 address, so host-list building is
+// testable without depending on the machine's real interfaces.
+struct ScanInterface {
+    QString name;
+    QString address;
+    int prefixLength = 24;
+    bool up = true;
+    bool running = true;
+    bool loopback = false;
+    bool pointToPoint = false;
+};
+// Virtual / bridge / tunnel interface names that must not add their subnets to
+// the LAN sweep (Docker, podman, libvirt, CNI, Kubernetes, VPNs, VM NAT, …).
+bool isVirtualInterfaceName(const QString &name);
+// IPv4 hosts to scan for a set of interfaces: loopback first, then this
+// machine's own non-loopback IPv4s, then one /24 per real attached interface
+// (own addresses and loopback omitted from the subnet sweep). Virtual/bridge
+// interfaces are skipped; the result is bounded.
+QStringList lanHostsFor(const QList<ScanInterface> &interfaces, QStringList *ownAddresses = nullptr);
+// This machine's own non-loopback, non-link-local IPv4 addresses on real
+// (non-virtual) interfaces, plus loopback handled separately by callers.
+QStringList ownAddresses();
+
+// IPv4 hosts to scan: loopback (127.0.0.1), this machine's own interface
+// addresses, and the subnets this computer is directly attached to (one /24
+// per real interface, virtual/bridge interfaces excluded, bounded).
 QStringList lanHosts();
 // TCP-connect each host on each port, then GET /v1/models from whatever
 // answered. `done` gets the servers that answered as OpenAI-compatible (ok)

@@ -19,6 +19,7 @@
 #include <QHostAddress>
 #include <QNetworkInterface>
 #include <QTcpSocket>
+#include <QUrl>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -887,6 +888,197 @@ private slots:
         QCOMPARE(panel.selectedModel(), QStringLiteral("warm-model"));
         QVERIFY2(panel.statusText().contains(QStringLiteral("Loaded now: warm-model")), qPrintable(panel.statusText()));
         QVERIFY(panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"))->isHidden());
+    }
+
+    // #182: virtual/bridge/tunnel interfaces are not LAN sweeps; physical
+    // interfaces keep one /24 each and the machine's own IPs are scanned.
+    void lanHostFilterExcludesDockerAndVirtualBridges() {
+        using SI = LocalProvider::ScanInterface;
+        const QStringList virtuals = {
+            "docker0", "br-0123456789ab", "veth1234", "virbr0", "podman0", "cni0",
+            "flannel.1", "kube-ipvs0", "cali1234", "weave", "tun0", "tap0", "wg0",
+            "tailscale0", "utun0", "vmnet1", "vboxnet0", "lxcbr0", "lxdbr0", "zt0123",
+        };
+        for (const QString &n : virtuals)
+            QVERIFY2(LocalProvider::isVirtualInterfaceName(n), qPrintable(n));
+        for (const QString &n : QStringList{"eth0", "enp5s0", "wlan0", "wlp2s0", "br0", "bond0"})
+            QVERIFY2(!LocalProvider::isVirtualInterfaceName(n), qPrintable(n));
+
+        QList<SI> ifaces;
+        SI loopback; loopback.name = "lo"; loopback.address = "127.0.0.1"; loopback.loopback = true;
+        ifaces << loopback;
+        for (int i = 0; i < virtuals.size(); ++i) {
+            SI si; si.name = virtuals.at(i); si.address = QStringLiteral("172.%1.0.1").arg(16 + i);
+            si.prefixLength = 16;
+            ifaces << si;
+        }
+        SI eth; eth.name = "eth0"; eth.address = "192.168.1.50"; eth.prefixLength = 24;
+        SI wlan; wlan.name = "wlan0"; wlan.address = "10.0.0.20"; wlan.prefixLength = 24;
+        SI p2p; p2p.name = "wg0"; p2p.address = "10.99.0.1"; p2p.pointToPoint = true;
+        ifaces << eth << wlan << p2p;
+
+        QStringList own;
+        const QStringList hosts = LocalProvider::lanHostsFor(ifaces, &own);
+        QCOMPARE(own, QStringList({"192.168.1.50", "10.0.0.20"}));
+        QVERIFY(hosts.contains("127.0.0.1"));
+        QVERIFY(hosts.contains("192.168.1.50"));
+        QVERIFY(hosts.contains("10.0.0.20"));
+        QVERIFY(hosts.contains("192.168.1.1"));
+        QVERIFY(hosts.contains("10.0.0.1"));
+        QVERIFY2(!hosts.contains("172.17.0.1") && !hosts.contains("172.18.0.1"),
+                 "virtual bridge /16 subnets must not be swept");
+        // One /24 per real interface, own IPs once, cap respected.
+        QVERIFY(hosts.size() <= 1 + 2 + 254 * 2);
+        QCOMPARE(hosts.count("192.168.1.50"), 1);
+        QCOMPARE(hosts.first(), QStringLiteral("127.0.0.1"));
+    }
+
+    void lanHostsIncludesLoopbackAndOwnAddresses() {
+        const QStringList hosts = LocalProvider::lanHosts();
+        QVERIFY(hosts.contains(QStringLiteral("127.0.0.1")));
+        const QStringList own = LocalProvider::ownAddresses();
+        for (const QString &ip : own) {
+            QVERIFY2(hosts.contains(ip), qPrintable(ip));
+            QCOMPARE(hosts.count(ip), 1);
+        }
+        QCOMPARE(hosts.count(QStringLiteral("127.0.0.1")), 1);
+    }
+
+    // #182: a loopback server on a port not in the preset list (e.g. a random
+    // port passed as the candidate list) is found through the host sweep.
+    void localServerOnRandomPortInCandidateListIsFound() {
+        FakeOpenAi server(0, nullptr, QHostAddress::LocalHost);
+        if (!server.listening()) QSKIP("could not start fake server");
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 400;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{server.port()};
+        opts.lanCapMs = 4000;
+        bool done = false;
+        LocalProvider::DetectOutcome outcome;
+        LocalProvider::detectAllWithState(this,
+            [&](const LocalProvider::DetectOutcome &o) { outcome = o; done = true; }, opts);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 8000);
+        QVERIFY(outcome.lanComplete);
+        QCOMPARE(outcome.results.size(), 1);
+        QCOMPARE(outcome.results.first().baseUrl, server.base());
+        QVERIFY(outcome.results.first().models.contains("qwen-test"));
+    }
+
+    // #182: a local server on candidate port 8084 (godzilla's Qwen4 endpoint)
+    // is discovered through loopback with the real candidatePorts() list.
+    void localServerOnCandidatePort8084IsFoundOnLoopback() {
+        FakeOpenAi server(8084, nullptr, QHostAddress::LocalHost);
+        if (!server.listening()) QSKIP("port 8084 is busy on this machine");
+        server.mode = QStringLiteral("vllm");
+        server.models = QStringList{QStringLiteral("Qwen4-35B-A3B-ablate2way")};
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 400;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = LocalProvider::candidatePorts();
+        opts.lanCapMs = 6000;
+        bool done = false;
+        LocalProvider::DetectOutcome outcome;
+        LocalProvider::detectAllWithState(this,
+            [&](const LocalProvider::DetectOutcome &o) { outcome = o; done = true; }, opts);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QVERIFY(outcome.lanComplete);
+        bool found = false;
+        for (const auto &r : outcome.results)
+            if (r.baseUrl == QStringLiteral("http://127.0.0.1:8084/v1") && r.ok()
+                && r.models.contains("Qwen4-35B-A3B-ablate2way"))
+                found = true;
+        QVERIFY2(found, "loopback sweep did not find :8084 server");
+    }
+
+    // #182: the same server reached through 127.0.0.1 and the machine's own
+    // address is listed once (preferring loopback), in final and streamed lists.
+    void duplicateLocalAndOwnAddressResultsAreDeduped() {
+        QString own;
+        for (const QHostAddress &a : QNetworkInterface::allAddresses()) {
+            if (a.protocol() != QAbstractSocket::IPv4Protocol || a.isLoopback() || a.isLinkLocal()) continue;
+            const QString s = a.toString();
+            if (s.startsWith("127.")) continue;
+            if (LocalProvider::ownAddresses().contains(s)) { own = s; break; }
+        }
+        if (own.isEmpty()) QSKIP("no non-loopback IPv4 address on this machine");
+        FakeOpenAi server(0, nullptr, QHostAddress::AnyIPv4);
+        if (!server.listening()) QSKIP("could not start fake server");
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1"), own};
+        opts.lanPorts = QList<quint16>{server.port()};
+        opts.lanCapMs = 5000;
+        bool done = false;
+        LocalProvider::DetectOutcome outcome;
+        int maxProgressForModel = 0;
+        opts.progress = [&](const QList<LocalProvider::ProbeResult> &found) {
+            int n = 0;
+            for (const auto &r : found)
+                if (r.ok() && r.models.contains("qwen-test")) ++n;
+            maxProgressForModel = qMax(maxProgressForModel, n);
+        };
+        LocalProvider::detectAllWithState(this,
+            [&](const LocalProvider::DetectOutcome &o) { outcome = o; done = true; }, opts);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 8000);
+        QVERIFY(outcome.lanComplete);
+        int count = 0;
+        for (const auto &r : outcome.results)
+            if (r.ok() && r.models.contains("qwen-test")) ++count;
+        QCOMPARE(count, 1);
+        QCOMPARE(outcome.results.size(), 1);
+        QVERIFY2(server.paths.count("/v1/models") >= 2,
+                 "both loopback and own-IP probes should have reached the server");
+        QCOMPARE(QUrl(outcome.results.first().baseUrl).host(), QStringLiteral("127.0.0.1"));
+        QCOMPARE(maxProgressForModel, 1);
+    }
+
+    // #182: many virtual interfaces must not multiply the sweep; one physical
+    // interface gives one /24 and the sweep settles quickly.
+    void sweepWithManyVirtualInterfacesStaysBoundedAndFast() {
+        using SI = LocalProvider::ScanInterface;
+        QList<SI> ifaces;
+        SI loopback; loopback.name = "lo"; loopback.address = "127.0.0.1"; loopback.loopback = true;
+        ifaces << loopback;
+        for (int i = 0; i < 24; ++i) {
+            SI si;
+            si.name = QStringLiteral("docker%1").arg(i);
+            si.address = QStringLiteral("172.%1.0.1").arg(17 + (i % 12));
+            si.prefixLength = 16;
+            ifaces << si;
+            SI br;
+            br.name = QStringLiteral("br-%1").arg(QStringLiteral("%1").arg(i + 1, 12, 16, QLatin1Char('a')).left(12));
+            br.address = QStringLiteral("192.168.%1.1").arg(100 + i);
+            br.prefixLength = 24;
+            ifaces << br;
+        }
+        SI eth; eth.name = "eth0"; eth.address = "10.255.255.10"; eth.prefixLength = 24;
+        ifaces << eth;
+        const QStringList hosts = LocalProvider::lanHostsFor(ifaces);
+        QVERIFY2(hosts.size() <= 1 + 1 + 254, qPrintable(QStringLiteral("got %1 hosts").arg(hosts.size())));
+        QVERIFY(!hosts.contains("192.168.100.1"));
+        QVERIFY(!hosts.contains("172.17.0.1"));
+        QVERIFY(hosts.contains("10.255.255.1"));
+        // Sweep all returned hosts on one closed port: ~256 targets settle in
+        // roughly one timeout wave, not one wave per virtual interface.
+        QTcpServer closed;
+        closed.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = closed.serverPort();
+        closed.close();
+        QElapsedTimer timer;
+        timer.start();
+        bool done = false;
+        LocalProvider::probeHosts(hosts, QList<quint16>{port}, this,
+                                  [&](const QList<LocalProvider::ProbeResult> &) { done = true; }, 300);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 8000);
+        QVERIFY2(timer.elapsed() < 4000,
+                 qPrintable(QStringLiteral("bounded sweep took %1 ms").arg(timer.elapsed())));
     }
 
     // "If there isn't an environment the probe populates the models list
