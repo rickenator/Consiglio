@@ -22,6 +22,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QProcess>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
@@ -63,8 +64,9 @@ private:
         writeExecutable(tools + QStringLiteral("/sshfs"),
             QStringLiteral("#!/bin/sh\n"
                            "echo \"$@\" >> \"$FAKE_SSHFS_LOG\"\n"
-                           "# argv: -f -o opts destination:remotePath mountPoint\n"
-                           "printf '%s %s fuse.sshfs rw 0 0\\n' \"$4\" \"$5\" >> \"$FAKE_MOUNTS\"\n"));
+                           "# argv: -o opts destination:remotePath mountPoint (last two args)\n"
+                           "while [ $# -gt 2 ]; do shift; done\n"
+                           "printf '%s %s fuse.sshfs rw 0 0\\n' \"$1\" \"$2\" >> \"$FAKE_MOUNTS\"\n"));
         writeExecutable(tools + QStringLiteral("/fusermount3"),
             QStringLiteral("#!/bin/sh\n"
                            "echo \"$@\" >> \"$FAKE_SSHFS_LOG\"\n"
@@ -114,6 +116,7 @@ private slots:
         Locations::resetTestFiles();
         RemoteMount::setMountsFileForTests(QString());
         RemoteMount::setMountBaseForTests(QString());
+        RemoteMount::setMountTimeoutMsForTests(0);
         write(m_sshConfig, QString());
         write(m_fstab, QString());
         write(m_mounts, QString());
@@ -128,6 +131,7 @@ private slots:
         Locations::resetTestFiles();
         RemoteMount::setMountsFileForTests(QString());
         RemoteMount::setMountBaseForTests(QString());
+        RemoteMount::setMountTimeoutMsForTests(0);
         qputenv("PATH", m_oldPath.toUtf8());
     }
 
@@ -162,6 +166,29 @@ private slots:
         QCOMPARE(mounts.at(1).source, QStringLiteral("deploy@box:/srv/app"));
         QCOMPARE(mounts.at(1).target, QStringLiteral("/home/rick/fake space"));
         QCOMPARE(mounts.at(1).fstype, QStringLiteral("fuse.sshfs"));
+    }
+
+    // #173: /proc/mounts reports size 0 and QFile::atEnd() is true before the
+    // first read, so atEnd/size-guarded readLine loops saw zero rows. These
+    // tests hit the real procfs mount table and a synthetic zero-size FIFO.
+    void realProcMountsIsParsedDespiteZeroSize() {
+        QVERIFY(RemoteMount::isMounted(QStringLiteral("/"), QStringLiteral("/proc/mounts")));
+        RemoteMount::setMountsFileForTests(QString());
+        QVERIFY(RemoteMount::isMounted(QStringLiteral("/")));
+        QVERIFY(!RemoteMount::isMounted(QStringLiteral("/definitely-not-a-mount-point-xyz")));
+    }
+
+    void parsesSequentialZeroSizeMountTable() {
+        const QString fifo = m_dir->filePath(QStringLiteral("mounts.fifo"));
+        QFile::remove(fifo);
+        QCOMPARE(QProcess::execute(QStringLiteral("mkfifo"), {fifo}), 0);
+        QProcess writer;
+        writer.start(QStringLiteral("sh"), {QStringLiteral("-c"),
+            QStringLiteral("printf 'deploy@box:/srv/app /mnt/app fuse.sshfs rw 0 0\\n' > '%1'").arg(fifo)});
+        QVERIFY(writer.waitForStarted(3000));
+        QVERIFY(RemoteMount::isMounted(QStringLiteral("/mnt/app"), fifo));
+        QVERIFY(writer.waitForFinished(3000));
+        QFile::remove(fifo);
     }
 
     // ── Discovery + affinity ordering ────────────────────────────────────
@@ -311,6 +338,29 @@ private slots:
         QVERIFY(!RemoteMount::isMounted(pointB));
         QVERIFY(RemoteMount::ownedMountPoints().isEmpty());
         Q_UNUSED(argvBefore);
+    }
+
+    // #173: a hung/killed sshfs that already planted a mount entry must be
+    // unmounted so no stale "Transport endpoint is not connected" mount stays.
+    void hungMountFailureCleansStaleEntry() {
+        setUpFakeTools();
+        const QString tools = m_dir->filePath(QStringLiteral("bin"));
+        writeExecutable(tools + QStringLiteral("/sshfs"),
+            QStringLiteral("#!/bin/sh\n"
+                           "echo \"$@\" >> \"$FAKE_SSHFS_LOG\"\n"
+                           "while [ $# -gt 2 ]; do shift; done\n"
+                           "printf '%s %s fuse.sshfs rw 0 0\\n' \"$1\" \"$2\" >> \"$FAKE_MOUNTS\"\n"
+                           "exec sleep 30\n"));
+        RemoteMount::setMountTimeoutMsForTests(400);
+        const QString dest = QStringLiteral("deploy@box");
+        const MountResult r = RemoteMount::mount(dest, {}, QStringLiteral("/srv/app"));
+        QVERIFY(!r.ok);
+        QVERIFY(!r.error.isEmpty());
+        const QString point = RemoteMount::mountPointFor(dest, QStringLiteral("/srv/app"));
+        QVERIFY(!RemoteMount::isMounted(point));
+        QVERIFY(!RemoteMount::ownedMountPoints().contains(point));
+        QVERIFY(!read(m_mounts).contains(point));
+        RemoteMount::setMountTimeoutMsForTests(0);
     }
 
     void missingSshfsIsReportedClearly() {

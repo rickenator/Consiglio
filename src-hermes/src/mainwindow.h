@@ -243,6 +243,7 @@ private:
     bool isActiveTab(const Tab *tab) const;
     std::shared_ptr<Tab> createTab(const QString &dir);
     void startTabClient(const std::shared_ptr<Tab> &tab);
+    void resetTabsForHostSwitch();
     void wireTab(const std::shared_ptr<Tab> &tab);
     void wireChat(const std::shared_ptr<Tab> &tab);
     void wireClient(const std::shared_ptr<Tab> &tab);

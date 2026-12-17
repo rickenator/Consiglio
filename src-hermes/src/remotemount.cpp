@@ -11,6 +11,7 @@
 namespace {
 QString g_mountsFile;   // "" = /proc/mounts
 QString g_mountBase;    // "" = <AppDataLocation>/mounts
+int g_mountTimeoutMs = 15000;
 
 QString decodeMountPath(const QString &escaped) {
     // /proc/mounts escapes space, tab, newline and backslash as \040 etc.
@@ -47,8 +48,13 @@ QList<MountRow> readMountRows(const QString &file) {
     QList<MountRow> rows;
     QFile f(file);
     if (!f.open(QIODevice::ReadOnly)) return rows;
-    while (!f.atEnd()) {
-        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+    // /proc/mounts reports st_size == 0 and Qt's atEnd() is already true before
+    // the first read on such procfs files, so size/atEnd guarded readLine loops
+    // see zero rows. readAll() reads until EOF regardless of the reported size;
+    // split the bytes into lines ourselves (also works on pipes/FIFOs).
+    const QByteArray data = f.readAll();
+    for (const QByteArray &raw : data.split('\n')) {
+        const QString line = QString::fromUtf8(raw).trimmed();
         if (line.isEmpty()) continue;
         const QStringList fields = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
         if (fields.size() < 3) continue;
@@ -61,13 +67,17 @@ QList<MountRow> readMountRows(const QString &file) {
 QStringList RemoteMount::sshfsArgv(const QString &destination, const QStringList &sshOptions,
                                    const QString &remotePath, const QString &mountPoint) {
     QStringList opts{QStringLiteral("BatchMode=yes"),
+                     QStringLiteral("ConnectTimeout=10"),
                      QStringLiteral("reconnect"),
                      QStringLiteral("ServerAliveInterval=15"),
                      QStringLiteral("ServerAliveCountMax=3"),
                      QStringLiteral("StrictHostKeyChecking=accept-new"),
                      QStringLiteral("follow_symlinks")};
     opts += sshOptions;
-    QStringList argv{QStringLiteral("-f"), QStringLiteral("-o"), opts.join(QLatin1Char(','))};
+    // No -f: sshfs daemonizes after a successful mount and the launcher exits,
+    // so we verify the mount table without owning/killing a foreground FUSE
+    // daemon (killing that leaves a "Transport endpoint is not connected" mount).
+    QStringList argv{QStringLiteral("-o"), opts.join(QLatin1Char(','))};
     argv << QStringLiteral("%1:%2").arg(destination, cleanRemote(remotePath))
          << mountPoint;
     return argv;
@@ -156,30 +166,36 @@ MountResult RemoteMount::mount(const QString &destination, const QStringList &ss
         result.error = QObject::tr("Couldn't start sshfs: %1").arg(p.errorString());
         return result;
     }
-    // sshfs stays in the foreground with -f; it is ready once the mount exists.
-    auto verify = [&]() {
-        if (!isMounted(point)) return false;
+    const int timeoutMs = g_mountTimeoutMs > 0 ? g_mountTimeoutMs : 15000;
+    if (!p.waitForFinished(timeoutMs)) {
+        p.kill();
+        p.waitForFinished(1000);
+        const QString out = QString::fromUtf8(p.readAll()).trimmed();
+        // A killed/hung sshfs may have established the FUSE mount before it had
+        // to go away. Unmount it so no stale transport-endpoint mount remains.
+        if (isMounted(point)) {
+            QString ignored;
+            unmount(point, &ignored);
+        }
+        result.error = out.isEmpty()
+                           ? QObject::tr("sshfs timed out after %1 s and %2 is not usable as a remote workspace.")
+                                 .arg(timeoutMs / 1000.0, 0, 'f', 1)
+                                 .arg(point)
+                           : out;
+        return result;
+    }
+    const QString out = QString::fromUtf8(p.readAll()).trimmed();
+    if (isMountedFor(destination, remotePath)) {
         result.ok = true;
         result.localPath = point;
-        return true;
-    };
-    for (int i = 0; i < 40; ++i) {
-        if (verify()) {
-            p.kill();   // detached mount survives; we only wanted it established
-            p.waitForFinished(1000);
-            return result;
-        }
-        if (p.waitForFinished(500)) {
-            // The child may have mounted and exited between the check above
-            // and waitForFinished; check once more before treating it as failed.
-            if (verify()) return result;
-            break;   // exited without mounting: failed
-        }
-        QThread::msleep(500);
+        return result;
     }
-    p.kill();
-    p.waitForFinished(1000);
-    const QString out = QString::fromUtf8(p.readAll()).trimmed();
+    // Failed, or sshfs exited "successfully" without mounting. Never leave a
+    // stale/wrong FUSE entry behind at our mount point (e.g. a hung sshfs).
+    if (isMounted(point)) {
+        QString ignored;
+        unmount(point, &ignored);
+    }
     result.error = out.isEmpty()
                        ? QObject::tr("sshfs reported no error but %1 is not a mount. The pane will not show a "
                                      "plain folder as if it were the remote workspace.").arg(point)
@@ -197,12 +213,19 @@ bool RemoteMount::unmount(const QString &mountPoint, QString *error) {
         if (error) *error = QObject::tr("fusermount isn't available to unmount %1.").arg(mountPoint);
         return false;
     }
-    QProcess p;
-    p.start(tool, {QStringLiteral("-u"), mountPoint});
-    if (!p.waitForFinished(10000) || p.exitCode() != 0) {
-        p.start(tool, {QStringLiteral("-uz"), mountPoint});   // lazy fallback
-        p.waitForFinished(10000);
+    const auto run = [&](const QString &flag) {
+        QProcess p;
+        p.start(tool, {flag, mountPoint});
+        return p.waitForFinished(10000) && p.exitCode() == 0;
+    };
+    run(QStringLiteral("-u"));
+    if (isMounted(mountPoint)) {
+        // A dead/half-dead FUSE daemon (transport endpoint not connected) often
+        // rejects a normal unmount; lazy unmount removes the mount entry anyway.
+        run(QStringLiteral("-uz"));
     }
+    // The mount table can update just after fusermount exits; poll briefly.
+    for (int i = 0; i < 20 && isMounted(mountPoint); ++i) QThread::msleep(100);
     if (isMounted(mountPoint)) {
         if (error) *error = QObject::tr("%1 is still mounted.").arg(mountPoint);
         return false;
@@ -247,4 +270,5 @@ bool RemoteMount::cleanupOwned(QString *error) {
 
 void RemoteMount::setMountsFileForTests(const QString &path) { g_mountsFile = path; }
 void RemoteMount::setMountBaseForTests(const QString &path) { g_mountBase = path; }
+void RemoteMount::setMountTimeoutMsForTests(int ms) { g_mountTimeoutMs = ms; }
 QString RemoteMount::mountsFileForTests() { return g_mountsFile; }

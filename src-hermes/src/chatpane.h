@@ -222,13 +222,11 @@ signals:
     // Emitted when the user types "/" as the FIRST character of an empty
     // composer — opens the command palette.
     void slashCommandRequested();
-    // Emitted when the user types "/" at any NON-first position — opens the
-    // file-system picker (Hermes CLI behavior). Carries the cursor column where
-    // the "/" was typed so the owner can insert the chosen path there. `relative`
-    // is true when the user typed "./" (a preceding dot) — meaning "current
-    // directory": the picker roots at cwd and the chosen path is inserted as
-    // "./rel". A bare "/" roots at the filesystem root and inserts an absolute
-    // path.
+    // Reserved for an explicit file-system picker trigger: carries the cursor
+    // column and whether the path is relative to cwd ("./"). MainWindow wires
+    // this to the remote-aware FilePicker; no composer gesture emits it yet
+    // because a slash inside prose deliberately stays plain text (#117), so
+    // Phase 1 leaves the trigger for a later explicit action (e.g. a menu item).
     void filePathRequested(int column, bool relative);
     void stopRequested();
     void quickActionTriggered(const QString &id);

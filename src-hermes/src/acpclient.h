@@ -132,6 +132,12 @@ public:
 
     // Kill the process entirely (app exit).
     void shutdown();
+    // True while the underlying transport process is alive (even if the
+    // handshake never completed).
+    bool isTransportRunning() const;
+    // Stop a still-running transport before relaunching on the same host,
+    // keeping the session to reopen (like restartAgent) instead of clearing it.
+    void prepareRelaunch();
 
     // Where the agent runs. Default: a local `hermes acp` process. setRemote()
     // points the same protocol at `ssh [-o …] <destination> -- <executable> acp`;

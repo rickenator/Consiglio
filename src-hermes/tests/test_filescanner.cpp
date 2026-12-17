@@ -178,6 +178,8 @@ private slots:
         QVERIFY(joined.contains(QStringLiteral("reconnect")));
         QVERIFY(joined.contains(QStringLiteral("ConnectTimeout=10")));
         QVERIFY(joined.contains(QStringLiteral("deploy@box:/srv/app")));
+        // Daemonized (no -f): killing a foreground FUSE child leaves a stale mount.
+        QVERIFY(!argv.contains(QStringLiteral("-f")));
         QCOMPARE(argv.last(), point);
         // Default remote path is the remote home, not the local one.
         QVERIFY(RemoteMount::sshfsArgv(QStringLiteral("h"), {}, QString(), point).join(' ')

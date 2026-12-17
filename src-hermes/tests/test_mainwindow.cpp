@@ -8,6 +8,8 @@
 #include "hermescli.h"
 #include "hermessetup.h"
 #include "hermessetupdialog.h"
+#include "hostmanager.h"
+#include "workspacepicker.h"
 #include "commanddialog.h"
 #include "commandui.h"
 #include "settingsdialog.h"
@@ -69,6 +71,13 @@ private:
         f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=0.23.3 FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_LOG='%1' %2\n"
                                "exec python3 '%3' \"$@\"\n")
                     .arg(m_log, extraEnv, QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+    void writeExecutable(const QString &path, const QString &contents) {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(contents.toUtf8());
         f.close();
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
     }
@@ -3881,6 +3890,126 @@ private slots:
         QVERIFY(waitTabReady(w2.data(), fresh));
         QCOMPARE(logged(QStringLiteral("initialize")).size(), 4);
         QVERIFY(!w2->tabRestoring(fresh));
+    }
+
+    // #174: a remote profile made active in Settings without reconnecting,
+    // then "Switch Hermes connection to This machine": the live local client
+    // must be reused, never launched over (which used to fail with
+    // "Couldn't start Hermes.").
+    void switchToLocalWithLiveLocalConnectionStaysReady() {
+        struct Reset { ~Reset() { HostManager::clearAll(); } } reset;
+        HostManager::clearAll();
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        const QString remoteId = HostManager::addProfile(QStringLiteral("deploy@box"), QStringLiteral("box"));
+        QVERIFY(!remoteId.isEmpty());
+        QVERIFY(HostManager::setActiveId(remoteId));
+        // The picker's switch action sets active back to local and reconnects.
+        QVERIFY(HostManager::setActiveId(QLatin1String(HostManager::localId())));
+        w->connectToHermes();
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+        QVERIFY(w->client()->isConnected());
+        QVERIFY(w->client()->isReady());
+        QVERIFY(!w->client()->isRemote());
+        QVERIFY(!chatText(w.data()).contains(QStringLiteral("Couldn't start Hermes")));
+        QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes isn't running"));
+    }
+
+    void workspacePickerSwitchToLocalClosesAndStaysReady() {
+        struct Reset { ~Reset() { HostManager::clearAll(); } } reset;
+        HostManager::clearAll();
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        const QString remoteId = HostManager::addProfile(QStringLiteral("deploy@box"), QStringLiteral("box"));
+        QVERIFY(!remoteId.isEmpty());
+        QVERIFY(HostManager::setActiveId(remoteId));
+        const QString work = m_dir.filePath(QStringLiteral("switch-local-work"));
+        QVERIFY(QDir().mkpath(work));
+
+        bool clicked = false;
+        QTimer driver;
+        driver.setInterval(50);
+        QObject::connect(&driver, &QTimer::timeout, &driver, [&]() {
+            for (QWidget *top : QApplication::topLevelWidgets()) {
+                auto *picker = qobject_cast<WorkspacePicker *>(top);
+                if (!picker || !picker->isVisible()) continue;
+                picker->selectLocationById(QStringLiteral("place:Home"));
+                if (!picker->goToPath(work)) return;
+                picker->chooseCurrent();   // incompatible: offers the switch action
+                if (!picker->isVisible() || !picker->switchButton()->isVisible()) return;
+                picker->switchButton()->click();
+                clicked = true;
+                driver.stop();
+                return;
+            }
+        });
+        driver.start();
+        w->openWorkspacePicker();
+        driver.stop();
+        QVERIFY(clicked);
+        QCOMPARE(HostManager::activeId(), QString::fromLatin1(HostManager::localId()));
+        QCOMPARE(QSettings().value(QStringLiteral("session/workspace")).toString(), work);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+        QVERIFY(w->client()->isConnected() && w->client()->isReady());
+        QVERIFY(!w->client()->isRemote());
+        QVERIFY(!chatText(w.data()).contains(QStringLiteral("Couldn't start Hermes")));
+        QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes isn't running"));
+        QVERIFY(!w->findChild<WorkspacePicker *>());
+    }
+
+    // #174: a real remote transport (fake `ssh` running the scripted ACP agent)
+    // is stopped and cleared when switching back to this machine, and the local
+    // agent launches cleanly to Ready.
+    void remoteConnectionSwitchToLocalRestartsCleanly() {
+        const QByteArray oldPath = qgetenv("PATH");
+        const QString sshLog = m_dir.filePath(QStringLiteral("fake-ssh.log"));
+        const QString bin = m_dir.filePath(QStringLiteral("fakessh-bin"));
+        QVERIFY(QDir().mkpath(bin));
+        writeExecutable(bin + QStringLiteral("/ssh"),
+            QStringLiteral("#!/bin/sh\n"
+                           "echo \"$@\" >> '%1'\n"
+                           "while [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n"
+                           "[ $# -gt 0 ] && shift\n"
+                           "dest=\"$1\"; [ $# -gt 0 ] && shift\n"
+                           "last=\"\"; for a in \"$@\"; do last=\"$a\"; done\n"
+                           "if [ \"$last\" = \"acp\" ]; then\n"
+                           "  exe=\"$1\"; shift\n"
+                           "  exec \"$exe\" \"$@\"\n"
+                           "fi\n"
+                           "printf 'PATH=%s\\nVER=0.23.3\\n' '%2'\n").arg(sshLog, m_wrapper));
+        struct Reset {
+            QByteArray path;
+            ~Reset() { qputenv("PATH", path); HostManager::clearAll(); }
+        } reset{oldPath};
+        HostManager::clearAll();
+        qputenv("PATH", (bin + QLatin1Char(':') + QString::fromLocal8Bit(oldPath)).toUtf8());
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 10000);
+        const QString remoteId = HostManager::addProfile(QStringLiteral("deploy@box"), QStringLiteral("box"));
+        QVERIFY(!remoteId.isEmpty());
+        QVERIFY(HostManager::setActiveId(remoteId));
+        w->connectToHermes();
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isRemote(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isConnected() && w->client()->isReady(), 15000);
+        QCOMPARE(w->client()->remoteHost(), QStringLiteral("deploy@box"));
+        QString logText;
+        {
+            QFile f(sshLog);
+            if (f.open(QIODevice::ReadOnly)) logText = QString::fromUtf8(f.readAll());
+        }
+        QVERIFY2(logText.contains(QStringLiteral("deploy@box")), qPrintable(logText));
+
+        QVERIFY(HostManager::setActiveId(QLatin1String(HostManager::localId())));
+        w->connectToHermes();
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isRemote(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isConnected() && w->client()->isReady(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(w->stateText().startsWith(QStringLiteral("Ready")), 5000);
+        QVERIFY(w->client()->remoteHost().isEmpty());
+        QVERIFY(!chatText(w.data()).contains(QStringLiteral("Couldn't start Hermes")));
+        QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes isn't running"));
     }
 };
 

@@ -409,23 +409,42 @@ QString MainWindow::currentLocalExecutable() const {
 
 void MainWindow::connectToHermes() {
     if (!m_client) return;
-    m_conn = Conn::Connecting;
-    m_connError.clear();
-    updateUiState();
 
     // A remote Hermes is found the same way the local one is: by asking, every
     // time. The lookup runs asynchronously so an unreachable host is an error
     // banner, not a frozen window.
     HostProfile host = HostManager::active();
-    const bool hostSwitched = host.id != m_activeHostId;
-    if (hostSwitched) {
+    const bool firstConnect = m_activeHostId.isEmpty();
+    const bool hostSwitched = !firstConnect && host.id != m_activeHostId;
+
+    // The requested host is already the live local connection (e.g. a remote
+    // profile was made active in Settings but never connected, then the user
+    // picked "Switch Hermes connection to This machine"). Reuse the running
+    // transport/session instead of calling launch() over a live transport,
+    // which AcpClient refuses with "Couldn't start Hermes.".
+    if (!firstConnect && !hostSwitched && host.isLocal()
+        && !m_client->isRemote() && m_client->isConnected()) {
+        m_conn = Conn::Connected;
+        m_connError.clear();
+        if (m_rail) m_rail->setHost(host.displayName(), false);
+        updateUiState();
+        return;
+    }
+
+    m_conn = Conn::Connecting;
+    m_connError.clear();
+    updateUiState();
+
+    if (hostSwitched || firstConnect) {
         m_activeHostId = host.id;
-        // Host switch: unmount any sshfs workspace mounts we own and update the
-        // rail's clear host label.
+        // Host switch / startup: unmount any sshfs workspace mounts we own and
+        // update the rail's clear host label.
         if (m_files) m_files->releaseRemote();
         RemoteMount::cleanupOwned();
         if (m_rail) m_rail->setHost(host.displayName(), !host.isLocal());
     }
+    if (hostSwitched) resetTabsForHostSwitch();
+
     if (!host.isLocal()) {
         const QString dest = host.destination.trimmed();
         if (dest.isEmpty()) {
@@ -438,8 +457,10 @@ void MainWindow::connectToHermes() {
         updateUiState();
         const QStringList opts = QProcess::splitCommand(host.options);
         QPointer<AcpClient> target(m_client);
-        HermesRemote::probeAsync(this, dest, opts, [this, dest, opts, target](const RemoteProbe &probe) {
+        const QString hostId = host.id;
+        HermesRemote::probeAsync(this, dest, opts, [this, dest, opts, target, hostId](const RemoteProbe &probe) {
             if (!target) return;
+            if (HostManager::active().id != hostId) return;   // a newer switch won
             if (!probe.ok) {
                 if (target == m_client) {
                     m_conn = Conn::Failed;
@@ -451,11 +472,18 @@ void MainWindow::connectToHermes() {
             m_remoteDest = dest;
             m_remoteOpts = opts;
             m_remoteExe = probe.executable;
+            // Stop whatever the active client was running (old host/transient
+            // transport) before launching the remote agent over it, preserving
+            // the session to restore on same-host retries.
+            target->prepareRelaunch();
             target->setRemote(dest, opts, probe.executable);
             if (!target->launch()) {
                 if (target == m_client) {
                     m_conn = Conn::Failed;
                     if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes on %1.").arg(dest);
+                    if (auto tab = activeTabShared()) {
+                        if (tab->client == target) { tab->conn = Conn::Failed; tab->connError = m_connError; }
+                    }
                     updateUiState();
                 }
                 return;
@@ -472,14 +500,93 @@ void MainWindow::connectToHermes() {
     m_remoteDest.clear();
     m_remoteOpts.clear();
     m_remoteExe.clear();
-    m_client->clearRemote();
     const QString exe = currentLocalExecutable();
     m_launchExe = exe;
+    if (hostSwitched) {
+        // resetTabsForHostSwitch() stopped every tab and marked the active one
+        // to open a fresh session; startTabClient sets the local target and
+        // launches without colliding with an old transport.
+        if (auto tab = activeTabShared()) startTabClient(tab);
+        else {
+            m_client->clearRemote();
+            if (!m_client->launch(exe)) {
+                m_conn = Conn::Failed;
+                if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes.");
+                updateUiState();
+            }
+        }
+        return;
+    }
+    // Retry / first connect: never launch over a transport that is still alive
+    // (launch() refuses while one runs, and retry used to repeat that failure).
+    // prepareRelaunch() keeps an in-flight session so a same-host retry can
+    // restore it; a failed launch (no transport) is left untouched.
+    m_client->prepareRelaunch();
+    m_client->clearRemote();
     if (!m_client->launch(exe)) {
         m_conn = Conn::Failed;
         if (m_connError.isEmpty()) m_connError = tr("Couldn't start Hermes.");
         updateUiState();
     }
+}
+
+void MainWindow::resetTabsForHostSwitch() {
+    // Sessions are scoped to a host: tear down every tab's transport/session
+    // from the previous host before connecting to the new one. The active tab
+    // restarts immediately; the others become placeholders that spawn fresh on
+    // their next activation, so switching hosts never leaves stale clients.
+    if (m_busy) endTurnUi();
+    m_busy = false;
+    m_opening = false;
+    m_active = false;
+    m_sessionTitle.clear();
+    if (m_stallTimer) m_stallTimer->stop();
+    if (m_turnTimer) m_turnTimer->stop();
+    const QString workspace = cwd();
+    for (const auto &tab : qAsConst(m_tabs)) {
+        if (!tab || !tab->alive) continue;
+        if (tab->client) tab->client->shutdown();
+        tab->busy = false;
+        tab->opening = false;
+        tab->active = false;
+        tab->error = false;
+        tab->errorMessage.clear();
+        tab->noProvider = false;
+        tab->conn = Conn::Connecting;
+        tab->connError.clear();
+        tab->restoring = false;
+        tab->restoreId.clear();
+        tab->resumeTitle.clear();
+        tab->pendingTitle.clear();
+        tab->pendingPrompt.clear();
+        tab->pendingResumeId.clear();
+        tab->pendingOpen = 1;
+        tab->pendingCwd = tab->cwd.isEmpty() ? workspace : tab->cwd;
+    }
+    if (auto tab = activeTabShared()) {
+        tab->lazy = false;
+        tab->cwd = workspace;
+        tab->pendingCwd = workspace;
+        tab->pendingOpen = 1;
+        tab->title.clear();
+        if (tab->chat) {
+            tab->chat->cancelRestoreReplay();
+            tab->chat->clearConversation();
+            tab->chat->hideBanner();
+            tab->chat->setComposerEnabled(false, tr("Connecting to Hermes…"));
+        }
+        m_client = tab->client;
+        m_chat = tab->chat;
+        m_stack->setCurrentWidget(m_chat);
+    }
+    for (const auto &tab : qAsConst(m_tabs)) {
+        if (!tab || !tab->alive || isActiveTab(tab.get())) continue;
+        tab->lazy = true;
+        tab->pendingResumeId.clear();
+        if (tab->chat) tab->chat->setComposerEnabled(false, tr("Restoring saved session…"));
+    }
+    updateAllTabChromes();
+    updateUiState();
 }
 
 void MainWindow::setupUI() {

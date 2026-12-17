@@ -54,5 +54,6 @@ public:
     // Tests point these at fixtures / a temp dir.
     static void setMountsFileForTests(const QString &path);
     static void setMountBaseForTests(const QString &path);
+    static void setMountTimeoutMsForTests(int ms);
     static QString mountsFileForTests();
 };
