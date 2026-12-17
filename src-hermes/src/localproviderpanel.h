@@ -114,6 +114,7 @@ private:
     QComboBox *m_found = nullptr;
     QList<LocalProvider::ProbeResult> m_foundResults;
     bool m_foundUserChosen = false;
+    bool m_applyingFoundResult = false;   // avoids manual-preset reset while filling a found server
     QComboBox *m_model = nullptr;
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;

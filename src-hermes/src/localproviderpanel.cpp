@@ -308,6 +308,12 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
         }
         m_model->clear(); m_contexts.clear(); updateContextWarning();
         m_checkedUrl.clear();
+        if (!m_applyingFoundResult && m_found) {
+            m_found->blockSignals(true);
+            m_found->setCurrentIndex(-1);
+            m_found->blockSignals(false);
+            m_foundUserChosen = false;
+        }
         updateButtons();
     });
     connect(m_url, &QLineEdit::textEdited, this, [this]() {
@@ -623,6 +629,7 @@ QStringList LocalProviderPanel::resultNames(const QList<LocalProvider::ProbeResu
 }
 
 void LocalProviderPanel::applyFoundResult(const LocalProvider::ProbeResult &best) {
+    m_applyingFoundResult = true;
     const auto presets = LocalProvider::presets();
     int presetIdx = -1;
     for (int i = 0; i < presets.size(); ++i) {
@@ -645,6 +652,7 @@ void LocalProviderPanel::applyFoundResult(const LocalProvider::ProbeResult &best
     m_model->clear();
     m_model->addItems(best.orderedModels());
     updateContextWarning();
+    m_applyingFoundResult = false;
 }
 
 void LocalProviderPanel::detect() {
@@ -813,6 +821,22 @@ void LocalProviderPanel::refreshCurrent() {
                     self->rebuildRemembered();
                 }
                 self->m_checkCurrent->setVisible(!self->m_currentBaseUrl.isEmpty());
+                // If Detect finished before Hermes's current endpoint was read
+                // (the fresh-open race, #187), re-apply the default preference
+                // now that we know which found server Hermes is using. Never
+                // override an explicit user choice (found selector, typed URL,
+                // or preset click).
+                if (!self->m_currentBaseUrl.isEmpty() && self->m_found
+                    && !self->m_foundUserChosen && self->m_found->currentIndex() >= 0) {
+                    const int fi = self->foundIndexForUrl(self->m_currentBaseUrl);
+                    if (fi >= 0 && fi < self->m_foundResults.size()
+                        && self->m_foundResults.at(fi).ok()) {
+                        self->m_found->blockSignals(true);
+                        self->m_found->setCurrentIndex(fi);
+                        self->m_found->blockSignals(false);
+                        self->applyFoundResult(self->m_foundResults.at(fi));
+                    }
+                }
                 self->updateButtons();
             } else {
                 self->m_current->setText(tr("Hermes now uses: %1 (%2)").arg(model.wasSet ? model.oldValue : tr("(no model)"),

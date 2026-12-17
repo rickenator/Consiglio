@@ -1214,6 +1214,64 @@ private slots:
         QVERIFY2(panel.statusText().contains(QStringLiteral("no model loaded")), qPrintable(panel.statusText()));
     }
 
+    // #187: on a fresh Settings open the auto-Detect can finish before
+    // Hermes's current endpoint has been read. Once the read lands, the default
+    // found server must switch to Hermes's current endpoint, unless the user
+    // already chose a found server explicitly.
+    void panelDefaultsToHermesCurrentEndpointAfterLateRead() {
+        FakeOpenAi current;
+        current.mode = QStringLiteral("vllm");
+        current.models = QStringList{QStringLiteral("DeepSeek-V4.1-Flash-1214")};
+        current.maxModelLen = 600000;
+        FakeOpenAi other;
+        other.mode = QStringLiteral("vllm");
+        other.models = QStringList{QStringLiteral("Qwen4-35B-A3B-ablate2way")};
+        other.maxModelLen = 262144;
+        if (!current.listening() || !other.listening()) QSKIP("could not start fake servers");
+
+        write(cfg(), QStringLiteral("model.provider: custom\nmodel.base_url: %1\n"
+                                    "model.default: DeepSeek-V4.1-Flash-1214\n")
+                        .arg(current.base()).toUtf8());
+
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{other.port(), current.port()};
+        opts.lanCapMs = 8000;
+
+        // Detect finishes while m_currentBaseUrl is still unknown; the late
+        // refreshCurrent() read must re-apply the current-endpoint default.
+        LocalProviderPanel panel;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 15000);
+        QVERIFY(panel.foundServerCount() >= 2);
+        const int curIdx = panel.foundServerUrls().indexOf(current.base());
+        QVERIFY(curIdx >= 0);
+        panel.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(current.base()), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentFoundServer() == curIdx, 5000);
+        QCOMPARE(panel.url(), current.base());
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("DeepSeek-V4.1-Flash-1214")}));
+
+        // An explicit found-server choice before the late read must win.
+        LocalProviderPanel panel2;
+        panel2.setDetectOptions(opts);
+        panel2.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel2.busy(), 15000);
+        const int otherIdx = panel2.foundServerUrls().indexOf(other.base());
+        QVERIFY(otherIdx >= 0);
+        panel2.chooseFoundServer(otherIdx);
+        panel2.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(panel2.currentText().contains(current.base()), 10000);
+        QTest::qWait(100);
+        QCOMPARE(panel2.currentFoundServer(), otherIdx);
+        QCOMPARE(panel2.url(), other.base());
+        QCOMPARE(panel2.models(), QStringList({QStringLiteral("Qwen4-35B-A3B-ablate2way")}));
+    }
+
     // #185: a single found server still populates the model dropdown
     // immediately and lists itself in the Found servers selector.
     void panelSingleServerDetectPopulatesModelDropdownAndFoundSelector() {
