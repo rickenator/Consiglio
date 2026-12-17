@@ -14,6 +14,7 @@
 #include "uiutil.h"
 #include "workspacepicker.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QDir>
@@ -22,8 +23,10 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QProcess>
 #include <QPushButton>
+#include <QScopedPointer>
 #include <QSettings>
 #include <QSpinBox>
 #include <QTemporaryDir>
@@ -757,6 +760,112 @@ private slots:
         QSignalSpy spy(&picker, &FilePicker::pathSelected);
         picker.onRunHighlighted();
         QCOMPARE(spy.count(), 0);
+    }
+
+    // #175: a mounted sshfs row under MOUNTS & SHARES is a remote, unmount-
+    // capable location (it used to leave remote=false, hiding Unmount).
+    void sshfsMountRowsCarryRemoteUnmountMetadata() {
+        write(m_sshConfig, QStringLiteral("Host deploy@box\n"));
+        write(m_fstab, QStringLiteral("other:/srv/data /mnt/other fuse.sshfs noauto 0 0\n"));
+        write(m_mounts, QStringLiteral("/dev/sda1 / ext4 rw 0 0\n"
+                                       "deploy@box:/srv/app /mnt/app fuse.sshfs rw 0 0\n"));
+        Locations::setTestFiles(m_sshConfig, m_fstab, m_mounts);
+
+        const QList<Location> mounts = Locations::sshfsMounts();
+        QCOMPARE(mounts.size(), 1);
+        const Location &m = mounts.first();
+        QCOMPARE(m.kind, QStringLiteral("mount"));
+        QVERIFY(m.remote);
+        QVERIFY(m.isRemote());
+        QVERIFY(m.mounted);
+        QVERIFY(m.local);
+        QCOMPARE(m.localPath, QStringLiteral("/mnt/app"));
+        QCOMPARE(m.destination, QStringLiteral("deploy@box"));
+        QVERIFY(m.detail.contains(QStringLiteral("deploy@box:/srv/app")));
+        QVERIFY(m.detail.contains(QStringLiteral("/mnt/app")));
+
+        const QList<Location> shares = Locations::sharesAndMounts();
+        bool found = false;
+        for (const Location &l : shares) {
+            if (l.kind == QLatin1String("mount") && l.localPath == QLatin1String("/mnt/app")) {
+                found = true;
+                QVERIFY(l.remote);
+                QVERIFY(l.mounted);
+            }
+        }
+        QVERIFY(found);
+    }
+
+    void sidebarContextMenuUnmountsSshfsMountRow() {
+        setUpFakeTools();
+        const QString dest = QStringLiteral("deploy@box");
+        const MountResult r = RemoteMount::mount(dest, {}, QStringLiteral("/srv/app"));
+        QVERIFY2(r.ok, qPrintable(r.error));
+        const QString point = r.localPath;
+        QVERIFY(RemoteMount::isMounted(point));
+        Locations::setTestFiles(m_sshConfig, m_fstab, m_mounts);
+        Locations::addBookmark({QStringLiteral("alpha web"), QStringLiteral("alpha"),
+                                QStringLiteral("/var/www"), QString()});
+
+        FilePane pane;
+        pane.resize(1000, 700);
+        pane.show();
+        pane.setSidebarPreferredVisible(true);
+        QTRY_VERIFY(pane.sidebarList());
+        pane.refreshLocations();
+        QListWidget *side = pane.sidebarList();
+
+        // The sshfs mount row appears under MOUNTS & SHARES as remote + mounted.
+        auto *mountItem = [&]() -> QListWidgetItem * {
+            for (QListWidgetItem *it : itemsOfKind(side, QStringLiteral("mount"))) {
+                if (it->data(Locations::LocalPathRole).toString() == point) return it;
+            }
+            return nullptr;
+        }();
+        QVERIFY(mountItem);
+        QVERIFY(mountItem->data(Locations::RemoteRole).toBool());
+        QVERIFY(mountItem->data(Locations::MountedRole).toBool());
+        QCOMPARE(mountItem->data(Locations::DestinationRole).toString(), dest);
+        QCOMPARE(mountItem->data(Locations::LocalPathRole).toString(), point);
+        QVERIFY(mountItem->toolTip().contains(QStringLiteral("deploy@box:/srv/app")));
+
+        QScopedPointer<QMenu> mountMenu(pane.createSidebarContextMenu(mountItem));
+        QVERIFY(mountMenu);
+        QAction *open = mountMenu->findChild<QAction *>(QStringLiteral("sidebarOpenMount"));
+        QAction *unmount = mountMenu->findChild<QAction *>(QStringLiteral("sidebarUnmount"));
+        QAction *copy = mountMenu->findChild<QAction *>(QStringLiteral("sidebarCopyPath"));
+        QAction *details = mountMenu->findChild<QAction *>(QStringLiteral("sidebarDetails"));
+        QVERIFY(open && open->isEnabled());
+        QVERIFY(unmount && unmount->isEnabled());
+        QVERIFY(copy && copy->isEnabled());
+        QVERIFY(details && !details->isEnabled());
+        QVERIFY(unmount->toolTip().contains(point));
+        QVERIFY(!mountMenu->findChild<QAction *>(QStringLiteral("sidebarConnectMount")));
+        QVERIFY(!mountMenu->findChild<QAction *>(QStringLiteral("sidebarRemoveBookmark")));
+
+        // Bookmark rows keep their actions; Unmount is disabled while unmounted.
+        QList<QListWidgetItem *> bookmarks = itemsOfKind(side, QStringLiteral("bookmark"));
+        QCOMPARE(bookmarks.size(), 1);
+        QScopedPointer<QMenu> bookmarkMenu(pane.createSidebarContextMenu(bookmarks.first()));
+        QVERIFY(bookmarkMenu);
+        QVERIFY(bookmarkMenu->findChild<QAction *>(QStringLiteral("sidebarConnectMount")));
+        QVERIFY(bookmarkMenu->findChild<QAction *>(QStringLiteral("sidebarRemoveBookmark")));
+        QAction *bmUnmount = bookmarkMenu->findChild<QAction *>(QStringLiteral("sidebarUnmount"));
+        QVERIFY(bmUnmount);
+        QVERIFY(!bmUnmount->isEnabled());
+
+        // Open navigates into the mount, then Unmount removes the mount + row.
+        open->trigger();
+        QCOMPARE(pane.root(), point);
+        unmount->trigger();
+        QVERIFY(!RemoteMount::isMounted(point));
+        QVERIFY(read(m_log).contains(QStringLiteral("-u ") + point));
+        QVERIFY(!pane.root().startsWith(point));
+        QVERIFY(!mountItem || !itemsOfKind(side, QStringLiteral("mount")).contains(mountItem));
+        for (QListWidgetItem *it : itemsOfKind(side, QStringLiteral("mount")))
+            QVERIFY(it->data(Locations::LocalPathRole).toString() != point);
+        // The bookmark row is still present.
+        QCOMPARE(itemsOfKind(side, QStringLiteral("bookmark")).size(), 1);
     }
 
     // ── Rail host label ──────────────────────────────────────────────────

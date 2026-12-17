@@ -13,6 +13,8 @@ class QLabel;
 class QLineEdit;
 class QListView;
 class QListWidget;
+class QListWidgetItem;
+class QMenu;
 class QPlainTextEdit;
 class QPushButton;
 class QSortFilterProxyModel;
@@ -67,6 +69,9 @@ public:
     void toggleSidebar();
     void openConnectDialog();
     void openLocationById(const QString &locationId);
+    // Build the sidebar item context menu (caller owns the menu). Exposed for
+    // tests so actions can be inspected and triggered without exec().
+    QMenu *createSidebarContextMenu(QListWidgetItem *item);
 
     // Test seams.
     DirectoryScanner *scanner() const { return m_scanner; }
@@ -96,6 +101,7 @@ private:
     void openLocation(const Location &loc);
     QString displayPathFor(const QString &localRoot) const;
     void showUnavailable(const QString &title, const QString &text);
+    void unmountSidebarPoint(const QString &point);
 
     DirectoryScanner *m_scanner = nullptr;
     FileListModel *m_model = nullptr;

@@ -304,6 +304,10 @@ QList<Location> Locations::sshfsMounts() {
         loc.path = e.target;       // local mount point: navigate directly
         loc.localPath = e.target;
         loc.local = true;
+        // A mounted sshfs share is a remote location even though it is browsed
+        // through a local mount point; the sidebar uses this to offer remote
+        // context actions such as Unmount (issue #175).
+        loc.remote = true;
         loc.mounted = true;
         const int colon = e.source.indexOf(QLatin1Char(':'));
         if (colon > 0) loc.destination = e.source.left(colon);

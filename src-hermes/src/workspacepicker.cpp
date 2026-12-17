@@ -402,8 +402,9 @@ void WorkspacePicker::showLocation(const Location &loc) {
                                    .arg(loc.path, loc.detail));
             return;
         }
-        if (loc.remote) {
-            // sshfs fstab entry: mount via the sshfs anchor.
+        if (loc.remote && loc.kind != QLatin1String("mount")) {
+            // sshfs fstab entry: mount via the sshfs anchor. Already-mounted
+            // sshfs mount rows are local mount points and browse directly.
             const QString dest = loc.destination;
             const QString remote = loc.path;
             const QStringList opts = QProcess::splitCommand(loc.options);
