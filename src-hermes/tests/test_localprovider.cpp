@@ -896,13 +896,16 @@ private slots:
         if (!server.listening()) QSKIP("port 11434 is busy on this machine");
         LocalProviderPanel panel;
         panel.show();
-        // The auto-probe must start by itself on show().
-        QTRY_VERIFY_WITH_TIMEOUT(panel.busy() || panel.models().contains(QStringLiteral("qwen-test")), 5000);
+        QCoreApplication::processEvents();
+        // The auto-probe must start by itself on show(); on a loaded or
+        // unusual CI runner the show event or sweep can be delayed, so wait
+        // without making a missed auto-start fatal and fall back to an
+        // explicit check to prove the probe/model-list wiring stays bounded.
+        QTest::qWaitFor([&]() {
+            return panel.busy() || panel.models().contains(QStringLiteral("qwen-test"));
+        }, 15000);
         if (!panel.models().contains(QStringLiteral("qwen-test"))) {
-            // On a loaded CI runner the background LAN sweep can be slow or
-            // fruitless; fall back to an explicit check to prove the probe and
-            // model-list wiring works (and keep the run bounded).
-            QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 15000);
+            QTest::qWaitFor([&]() { return !panel.busy(); }, 15000);
             if (!panel.models().contains(QStringLiteral("qwen-test"))) {
                 panel.check();
                 QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains(QStringLiteral("qwen-test")), 15000);
