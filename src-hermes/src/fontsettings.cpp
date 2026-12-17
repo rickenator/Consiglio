@@ -63,6 +63,17 @@ bool FontSettings::setToolPx(int px) {
     return true;
 }
 
+void FontSettings::applyValues(int chat, int thinking, int tool) {
+    chat = qBound(8, chat, 72);
+    thinking = qBound(8, thinking, 72);
+    tool = qBound(8, tool, 72);
+    if (chat == m_chat && thinking == m_thinking && tool == m_tool) return;
+    m_chat = chat;
+    m_thinking = thinking;
+    m_tool = tool;
+    emit changed();
+}
+
 bool FontSettings::resetToDefaults() {
     QString error;
     if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;

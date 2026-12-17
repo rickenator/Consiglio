@@ -15,14 +15,20 @@
 #include "settingsdialog.h"
 #include "theme.h"
 #include "uiutil.h"
+#include "confighistory.h"
+#include "fontsettings.h"
+#include "spellcheck.h"
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFontMetrics>
+#include <QHash>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -39,9 +45,11 @@
 #include <QProcess>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QSet>
 #include <QSpinBox>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSlider>
 #include <QStatusBar>
 #include <QAbstractButton>
 #include <QMessageBox>
@@ -56,6 +64,106 @@
 #ifndef FAKE_ACP_SCRIPT
 #error "FAKE_ACP_SCRIPT must point at tests/fake_hermes_acp.py"
 #endif
+
+namespace {
+
+QByteArray readAllBytes(const QString &path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return QByteArray();
+    return f.readAll();
+}
+
+// Saves/restores the QSettings keys, live appearance and Hermes config a
+// Settings-dialog test touches, so tests stay independent.
+struct SettingsTestState {
+    QStringList keys = {
+        QStringLiteral("appearance/theme"), QStringLiteral("appearance/scale"),
+        QStringLiteral("fonts/chat"), QStringLiteral("fonts/thinking"), QStringLiteral("fonts/tool"),
+        QStringLiteral("hermes/autoRestart"), QStringLiteral("hermes/executable"),
+        QStringLiteral("spellcheck/enabled"), QStringLiteral("hosts/profiles"),
+        QStringLiteral("hosts/active"),
+    };
+    QHash<QString, QVariant> saved;
+    QSet<QString> had;
+    Theme::Mode themeMode;
+    double themeScale;
+    int chat = 16, thinking = 15, tool = 13;
+    QString hermesCfg;
+    QByteArray hermesCfgBefore;
+    bool hermesCfgHad = false;
+
+    SettingsTestState() {
+        QSettings s;
+        for (const QString &k : keys) {
+            had.insert(k);
+            if (s.contains(k)) saved.insert(k, s.value(k));
+        }
+        themeMode = Theme::instance().mode();
+        themeScale = Theme::instance().scale();
+        FontSettings f;
+        chat = f.chatPx();
+        thinking = f.thinkingPx();
+        tool = f.toolPx();
+        hermesCfg = QDir(QString::fromLocal8Bit(qgetenv("HERMES_HOME"))).filePath(QStringLiteral("config.yaml"));
+        hermesCfgHad = QFileInfo::exists(hermesCfg);
+        if (hermesCfgHad) hermesCfgBefore = readAllBytes(hermesCfg);
+    }
+
+    ~SettingsTestState() {
+        QSettings s;
+        for (const QString &k : keys) {
+            if (had.contains(k) && saved.contains(k)) s.setValue(k, saved.value(k));
+            else s.remove(k);
+        }
+        s.sync();
+        Theme::instance().applyState(themeMode, themeScale);
+        FontSettings f;
+        f.applyValues(chat, thinking, tool);
+        if (hermesCfgHad) {
+            QFile out(hermesCfg);
+            if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) out.write(hermesCfgBefore);
+        } else {
+            QFile::remove(hermesCfg);
+        }
+        SettingsDialog::setDiscardConfirmHandler({});
+    }
+};
+
+// Seed a known, isolated baseline and initialise config history so a save
+// produces exactly one new commit.
+int seedSettingsBaseline(const QString &hermesHome, const QString &hermesCfg) {
+    QDir().mkpath(hermesHome);
+    QDir().mkpath(QFileInfo(hermesCfg).absolutePath());
+    {
+        QFile cfg(hermesCfg);
+        if (!cfg.open(QIODevice::WriteOnly | QIODevice::Truncate)) return -1;
+        cfg.write("model:\n  provider: custom\n  default: settings-test-model\n");
+    }
+    QSettings s;
+    s.setValue(QStringLiteral("appearance/theme"), QStringLiteral("light"));
+    s.setValue(QStringLiteral("appearance/scale"), 1.0);
+    s.setValue(QStringLiteral("fonts/chat"), 18);
+    s.setValue(QStringLiteral("fonts/thinking"), 16);
+    s.setValue(QStringLiteral("fonts/tool"), 14);
+    s.setValue(QStringLiteral("hermes/autoRestart"), true);
+    s.remove(QStringLiteral("hermes/executable"));
+    s.setValue(QStringLiteral("spellcheck/enabled"), true);
+    s.sync();
+    HostProfile host;
+    host.id = QStringLiteral("host01");
+    host.label = QStringLiteral("alice");
+    host.destination = QStringLiteral("alice@example");
+    HostManager::writeSettings({HostManager::localProfile(), host},
+                               QString::fromLatin1(HostManager::localId()));
+    Theme::instance().applyState(Theme::Mode::Light, 1.0);
+    FontSettings f;
+    f.applyValues(18, 16, 14);
+    ConfigHistory::instance().ensureInitialized();
+    ConfigHistory::instance().snapshot(QStringLiteral("settings dialog test baseline"), false);
+    return ConfigHistory::instance().history().size();
+}
+
+} // namespace
 
 class MainWindowTest : public QObject {
     Q_OBJECT
@@ -2421,6 +2529,7 @@ private slots:
         QVERIFY(override);
         override->setText(bogus);
         emit override->editingFinished();
+        QVERIFY(dlg->saveChanges());
         QTest::mouseClick(restart, Qt::LeftButton);
         QTRY_COMPARE_WITH_TIMEOUT(status->text(), QStringLiteral("Not connected"), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(detail->text().contains(bogus), 5000);
@@ -4010,6 +4119,421 @@ private slots:
         QVERIFY(w->client()->remoteHost().isEmpty());
         QVERIFY(!chatText(w.data()).contains(QStringLiteral("Couldn't start Hermes")));
         QVERIFY(w->chat()->bannerTitle() != QStringLiteral("Hermes isn't running"));
+    }
+
+    // #177: Settings uses a staged draft. Cancel (button) discards edits across
+    // Appearance, Agent and Connection, reverts live previews and writes nothing
+    // to QSettings, Hermes config or ConfigHistory.
+    void settingsCancelDiscardsStagedDraftAndWritesNothing() {
+        SettingsTestState state;
+        const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
+        const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
+        QVERIFY(baseCount >= 1);
+        FontSettings fonts;
+        SettingsDialog dlg(nullptr, &fonts);
+        dlg.show();
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+
+        auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+        auto *light = dlg.findChild<QPushButton *>(QStringLiteral("theme-light"));
+        auto *scale = dlg.findChild<QSlider *>(QStringLiteral("interfaceScale"));
+        auto *scaleLabel = dlg.findChild<QLabel *>(QStringLiteral("interfaceScaleLabel"));
+        auto *chatSpin = dlg.findChild<QSpinBox *>(QStringLiteral("chatPxSpin"));
+        auto *spell = dlg.findChild<QCheckBox *>(QStringLiteral("spellCheckToggle"));
+        auto *save = dlg.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+        auto *cancel = dlg.findChild<QPushButton *>(QStringLiteral("settingsCancel"));
+        auto *dirty = dlg.findChild<QLabel *>(QStringLiteral("settingsDirtyLabel"));
+        QVERIFY(dark && light && scale && scaleLabel && chatSpin && spell && save && cancel && dirty);
+
+        QVERIFY(light->isChecked());
+        QVERIFY(!dark->isChecked());
+        QVERIFY(!save->isEnabled());
+        QVERIFY(!dlg.isDirty());
+        QVERIFY(dirty->text().contains(QStringLiteral("No unsaved changes")));
+        QVERIFY(!save->accessibleName().isEmpty());
+        QVERIFY(!save->toolTip().isEmpty());
+        QVERIFY(!cancel->accessibleName().isEmpty());
+        QVERIFY(!cancel->toolTip().isEmpty());
+
+        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QByteArray hermesBefore = readAllBytes(state.hermesCfg);
+        const int histBefore = ConfigHistory::instance().history().size();
+
+        // Stage changes across panels.
+        dark->click();
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        QVERIFY(dark->isChecked());
+        scale->setValue(125);
+        scale->sliderReleased();
+        QCOMPARE(scaleLabel->text(), QStringLiteral("125%"));
+        QVERIFY(qFuzzyCompare(Theme::instance().scale(), 1.25));
+        chatSpin->setValue(20);
+        QCOMPARE(fonts.chatPx(), 20);
+        QVERIFY(spell->isChecked());
+        spell->click();
+        QVERIFY(!spell->isChecked());
+
+        dlg.showPage(QStringLiteral("agent"));
+        QTest::qWait(30);
+        QLineEdit *override = nullptr;
+        for (QLineEdit *e : dlg.findChildren<QLineEdit *>())
+            if (e->accessibleName() == QStringLiteral("Hermes executable override")) override = e;
+        QVERIFY(override);
+        override->setText(QStringLiteral("/tmp/custom-hermes"));
+        emit override->editingFinished();
+
+        dlg.showPage(QStringLiteral("connection"));
+        QComboBox *hostCombo = nullptr;
+        for (QComboBox *c : dlg.findChildren<QComboBox *>())
+            if (c->accessibleName() == QStringLiteral("Host")) hostCombo = c;
+        QLineEdit *destination = nullptr;
+        for (QLineEdit *e : dlg.findChildren<QLineEdit *>())
+            if (e->accessibleName() == QStringLiteral("SSH destination")) destination = e;
+        QVERIFY(hostCombo && destination);
+        const int hostIdx = hostCombo->findData(QStringLiteral("host01"));
+        QVERIFY(hostIdx >= 0);
+        hostCombo->setCurrentIndex(hostIdx);
+        QCoreApplication::processEvents();
+        QCOMPARE(destination->text(), QStringLiteral("alice@example"));
+        destination->setText(QStringLiteral("bob@example"));
+        destination->setFocus();
+
+        QVERIFY(dlg.isDirty());
+        QVERIFY(save->isEnabled());
+        QVERIFY(dirty->text().contains(QStringLiteral("Unsaved")));
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        QVERIFY(qFuzzyCompare(Theme::instance().scale(), 1.25));
+        QCOMPARE(fonts.chatPx(), 20);
+        // Nothing persisted yet.
+        QCOMPARE(QSettings().value(QStringLiteral("appearance/theme")).toString(), QStringLiteral("light"));
+        QCOMPARE(QSettings().value(QStringLiteral("appearance/scale")).toDouble(), 1.0);
+        QCOMPARE(QSettings().value(QStringLiteral("fonts/chat")).toInt(), 18);
+        QCOMPARE(QSettings().value(QStringLiteral("spellcheck/enabled")).toBool(), true);
+        QVERIFY(QSettings().value(QStringLiteral("hermes/executable")).toString().isEmpty());
+        QCOMPARE(HostManager::activeId(), QStringLiteral("local"));
+        QCOMPARE(HostManager::profile(QStringLiteral("host01")).destination, QStringLiteral("alice@example"));
+
+        // Cancel asks first when dirty; Keep Editing (false) leaves it open.
+        int asked = 0;
+        SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return false; });
+        dlg.reject();
+        QCOMPARE(asked, 1);
+        QVERIFY(dlg.isVisible());
+        QVERIFY(dlg.isDirty());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+
+        // Discard (true) reverts controls and live appearance, writes nothing.
+        SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return true; });
+        cancel->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+        QCOMPARE(asked, 2);
+        QVERIFY(light->isChecked() && !dark->isChecked());
+        QCOMPARE(scale->value(), 100);
+        QCOMPARE(scaleLabel->text(), QStringLiteral("100%"));
+        QCOMPARE(chatSpin->value(), 18);
+        QVERIFY(spell->isChecked());
+        QCOMPARE(override->text(), QString());
+        QCOMPARE(hostCombo->currentData().toString(), QStringLiteral("local"));
+        QVERIFY(!destination->isEnabled());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+        QVERIFY(qFuzzyCompare(Theme::instance().scale(), 1.0));
+        QCOMPARE(fonts.chatPx(), 18);
+        QVERIFY(!dlg.isDirty());
+        QVERIFY(!save->isEnabled());
+        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+        QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
+        QCOMPARE(ConfigHistory::instance().history().size(), histBefore);
+        SettingsDialog::setDiscardConfirmHandler({});
+    }
+
+    // #177: Esc and closing via X behave like Cancel (confirm when dirty,
+    // revert live previews, write nothing).
+    void settingsEscAndCloseDiscardStagedDraft() {
+        SettingsTestState state;
+        const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
+        const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
+        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QByteArray hermesBefore = readAllBytes(state.hermesCfg);
+        FontSettings fonts;
+
+        {
+            SettingsDialog dlg(nullptr, &fonts);
+            dlg.show();
+            QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+            auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+            auto *light = dlg.findChild<QPushButton *>(QStringLiteral("theme-light"));
+            QVERIFY(dark && light);
+            dark->click();
+            QVERIFY(dark->isChecked());
+            QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+            int asked = 0;
+            SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return false; });
+            QTest::keyClick(&dlg, Qt::Key_Escape);
+            QCOMPARE(asked, 1);
+            QVERIFY(dlg.isVisible());
+            QVERIFY(dlg.isDirty());
+            QVERIFY(dark->isChecked());
+            SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return true; });
+            QTest::keyClick(&dlg, Qt::Key_Escape);
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+            QCOMPARE(asked, 2);
+            QVERIFY(light->isChecked() && !dark->isChecked());
+            QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+            QVERIFY(!dlg.isDirty());
+            QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+            QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
+            QCOMPARE(ConfigHistory::instance().history().size(), baseCount);
+        }
+
+        {
+            SettingsDialog dlg(nullptr, &fonts);
+            dlg.show();
+            QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+            auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+            auto *light = dlg.findChild<QPushButton *>(QStringLiteral("theme-light"));
+            QVERIFY(dark && light);
+            dark->click();
+            QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+            int asked = 0;
+            SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return false; });
+            QVERIFY(!dlg.close());
+            QCOMPARE(asked, 1);
+            QVERIFY(dlg.isVisible());
+            QVERIFY(dark->isChecked());
+            SettingsDialog::setDiscardConfirmHandler([&](QWidget *) { ++asked; return true; });
+            QVERIFY(dlg.close());
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+            QCOMPARE(asked, 2);
+            QVERIFY(light->isChecked() && !dark->isChecked());
+            QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+            QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+            QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
+            QCOMPARE(ConfigHistory::instance().history().size(), baseCount);
+        }
+        SettingsDialog::setDiscardConfirmHandler({});
+    }
+
+    // #177: Save persists a multi-panel staged draft in one config-history
+    // commit, and the values survive opening a fresh dialog / new objects.
+    void settingsSaveAppliesBatchPersistsAndCommitsOnce() {
+        SettingsTestState state;
+        const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
+        const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
+        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        FontSettings fonts;
+        {
+            SettingsDialog dlg(nullptr, &fonts);
+            dlg.show();
+            QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+            auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+            auto *scale = dlg.findChild<QSlider *>(QStringLiteral("interfaceScale"));
+            auto *scaleLabel = dlg.findChild<QLabel *>(QStringLiteral("interfaceScaleLabel"));
+            auto *chatSpin = dlg.findChild<QSpinBox *>(QStringLiteral("chatPxSpin"));
+            auto *thinkSpin = dlg.findChild<QSpinBox *>(QStringLiteral("thinkingPxSpin"));
+            auto *toolSpin = dlg.findChild<QSpinBox *>(QStringLiteral("toolPxSpin"));
+            auto *spell = dlg.findChild<QCheckBox *>(QStringLiteral("spellCheckToggle"));
+            auto *autoRestart = dlg.findChild<QCheckBox *>(QStringLiteral("autoRestartCheck"));
+            auto *save = dlg.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+            QVERIFY(dark && scale && scaleLabel && chatSpin && thinkSpin && toolSpin && spell && autoRestart && save);
+            QVERIFY(!save->isEnabled());
+            dark->click();
+            scale->setValue(130);
+            scale->sliderReleased();
+            chatSpin->setValue(21);
+            thinkSpin->setValue(17);
+            toolSpin->setValue(15);
+            spell->click();
+
+            dlg.showPage(QStringLiteral("agent"));
+            QTest::qWait(30);
+            QLineEdit *override = nullptr;
+            for (QLineEdit *e : dlg.findChildren<QLineEdit *>())
+                if (e->accessibleName() == QStringLiteral("Hermes executable override")) override = e;
+            QVERIFY(override);
+            override->setText(QStringLiteral("/opt/hermes/bin/hermes"));
+            emit override->editingFinished();
+            QVERIFY(autoRestart->isChecked());
+            autoRestart->click();
+            QVERIFY(!autoRestart->isChecked());
+
+            dlg.showPage(QStringLiteral("connection"));
+            QComboBox *hostCombo = nullptr;
+            for (QComboBox *c : dlg.findChildren<QComboBox *>())
+                if (c->accessibleName() == QStringLiteral("Host")) hostCombo = c;
+            QLineEdit *destination = nullptr, *options = nullptr, *launcher = nullptr;
+            for (QLineEdit *e : dlg.findChildren<QLineEdit *>()) {
+                if (e->accessibleName() == QStringLiteral("SSH destination")) destination = e;
+                if (e->accessibleName() == QStringLiteral("Extra ssh options")) options = e;
+                if (e->accessibleName() == QStringLiteral("Remote launcher")) launcher = e;
+            }
+            QVERIFY(hostCombo && destination && options && launcher);
+            const int hostIdx = hostCombo->findData(QStringLiteral("host01"));
+            QVERIFY(hostIdx >= 0);
+            hostCombo->setCurrentIndex(hostIdx);
+            QCoreApplication::processEvents();
+            QCOMPARE(destination->text(), QStringLiteral("alice@example"));
+            destination->setText(QStringLiteral("bob@example"));
+            options->setText(QStringLiteral("-p 2222"));
+            launcher->setText(QStringLiteral("hermes2"));
+
+            QVERIFY(dlg.isDirty());
+            QVERIFY(save->isEnabled());
+            // No commit until Save.
+            QCOMPARE(ConfigHistory::instance().history().size(), baseCount);
+            save->click();
+            QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+        }
+
+        QVERIFY(readAllBytes(QSettings().fileName()) != settingsBefore);
+        const auto commits = ConfigHistory::instance().history();
+        QCOMPARE(commits.size(), baseCount + 1);
+        QVERIFY2(commits.first().message.contains(QStringLiteral("Consiglio settings saved")),
+                 qPrintable(commits.first().message));
+        QVERIFY(commits.first().message.contains(QStringLiteral("appearance/theme")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("appearance/scale")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("fonts/chat")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("spellcheck/enabled")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("hermes/executable")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("hosts")));
+        QVERIFY(commits.first().files.contains(QStringLiteral("consiglio/Consiglio.ini")));
+
+        QSettings s;
+        QCOMPARE(s.value(QStringLiteral("appearance/theme")).toString(), QStringLiteral("dark"));
+        QVERIFY(qAbs(s.value(QStringLiteral("appearance/scale")).toDouble() - 1.3) < 1e-6);
+        QCOMPARE(s.value(QStringLiteral("fonts/chat")).toInt(), 21);
+        QCOMPARE(s.value(QStringLiteral("fonts/thinking")).toInt(), 17);
+        QCOMPARE(s.value(QStringLiteral("fonts/tool")).toInt(), 15);
+        QCOMPARE(s.value(QStringLiteral("spellcheck/enabled")).toBool(), false);
+        QCOMPARE(s.value(QStringLiteral("hermes/executable")).toString(), QStringLiteral("/opt/hermes/bin/hermes"));
+        QCOMPARE(s.value(QStringLiteral("hermes/autoRestart")).toBool(), false);
+        QCOMPARE(HostManager::activeId(), QStringLiteral("host01"));
+        QCOMPARE(HostManager::profile(QStringLiteral("host01")).destination, QStringLiteral("bob@example"));
+        QCOMPARE(HostManager::profile(QStringLiteral("host01")).options, QStringLiteral("-p 2222"));
+        QCOMPARE(HostManager::profile(QStringLiteral("host01")).launcher, QStringLiteral("hermes2"));
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        QVERIFY(qFuzzyCompare(Theme::instance().scale(), 1.3));
+        QCOMPARE(fonts.chatPx(), 21);
+        QCOMPARE(fonts.thinkingPx(), 17);
+        QCOMPARE(fonts.toolPx(), 15);
+
+        // Reopen / restart persistence: new FontSettings, SpellChecker and dialog
+        // read the saved values back.
+        FontSettings fonts2;
+        QCOMPARE(fonts2.chatPx(), 21);
+        QCOMPARE(fonts2.thinkingPx(), 17);
+        QCOMPARE(fonts2.toolPx(), 15);
+        SpellChecker checker;
+        QCOMPARE(checker.isEnabled(), false);
+        SettingsDialog reopened(nullptr, &fonts2);
+        auto *dark2 = reopened.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+        auto *scale2 = reopened.findChild<QSlider *>(QStringLiteral("interfaceScale"));
+        auto *scaleLabel2 = reopened.findChild<QLabel *>(QStringLiteral("interfaceScaleLabel"));
+        auto *chat2 = reopened.findChild<QSpinBox *>(QStringLiteral("chatPxSpin"));
+        auto *spell2 = reopened.findChild<QCheckBox *>(QStringLiteral("spellCheckToggle"));
+        auto *autoRestart2 = reopened.findChild<QCheckBox *>(QStringLiteral("autoRestartCheck"));
+        auto *save2 = reopened.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+        QVERIFY(dark2 && scale2 && scaleLabel2 && chat2 && spell2 && autoRestart2 && save2);
+        QVERIFY(dark2->isChecked());
+        QCOMPARE(scale2->value(), 130);
+        QCOMPARE(scaleLabel2->text(), QStringLiteral("130%"));
+        QCOMPARE(chat2->value(), 21);
+        QVERIFY(!spell2->isChecked());
+        QVERIFY(!autoRestart2->isChecked());
+        QLineEdit *override2 = nullptr;
+        for (QLineEdit *e : reopened.findChildren<QLineEdit *>())
+            if (e->accessibleName() == QStringLiteral("Hermes executable override")) override2 = e;
+        QVERIFY(override2);
+        QCOMPARE(override2->text(), QStringLiteral("/opt/hermes/bin/hermes"));
+        QComboBox *host2 = nullptr;
+        for (QComboBox *c : reopened.findChildren<QComboBox *>())
+            if (c->accessibleName() == QStringLiteral("Host")) host2 = c;
+        QVERIFY(host2);
+        QCOMPARE(host2->currentData().toString(), QStringLiteral("host01"));
+        QLineEdit *dest2 = nullptr;
+        for (QLineEdit *e : reopened.findChildren<QLineEdit *>())
+            if (e->accessibleName() == QStringLiteral("SSH destination")) dest2 = e;
+        QVERIFY(dest2);
+        QCOMPARE(dest2->text(), QStringLiteral("bob@example"));
+        QVERIFY(!reopened.isDirty());
+        QVERIFY(!save2->isEnabled());
+        reopened.show();
+        QTRY_VERIFY_WITH_TIMEOUT(reopened.isVisible(), 3000);
+        SettingsDialog::setDiscardConfirmHandler([](QWidget *) { return true; });
+        reopened.close();
+        SettingsDialog::setDiscardConfirmHandler({});
+    }
+
+    // #177: page action buttons stay immediate while the draft is dirty; Cancel
+    // only reverts the staged draft and never removes an action's own commit.
+    void settingsPageActionsStayImmediateWhileDraftIsDirty() {
+        SettingsTestState state;
+        const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
+        const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
+        FontSettings fonts;
+        SettingsDialog dlg(nullptr, &fonts);
+        dlg.show();
+        QTRY_VERIFY_WITH_TIMEOUT(dlg.isVisible(), 3000);
+        auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+        auto *light = dlg.findChild<QPushButton *>(QStringLiteral("theme-light"));
+        QVERIFY(dark && light);
+        dark->click();
+        QVERIFY(dlg.isDirty());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+
+        // External drift so the manual snapshot action has something to commit.
+        {
+            QFile cfg(state.hermesCfg);
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Append));
+            cfg.write("# action change\n");
+        }
+        dlg.showPage(QStringLiteral("confighistory"));
+        dlg.refreshConfigHistory();
+        auto *snapshotBtn = dlg.findChild<QPushButton *>(QStringLiteral("configHistorySnapshot"));
+        QVERIFY(snapshotBtn);
+        snapshotBtn->click();
+        QTRY_VERIFY_WITH_TIMEOUT(ConfigHistory::instance().history().size() == baseCount + 1, 5000);
+        QVERIFY(ConfigHistory::instance().history().first().message.contains(QStringLiteral("Manual snapshot")));
+        QVERIFY(dlg.isDirty());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+
+        SettingsDialog::setDiscardConfirmHandler([](QWidget *) { return true; });
+        dlg.reject();
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+        QVERIFY(light->isChecked() && !dark->isChecked());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+        QCOMPARE(ConfigHistory::instance().history().size(), baseCount + 1);
+        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+        SettingsDialog::setDiscardConfirmHandler({});
+    }
+
+    // #177: Settings persistence stays inside the isolated sandbox paths
+    // (QSettings + config-history repo under XDG, Hermes config under HERMES_HOME).
+    void settingsSaveStaysInsideIsolatedSandbox() {
+        SettingsTestState state;
+        const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
+        const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
+        FontSettings fonts;
+        SettingsDialog dlg(nullptr, &fonts);
+        auto *dark = dlg.findChild<QPushButton *>(QStringLiteral("theme-dark"));
+        auto *save = dlg.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+        QVERIFY(dark && save);
+        dark->click();
+        QVERIFY(save->isEnabled());
+        save->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
+
+        const QString xdg = m_dir.filePath(QStringLiteral("config"));
+        QVERIFY2(QSettings().fileName().startsWith(xdg), qPrintable(QSettings().fileName()));
+        QVERIFY2(ConfigHistory::consiglioSettingsPath().startsWith(xdg),
+                 qPrintable(ConfigHistory::consiglioSettingsPath()));
+        QVERIFY2(ConfigHistory::repoDir().startsWith(xdg), qPrintable(ConfigHistory::repoDir()));
+        QVERIFY2(ConfigHistory::hermesConfigPath().startsWith(m_dir.filePath(QStringLiteral("hermes-home"))),
+                 qPrintable(ConfigHistory::hermesConfigPath()));
+        QVERIFY(!ConfigHistory::repoDir().startsWith(QDir(QDir::homePath()).filePath(QStringLiteral(".hermes"))));
+        QVERIFY(readAllBytes(ConfigHistory::consiglioSettingsPath()).contains("theme=dark"));
+        QCOMPARE(ConfigHistory::instance().history().size(), baseCount + 1);
     }
 };
 

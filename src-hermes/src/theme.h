@@ -55,6 +55,11 @@ public:
     double scale() const { return m_scale; }
     // Returns false (and leaves the current scale untouched) when blocked.
     bool setScale(double scale);
+
+    // Apply a theme mode and/or scale to the running UI without writing
+    // QSettings or recording config history. Used for live previews and by
+    // the Settings dialog's batch Save (which persists before calling this).
+    void applyState(Mode mode, double scale);
     // A pixel size scaled from the base UI font (DPI-aware).
     int px(double basePx) const;
 

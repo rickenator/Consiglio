@@ -3,12 +3,16 @@
 #include <QDialog>
 #include <QPair>
 #include <QPointer>
+#include <QList>
 #include <functional>
 #include "confighistory.h"
+#include "hostmanager.h"
+#include "theme.h"
 
 class AcpClient;
 class FontSettings;
 class QCheckBox;
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QLineEdit;
@@ -58,6 +62,24 @@ public:
     QString configHistoryStatus() const;
     QString configHistoryDiffText() const;
 
+    // Staged draft (Save / Cancel paradigm):
+    bool isDirty() const;
+    // Persist every staged change in one QSettings sync + one ConfigHistory
+    // commit. Returns false (and reverts previews/controls) when the backup
+    // blocks the write or the dialog is unchanged.
+    bool saveChanges();
+    // Revert widgets, live previews and host draft to the persisted values.
+    void revertDraft();
+    // Discard-confirmation hook used by Cancel/Esc/close (tests replace it).
+    using DiscardConfirmHandler = std::function<bool(QWidget *parent)>;
+    static void setDiscardConfirmHandler(DiscardConfirmHandler handler);
+    static DiscardConfirmHandler discardConfirmHandler();
+    // Cancel/Esc/X all discard staged changes after confirming when dirty.
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+
 signals:
     void restartRequested();
     void executableChanged();
@@ -68,8 +90,19 @@ signals:
     // confirmed), or a config backup was restored. New sessions use them.
     void providerChanged(const QString &model, const QString &baseUrl);
     void configRestored();
+    void spellCheckChanged(bool enabled);
+    // Emitted after a batch Save has persisted successful changes.
+    void settingsSaved();
 
 private:
+    QWidget *buildFooter();
+    void updateDirty();
+    bool confirmDiscard();
+    void fillHostCombo();
+    void loadHostFields();
+    int draftHostIndex(const QString &id) const;
+    void showAppearancePreview();
+    void showFontsPreview();
     QWidget *buildAppearance();
     QWidget *buildSession();
     QWidget *buildAgent();
@@ -82,9 +115,6 @@ private:
     QWidget *page(const QString &title, const QString &subtitle, QWidget **content, QVBoxLayout **layout);
     void rebuildSession();
     void refreshAgent();
-    // Put the Appearance controls back on the values that are actually applied:
-    // called when a config-history-gated settings write was blocked.
-    void syncAppearanceControls();
     // Detect the existing Hermes environment, confirm (Cancel default), back
     // up config.yaml/.env, then run `hermes update --yes`.
     void confirmAndUpdateHermes();
@@ -179,4 +209,25 @@ private:
 
     // Shortcuts
     QVBoxLayout *m_shortcutsLayout = nullptr;
+
+    // Footer + staged draft.
+    QLabel *m_dirtyLabel = nullptr;
+    QPushButton *m_saveButton = nullptr;
+    QPushButton *m_cancelButton = nullptr;
+    QCheckBox *m_spellCheck = nullptr;
+
+    Theme::Mode m_baseMode = Theme::Mode::System;
+    Theme::Mode m_draftMode = Theme::Mode::System;
+    double m_baseScale = 1.0;
+    double m_draftScale = 1.0;
+    int m_baseChat = 16, m_baseThinking = 15, m_baseTool = 13;
+    int m_draftChat = 16, m_draftThinking = 15, m_draftTool = 13;
+    bool m_baseAutoRestart = true, m_draftAutoRestart = true;
+    bool m_baseSpell = true, m_draftSpell = true;
+    QString m_baseExecutable, m_draftExecutable;
+
+    QList<HostProfile> m_baseHosts, m_draftHosts;
+    QString m_baseActiveHost, m_draftActiveHost;
+    bool m_syncing = false;
+    bool m_saved = false;
 };

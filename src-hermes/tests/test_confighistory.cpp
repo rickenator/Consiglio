@@ -663,50 +663,71 @@ private slots:
         QCOMPARE(scaleLabel->text(), QStringLiteral("100%"));
         QCOMPARE(chatSpin->value(), 18);
         QVERIFY(autoRestart->isChecked());
+        auto *save = dlg.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+        auto *cancel = dlg.findChild<QPushButton *>(QStringLiteral("settingsCancel"));
+        auto *dirty = dlg.findChild<QLabel *>(QStringLiteral("settingsDirtyLabel"));
+        QVERIFY(save && cancel && dirty);
+        QVERIFY(!save->isEnabled());
+        QVERIFY(!dlg.isDirty());
 
         QDir(repo() + QStringLiteral("/snapshots")).removeRecursively();
         const QString repoPath = repo();
         setTreeReadOnly(repoPath);
         const QByteArray before = readAll(settingsFile());
         QSignalSpy notices(&ConfigHistory::instance(), &ConfigHistory::notice);
+        const int commitsBefore = ConfigHistory::instance().history().size();
 
-        // Clicking a blocked theme must revert both chips and leave the app light.
+        // Staged edits preview live and mark the dialog dirty without writing.
         dark->click();
-        QTRY_VERIFY_WITH_TIMEOUT(light->isChecked() && !dark->isChecked(), 3000);
-        QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+        QTRY_VERIFY_WITH_TIMEOUT(dark->isChecked() && !light->isChecked(), 3000);
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
+        QVERIFY(dlg.isDirty());
+        QVERIFY(save->isEnabled());
+        QVERIFY(dirty->text().contains(QStringLiteral("Unsaved")));
         QCOMPARE(readAll(settingsFile()), before);
 
-        // Dragging/releasing the scale slider must snap back to the applied scale.
+        // Scale and font sizes preview live; Restore Defaults stages defaults.
         scale->setValue(140);
-        QCOMPARE(scaleLabel->text(), QStringLiteral("140%"));
         scale->sliderReleased();
-        QTRY_VERIFY_WITH_TIMEOUT(scale->value() == 100
-                                     && scaleLabel->text() == QStringLiteral("100%"), 3000);
-        QCOMPARE(Theme::instance().scale(), 1.0);
-        QCOMPARE(readAll(settingsFile()), before);
-
-        // Font-size steppers must revert to the persisted size.
+        QCOMPARE(scaleLabel->text(), QStringLiteral("140%"));
+        QCOMPARE(Theme::instance().scale(), 1.4);
         chatSpin->setValue(20);
-        QTRY_VERIFY_WITH_TIMEOUT(chatSpin->value() == 18, 3000);
-        QCOMPARE(fonts.chatPx(), 18);
-        QCOMPARE(QSettings().value("fonts/chat").toInt(), 18);
-        QCOMPARE(readAll(settingsFile()), before);
-
-        // Restore Defaults must not leave the controls on rejected defaults.
+        QCOMPARE(fonts.chatPx(), 20);
         QPushButton *reset = nullptr;
         for (QPushButton *b : dlg.findChildren<QPushButton *>())
             if (b->text() == QStringLiteral("Restore Defaults")) reset = b;
         QVERIFY(reset);
         reset->click();
-        QTRY_VERIFY_WITH_TIMEOUT(chatSpin->value() == 18 && scale->value() == 100, 3000);
-        QCOMPARE(fonts.chatPx(), 18);
+        QCOMPARE(chatSpin->value(), 16);
+        QCOMPARE(scale->value(), 100);
+        QCOMPARE(fonts.chatPx(), 16);
         QCOMPARE(Theme::instance().scale(), 1.0);
         QCOMPARE(readAll(settingsFile()), before);
+        QVERIFY(dlg.isDirty());
 
-        // The reconnect checkbox must revert as well.
+        // The reconnect checkbox is staged too (no write until Save).
         autoRestart->click();
-        QTRY_VERIFY_WITH_TIMEOUT(autoRestart->isChecked(), 3000);
+        QVERIFY(!autoRestart->isChecked());
+        QCOMPARE(QSettings().value("hermes/autoRestart").toBool(), true);
         QCOMPARE(readAll(settingsFile()), before);
+
+        // Saving while the config-history backup cannot be made is blocked:
+        // controls and live preview revert to the persisted state, nothing is written.
+        save->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg.isDirty(), 3000);
+        QVERIFY(dlg.isVisible());
+        QVERIFY(!save->isEnabled());
+        QVERIFY(light->isChecked() && !dark->isChecked());
+        QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
+        QCOMPARE(Theme::instance().scale(), 1.0);
+        QCOMPARE(scale->value(), 100);
+        QCOMPARE(scaleLabel->text(), QStringLiteral("100%"));
+        QCOMPARE(chatSpin->value(), 18);
+        QCOMPARE(fonts.chatPx(), 18);
+        QVERIFY(autoRestart->isChecked());
+        QVERIFY(dirty->text().contains(QStringLiteral("Couldn't save")));
+        QCOMPARE(readAll(settingsFile()), before);
+        QCOMPARE(ConfigHistory::instance().history().size(), commitsBefore);
 
         // Other config-history-gated setters report the block and keep state.
         QVERIFY(!fonts.resetToDefaults());
@@ -727,7 +748,8 @@ private slots:
         QVERIFY(warned);
         QCOMPARE(readAll(settingsFile()), before);
 
-        dlg.close();
+        cancel->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
         setTreeWritable(repoPath);
     }
 
