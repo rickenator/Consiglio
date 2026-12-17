@@ -434,6 +434,7 @@ void LocalProviderPanel::updateButtons() {
 
 void LocalProviderPanel::check() {
     if (!m_available || m_busy) return;
+    ++m_detectGeneration;   // a new user action supersedes any in-flight Detect
     QString error;
     const QString base = LocalProvider::normalizeBaseUrl(url(), &error);
     if (base.isEmpty()) {
@@ -509,25 +510,28 @@ void LocalProviderPanel::applyFoundResult(const LocalProvider::ProbeResult &best
 
 void LocalProviderPanel::detect() {
     if (!m_available || m_busy) return;
+    const int generation = ++m_detectGeneration;
     setBusy(true, tr("Scanning"));
     setStatus(tr("Scanning this computer and your local network for model servers…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
-    auto progress = [self](const QList<LocalProvider::ProbeResult> &found) {
-        if (!self || !self->m_busy) return;
-        if (found.isEmpty()) return;
-        const QStringList names = resultNames(found);
-        for (const auto &r : found) {
-            if (!r.ok()) continue;
-            if (self->m_checkedUrl != r.baseUrl) self->applyFoundResult(r);
-            break;
-        }
-        self->setStatus(tr("Scanning… found so far: %1").arg(names.join(QStringLiteral(", "))),
-                        QStringLiteral("faint"));
-    };
-    LocalProvider::detectAll(this, [self](const QList<LocalProvider::ProbeResult> &results) {
-        if (!self) return;
-        self->setBusy(false);
+
+    // One place to render a scan outcome, whether it is the first (possibly
+    // timed-out partial) delivery or the late complete sweep.
+    auto applyOutcome = [self, generation](const LocalProvider::DetectOutcome &out) {
+        if (!self || self->m_detectGeneration != generation) return;
+        if (self->m_busy) self->setBusy(false);
+        const auto &results = out.results;
         if (results.isEmpty()) {
+            if (!out.lanComplete) {
+                // Timed out before the sweep finished: do NOT claim there is no
+                // server; report the partial/timeout state and let late
+                // results arrive.
+                self->setStatus(tr("Network scan is taking longer than expected — still checking your local network. "
+                                   "Any server it finds will appear here; you can also enter an address and click Check."),
+                                QStringLiteral("faint"));
+                self->updateButtons();
+                return;
+            }
             self->setStatus(tr("No model server found on this computer or the local network (Ollama 11434, LM Studio 1234, "
                                "llama.cpp / vLLM 8080 / 8000, TensorFold 8888…). Start one, enter its address "
                                "(host:port works), or check a recent/current server."),
@@ -542,23 +546,50 @@ void LocalProviderPanel::detect() {
         const LocalProvider::ProbeResult &best = results.at(firstOk);
         self->applyFoundResult(best);
         const QStringList names = resultNames(results);
+        const QString partialNote = out.lanComplete ? QString()
+                                                    : QLatin1Char(' ') + tr("Still scanning the local network…");
         if (best.ok()) {
             QString note;
             if (!best.runningModels.isEmpty())
                 note = tr(" Loaded now: %1.").arg(best.runningModels.join(QStringLiteral(", ")));
-            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note),
+            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note)
+                                + partialNote,
                             QStringLiteral("faint"));
         } else {
             self->setStatus(tr("Found %1, but no model is loaded. Load or pull one, then Detect again.")
-                                .arg(names.join(QStringLiteral(", "))),
+                                .arg(names.join(QStringLiteral(", "))) + partialNote,
                             QStringLiteral("error"));
         }
         self->updateButtons();
-    }, 2500, 500, progress);
+    };
+
+    auto progress = [self, generation](const QList<LocalProvider::ProbeResult> &found) {
+        if (!self || self->m_detectGeneration != generation) return;
+        if (!self->m_busy) return;
+        if (found.isEmpty()) return;
+        const QStringList names = resultNames(found);
+        for (const auto &r : found) {
+            if (!r.ok()) continue;
+            if (self->m_checkedUrl != r.baseUrl) self->applyFoundResult(r);
+            break;
+        }
+        self->setStatus(tr("Scanning… found so far: %1").arg(names.join(QStringLiteral(", "))),
+                        QStringLiteral("faint"));
+    };
+    LocalProvider::DetectOptions opts = m_detectOptions;
+    opts.progress = progress;
+    LocalProvider::detectAllWithState(this,
+        [applyOutcome](const LocalProvider::DetectOutcome &out) { applyOutcome(out); },
+        opts,
+        [self, generation, applyOutcome](const LocalProvider::DetectOutcome &out) {
+            if (!self || self->m_detectGeneration != generation) return;
+            applyOutcome(out);
+        });
 }
 
 void LocalProviderPanel::apply() {
     if (!m_available || !m_hermesReady || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    ++m_detectGeneration;   // applying supersedes any in-flight Detect late results
     const QString base = m_checkedUrl, model = m_model->currentText();
     setBusy(true, tr("Applying"));
     setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));

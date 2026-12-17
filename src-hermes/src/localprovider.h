@@ -76,6 +76,29 @@ void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *
 void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
                       std::function<void(const ProbeResult &)> onResult,
                       std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 500);
+// Result of an all-sources scan. `lanComplete` is false when the safety cap
+// fired before the /24 sweep finished; the partial results are still valid,
+// and late results still arrive via detectAllWithState's lateDone.
+struct DetectOutcome {
+    QList<ProbeResult> results;
+    bool lanComplete = true;   // LAN sweep (TCP + /v1/models) truly finished
+    bool lanTimedOut = false;  // the safety cap fired before it finished
+};
+
+struct DetectOptions {
+    int localTimeoutMs = 2500;
+    int lanTimeoutMs = 500;
+    // 0 = adaptive default: bounded worst-case for the full sweep, with a
+    // generous margin so a normal sweep finishes well before the cap.
+    int lanCapMs = 0;
+    // Empty = discover this computer's attached /24s / candidatePorts().
+    // Tests (and embedders) can inject explicit targets.
+    QStringList lanHosts;
+    QList<quint16> lanPorts;
+    bool includeLocal = true;   // also probe this computer's preset URLs
+    std::function<void(const QList<ProbeResult> &)> progress;
+};
+
 // detect() on this computer plus probeHosts() on the LAN, joined (servers
 // with models first, then ones with no models; never duplicates). When
 // progress is set it receives the combined results found so far as each
@@ -83,6 +106,13 @@ void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QOb
 void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
                int localTimeoutMs = 2500, int lanTimeoutMs = 500,
                std::function<void(const QList<ProbeResult> &)> progress = {});
+// Full-state variant: `done` reports whether the LAN sweep completed, and
+// partial results are never discarded when the cap fires. If the sweep
+// completes after a timed-out `done`, `lateDone` fires with the complete
+// set (and lanComplete=true).
+void detectAllWithState(QObject *context, std::function<void(const DetectOutcome &)> done,
+                        const DetectOptions &options = DetectOptions{},
+                        std::function<void(const DetectOutcome &)> lateDone = {});
 
 // Servers the user has checked/used or that Hermes currently points at,
 // persisted in QSettings (sandbox-safe), newest first, deduplicated. Returns

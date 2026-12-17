@@ -61,6 +61,9 @@ public:
     // is installed and the host is local). Probing still works without it.
     bool available() const { return m_available; }
     bool hermesReady() const { return m_hermesReady; }
+    // Override the Detect sweep options (explicit targets/timeouts/cap).
+    // Defaults scan this computer's presets plus lanHosts() x candidatePorts().
+    void setDetectOptions(const LocalProvider::DetectOptions &options) { m_detectOptions = options; }
 
 public slots:
     void check();          // GET <url>/models
@@ -110,6 +113,8 @@ private:
     QPushButton *m_setup = nullptr;
     QString m_checkedUrl;
     QString m_currentBaseUrl;
+    LocalProvider::DetectOptions m_detectOptions;
+    int m_detectGeneration = 0;
     bool m_busy = false;
     bool m_available = true;
     bool m_hermesReady = true;

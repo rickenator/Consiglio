@@ -10,6 +10,7 @@
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -38,14 +39,15 @@ public:
     QStringList runningModels;   // answered on /api/ps (Ollama's loaded list)
     int maxModelLen = 65536;
     QStringList paths;
-    explicit FakeOpenAi(quint16 port = 0, QObject *parent = nullptr) : QObject(parent) {
+    explicit FakeOpenAi(quint16 port = 0, QObject *parent = nullptr,
+                        const QHostAddress &bindAddress = QHostAddress::AnyIPv4) : QObject(parent) {
         connect(&m_server, &QTcpServer::newConnection, this, [this]() {
             while (QTcpSocket *s = m_server.nextPendingConnection()) {
                 connect(s, &QTcpSocket::readyRead, s, [this, s]() { answer(s); });
                 connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
             }
         });
-        m_server.listen(QHostAddress::AnyIPv4, port);
+        m_server.listen(bindAddress, port);
     }
     bool listening() const { return m_server.isListening(); }
     quint16 port() const { return m_server.serverPort(); }
@@ -717,6 +719,157 @@ private slots:
         for (const auto &r : finalResults)
             if (r.baseUrl == server.base() && r.ok()) inFinal = true;
         QVERIFY(inFinal);
+    }
+
+    // #180: a full /24 x candidatePorts() sweep (2032 targets) with one
+    // reachable server on port 8888 must complete quickly and find it, not
+    // race the cap and drop it.
+    void probeHostsFindsServerUnderFullSweepWellUnderCap() {
+        FakeOpenAi server(0, nullptr, QHostAddress::LocalHost);
+        if (!server.listening()) QSKIP("could not start fake server");
+        QStringList hosts;
+        for (int i = 1; i <= 254; ++i) hosts << QStringLiteral("127.0.0.%1").arg(i);
+        QList<quint16> ports;
+        ports << server.port();
+        for (quint16 p = 1; p <= 7; ++p) ports << p;   // 8 ports x 254 hosts = 2032
+        QElapsedTimer timer;
+        timer.start();
+        QList<LocalProvider::ProbeResult> got;
+        bool done = false;
+        LocalProvider::probeHosts(hosts, ports, this,
+                                  [&](const QList<LocalProvider::ProbeResult> &r) { got = r; done = true; },
+                                  500);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 12000);
+        const qint64 elapsed = timer.elapsed();
+        QVERIFY2(elapsed < 8000, qPrintable(QStringLiteral("2032-target sweep took %1 ms").arg(elapsed)));
+        bool found = false;
+        for (const auto &r : got)
+            if (r.baseUrl == server.base() && r.ok() && r.models.contains(QStringLiteral("qwen-test")))
+                found = true;
+        QVERIFY2(found, "server was dropped by the full-sweep scan");
+    }
+
+    // #180: repeated Detect (5x) over unreachable hosts/ports finds the
+    // reachable port-8888 server every time and the sweep truly completes.
+    void detectAllFindsServerRepeatedlyAcrossUnreachableSweep() {
+        FakeOpenAi server(8888, nullptr, QHostAddress::LocalHost);
+        if (!server.listening()) QSKIP("port 8888 is busy on this machine");
+        QStringList hosts;
+        for (int i = 1; i <= 254; ++i) hosts << QStringLiteral("127.0.0.%1").arg(i);
+        const QList<quint16> ports = LocalProvider::candidatePorts();
+        for (int run = 0; run < 5; ++run) {
+            LocalProvider::DetectOptions opts;
+            opts.localTimeoutMs = 500;
+            opts.lanTimeoutMs = 500;
+            opts.lanHosts = hosts;
+            opts.lanPorts = ports;
+            bool done = false;
+            LocalProvider::DetectOutcome outcome;
+            QElapsedTimer timer;
+            timer.start();
+            LocalProvider::detectAllWithState(this,
+                [&](const LocalProvider::DetectOutcome &o) { outcome = o; done = true; }, opts);
+            QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+            const qint64 elapsed = timer.elapsed();
+            QVERIFY2(outcome.lanComplete, qPrintable(QStringLiteral("run %1 timed out before sweep completed").arg(run)));
+            QVERIFY(!outcome.lanTimedOut);
+            bool found = false;
+            for (const auto &r : outcome.results)
+                if (r.baseUrl == QStringLiteral("http://127.0.0.1:8888/v1") && r.ok()
+                    && r.models.contains(QStringLiteral("qwen-test")))
+                    found = true;
+            QVERIFY2(found, qPrintable(QStringLiteral("run %1: server not found").arg(run)));
+            QVERIFY2(elapsed < 8000,
+                     qPrintable(QStringLiteral("run %1: sweep took %2 ms").arg(run).arg(elapsed)));
+        }
+        // Manual/VM verification of the real #180 scenario (a real LAN /24
+        // sweep with apex host servers reachable at 10.0.2.2:8888/11434).
+        // Opt-in so CI does not depend on external hosts.
+        if (qEnvironmentVariableIsSet("CONSIGLIO_TEST_REAL_LAN")) {
+            for (int run = 0; run < 5; ++run) {
+                LocalProvider::DetectOptions opts;   // real lanHosts()/candidatePorts()
+                bool done = false;
+                LocalProvider::DetectOutcome outcome;
+                QElapsedTimer timer;
+                timer.start();
+                LocalProvider::detectAllWithState(this,
+                    [&](const LocalProvider::DetectOutcome &o) { outcome = o; done = true; }, opts);
+                QTRY_VERIFY_WITH_TIMEOUT(done, 20000);
+                const qint64 elapsed = timer.elapsed();
+                QVERIFY2(outcome.lanComplete, qPrintable(QStringLiteral("real LAN run %1 timed out").arg(run)));
+                QVERIFY(!outcome.lanTimedOut);
+                bool found8888 = false, found11434 = false;
+                for (const auto &r : outcome.results) {
+                    if (r.baseUrl == QStringLiteral("http://10.0.2.2:8888/v1") && r.ok()) found8888 = true;
+                    if (r.baseUrl == QStringLiteral("http://10.0.2.2:11434/v1") && r.ok()) found11434 = true;
+                }
+                qInfo().noquote() << QStringLiteral("REAL-LAN run %1: %2 ms, results=%3")
+                    .arg(run).arg(elapsed).arg(outcome.results.size());
+                QVERIFY2(found8888, qPrintable(QStringLiteral("real LAN run %1: 10.0.2.2:8888 not found").arg(run)));
+                QVERIFY2(found11434, qPrintable(QStringLiteral("real LAN run %1: 10.0.2.2:11434 not found").arg(run)));
+            }
+        }
+    }
+
+    // #180: when the safety cap fires early, partial results are delivered
+    // (not discarded) and the late complete sweep still arrives.
+    void detectAllTimeoutKeepsPartialAndDeliversLateResults() {
+        FakeOpenAi fast;
+        FakeOpenAi slow;
+        slow.mode = QStringLiteral("hang");
+        if (!fast.listening() || !slow.listening()) QSKIP("could not start fake servers");
+        LocalProvider::DetectOptions opts;
+        opts.localTimeoutMs = 200;
+        opts.lanTimeoutMs = 250;   // hanging /v1/models times out at 1500 ms
+        opts.lanCapMs = 500;       // cap fires after the fast server answered
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{fast.port(), slow.port()};
+        bool done = false, late = false;
+        LocalProvider::DetectOutcome first, lateOut;
+        LocalProvider::detectAllWithState(this,
+            [&](const LocalProvider::DetectOutcome &o) { first = o; done = true; }, opts,
+            [&](const LocalProvider::DetectOutcome &o) { lateOut = o; late = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 4000);
+        QVERIFY2(!first.lanComplete, "cap should have fired before the hanging HTTP probe finished");
+        QVERIFY(first.lanTimedOut);
+        bool foundFast = false;
+        for (const auto &r : first.results)
+            if (r.baseUrl == fast.base() && r.ok()) foundFast = true;
+        QVERIFY2(foundFast, "partial results were discarded when the cap fired");
+        QTRY_VERIFY_WITH_TIMEOUT(late, 8000);
+        QVERIFY(lateOut.lanComplete);
+        bool foundFastLate = false;
+        for (const auto &r : lateOut.results)
+            if (r.baseUrl == fast.base() && r.ok()) foundFastLate = true;
+        QVERIFY(foundFastLate);
+    }
+
+    // #180: panel must not say "No model server found" when the scan timed
+    // out (incomplete); it reports the timeout state and only says no server
+    // after the sweep genuinely completes empty.
+    void panelDoesNotReportNoServerOnTimeout() {
+        FakeOpenAi hang;
+        hang.mode = QStringLiteral("hang");
+        if (!hang.listening()) QSKIP("could not start fake server");
+        LocalProviderPanel panel;
+        LocalProvider::DetectOptions opts;
+        opts.localTimeoutMs = 100;
+        opts.lanTimeoutMs = 300;   // hanging HTTP probe times out ~1800 ms
+        opts.lanCapMs = 100;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{hang.port()};
+        opts.includeLocal = false;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 3000);
+        QVERIFY2(!panel.statusText().contains(QStringLiteral("No model server found")),
+                 qPrintable(panel.statusText()));
+        QVERIFY2(panel.statusText().contains(QStringLiteral("taking longer"))
+                     || panel.statusText().contains(QStringLiteral("still checking")),
+                 qPrintable(panel.statusText()));
+        // Late completion of an empty sweep may finally report no server.
+        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains(QStringLiteral("No model server found")), 8000);
+        QVERIFY(!panel.busy());
     }
 
     // Rick's Ollama box: /v1/models lists every installed model, but only one
