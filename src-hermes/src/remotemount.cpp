@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
 
@@ -47,7 +48,27 @@ struct MountRow { QString source, target, fstype; };
 QList<MountRow> readMountRows(const QString &file) {
     QList<MountRow> rows;
     QFile f(file);
-    if (!f.open(QIODevice::ReadOnly)) return rows;
+    if (!f.open(QIODevice::ReadOnly)) {
+        // macOS (and any non-procfs Unix) has no /proc/mounts: parse the BSD
+        // `mount` table ("<source> on <target> (<fstype>, ...)").
+        if (file == QLatin1String("/proc/mounts")) {
+            const QString mountExe = QStandardPaths::findExecutable(QStringLiteral("mount"));
+            if (!mountExe.isEmpty()) {
+                QProcess p;
+                p.start(mountExe, QStringList());
+                if (p.waitForStarted(2000) && p.waitForFinished(5000)) {
+                    static const QRegularExpression re(QStringLiteral("^(.*?) on (.+?) [(]([^,)]+)"));
+                    const QString out = QString::fromUtf8(p.readAllStandardOutput());
+                    for (const QString &line : out.split(QLatin1Char('\n'))) {
+                        const auto m = re.match(line.trimmed());
+                        if (m.hasMatch())
+                            rows.append(MountRow{m.captured(1), m.captured(2), m.captured(3).trimmed()});
+                    }
+                }
+            }
+        }
+        return rows;
+    }
     // /proc/mounts reports st_size == 0 and Qt's atEnd() is already true before
     // the first read on such procfs files, so size/atEnd guarded readLine loops
     // see zero rows. readAll() reads until EOF regardless of the reported size;

@@ -172,7 +172,8 @@ private slots:
     // first read, so atEnd/size-guarded readLine loops saw zero rows. These
     // tests hit the real procfs mount table and a synthetic zero-size FIFO.
     void realProcMountsIsParsedDespiteZeroSize() {
-        QVERIFY(RemoteMount::isMounted(QStringLiteral("/"), QStringLiteral("/proc/mounts")));
+        if (QFileInfo::exists(QStringLiteral("/proc/mounts")))
+            QVERIFY(RemoteMount::isMounted(QStringLiteral("/"), QStringLiteral("/proc/mounts")));
         RemoteMount::setMountsFileForTests(QString());
         QVERIFY(RemoteMount::isMounted(QStringLiteral("/")));
         QVERIFY(!RemoteMount::isMounted(QStringLiteral("/definitely-not-a-mount-point-xyz")));
