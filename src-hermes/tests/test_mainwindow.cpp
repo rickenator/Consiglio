@@ -73,6 +73,14 @@ QByteArray readAllBytes(const QString &path) {
     return f.readAll();
 }
 
+static QVariantMap settingsSnapshot() {
+    QSettings s;
+    s.sync();
+    QVariantMap m;
+    for (const QString &k : s.allKeys()) m.insert(k, s.value(k));
+    return m;
+}
+
 // Saves/restores the QSettings keys, live appearance and Hermes config a
 // Settings-dialog test touches, so tests stay independent.
 struct SettingsTestState {
@@ -4155,7 +4163,7 @@ private slots:
         QVERIFY(!cancel->accessibleName().isEmpty());
         QVERIFY(!cancel->toolTip().isEmpty());
 
-        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QVariantMap settingsBefore = settingsSnapshot();
         const QByteArray hermesBefore = readAllBytes(state.hermesCfg);
         const int histBefore = ConfigHistory::instance().history().size();
 
@@ -4240,7 +4248,7 @@ private slots:
         QCOMPARE(fonts.chatPx(), 18);
         QVERIFY(!dlg.isDirty());
         QVERIFY(!save->isEnabled());
-        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+        QCOMPARE(settingsSnapshot(), settingsBefore);
         QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
         QCOMPARE(ConfigHistory::instance().history().size(), histBefore);
         SettingsDialog::setDiscardConfirmHandler({});
@@ -4252,7 +4260,7 @@ private slots:
         SettingsTestState state;
         const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
         const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
-        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QVariantMap settingsBefore = settingsSnapshot();
         const QByteArray hermesBefore = readAllBytes(state.hermesCfg);
         FontSettings fonts;
 
@@ -4280,7 +4288,7 @@ private slots:
             QVERIFY(light->isChecked() && !dark->isChecked());
             QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
             QVERIFY(!dlg.isDirty());
-            QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+            QCOMPARE(settingsSnapshot(), settingsBefore);
             QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
             QCOMPARE(ConfigHistory::instance().history().size(), baseCount);
         }
@@ -4306,7 +4314,7 @@ private slots:
             QCOMPARE(asked, 2);
             QVERIFY(light->isChecked() && !dark->isChecked());
             QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
-            QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+            QCOMPARE(settingsSnapshot(), settingsBefore);
             QCOMPARE(readAllBytes(state.hermesCfg), hermesBefore);
             QCOMPARE(ConfigHistory::instance().history().size(), baseCount);
         }
@@ -4319,7 +4327,7 @@ private slots:
         SettingsTestState state;
         const QString hermesHome = QString::fromLocal8Bit(qgetenv("HERMES_HOME"));
         const int baseCount = seedSettingsBaseline(hermesHome, state.hermesCfg);
-        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QVariantMap settingsBefore = settingsSnapshot();
         FontSettings fonts;
         {
             SettingsDialog dlg(nullptr, &fonts);
@@ -4384,7 +4392,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
         }
 
-        QVERIFY(readAllBytes(QSettings().fileName()) != settingsBefore);
+        QVERIFY(settingsSnapshot() != settingsBefore);
         const auto commits = ConfigHistory::instance().history();
         QCOMPARE(commits.size(), baseCount + 1);
         QVERIFY2(commits.first().message.contains(QStringLiteral("Consiglio settings saved")),
@@ -4479,7 +4487,7 @@ private slots:
         dark->click();
         QVERIFY(dlg.isDirty());
         QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
-        const QByteArray settingsBefore = readAllBytes(QSettings().fileName());
+        const QVariantMap settingsBefore = settingsSnapshot();
 
         // External drift so the manual snapshot action has something to commit.
         {
@@ -4496,7 +4504,7 @@ private slots:
         QVERIFY(ConfigHistory::instance().history().first().message.contains(QStringLiteral("Manual snapshot")));
         QVERIFY(dlg.isDirty());
         QCOMPARE(Theme::instance().mode(), Theme::Mode::Dark);
-        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+        QCOMPARE(settingsSnapshot(), settingsBefore);
 
         SettingsDialog::setDiscardConfirmHandler([](QWidget *) { return true; });
         dlg.reject();
@@ -4504,7 +4512,7 @@ private slots:
         QVERIFY(light->isChecked() && !dark->isChecked());
         QCOMPARE(Theme::instance().mode(), Theme::Mode::Light);
         QCOMPARE(ConfigHistory::instance().history().size(), baseCount + 1);
-        QCOMPARE(readAllBytes(QSettings().fileName()), settingsBefore);
+        QCOMPARE(settingsSnapshot(), settingsBefore);
         SettingsDialog::setDiscardConfirmHandler({});
     }
 
@@ -4525,14 +4533,25 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!dlg.isVisible(), 3000);
 
         const QString xdg = m_dir.filePath(QStringLiteral("config"));
-        QVERIFY2(QSettings().fileName().startsWith(xdg), qPrintable(QSettings().fileName()));
+        const QString qsPath = QSettings().fileName();
+#if defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+        // Native macOS QSettings uses ~/Library/Preferences/*.plist (XDG is
+        // only honoured for the IniFormat used by --sandbox).
+        QVERIFY2(qsPath.contains(QStringLiteral("ConsiglioMainWindowTest")), qPrintable(qsPath));
+        QVERIFY2(ConfigHistory::consiglioSettingsPath() == QDir::cleanPath(qsPath),
+                 qPrintable(ConfigHistory::consiglioSettingsPath()));
+        QVERIFY2(ConfigHistory::repoDir().startsWith(QFileInfo(qsPath).absolutePath()),
+                 qPrintable(ConfigHistory::repoDir()));
+#else
+        QVERIFY2(qsPath.startsWith(xdg), qPrintable(qsPath));
         QVERIFY2(ConfigHistory::consiglioSettingsPath().startsWith(xdg),
                  qPrintable(ConfigHistory::consiglioSettingsPath()));
         QVERIFY2(ConfigHistory::repoDir().startsWith(xdg), qPrintable(ConfigHistory::repoDir()));
+#endif
         QVERIFY2(ConfigHistory::hermesConfigPath().startsWith(m_dir.filePath(QStringLiteral("hermes-home"))),
                  qPrintable(ConfigHistory::hermesConfigPath()));
         QVERIFY(!ConfigHistory::repoDir().startsWith(QDir(QDir::homePath()).filePath(QStringLiteral(".hermes"))));
-        QVERIFY(readAllBytes(ConfigHistory::consiglioSettingsPath()).contains("theme=dark"));
+        QCOMPARE(QSettings().value(QStringLiteral("appearance/theme")).toString(), QStringLiteral("dark"));
         QCOMPARE(ConfigHistory::instance().history().size(), baseCount + 1);
     }
 };
