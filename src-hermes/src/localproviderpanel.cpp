@@ -162,10 +162,18 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     l->addWidget(m_setup, 0, Qt::AlignLeft);
     connect(m_setup, &QPushButton::clicked, this, &LocalProviderPanel::setupRequested);
 
+    auto *currentRow = new QHBoxLayout();
+    currentRow->setSpacing(th().px(8));
     m_current = mkLabel(tr("Reading Hermes's current model…"), "muted", this);
     m_current->setObjectName(QStringLiteral("providerCurrent"));
     m_current->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    l->addWidget(m_current);
+    m_checkCurrent = mkButton(tr("Check Current"), "search-check",
+                              tr("Check the endpoint Hermes is configured to use right now"), this);
+    m_checkCurrent->setObjectName(QStringLiteral("providerCheckCurrent"));
+    m_checkCurrent->setVisible(false);
+    currentRow->addWidget(m_current, 1);
+    currentRow->addWidget(m_checkCurrent, 0, Qt::AlignVCenter);
+    l->addLayout(currentRow);
 
     l->addWidget(mkLabel(tr("SERVER"), "section", this));
     m_presets = new QButtonGroup(this);
@@ -202,6 +210,23 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     m_hint = mkLabel(QString(), "faint", this);
     l->addWidget(m_hint);
 
+    m_rememberedRow = new QWidget(this);
+    m_rememberedRow->setObjectName(QStringLiteral("providerRememberedRow"));
+    auto *rememberedLayout = new QHBoxLayout(m_rememberedRow);
+    rememberedLayout->setContentsMargins(0, 0, 0, 0);
+    rememberedLayout->setSpacing(th().px(8));
+    rememberedLayout->addWidget(mkLabel(tr("Recent servers"), "faint", m_rememberedRow));
+    m_remembered = new QComboBox(m_rememberedRow);
+    m_remembered->setObjectName(QStringLiteral("providerRemembered"));
+    m_remembered->setMinimumWidth(th().px(220));
+    ui::describe(m_remembered, tr("Recent servers"),
+                 tr("Pick a server you checked, used, or Hermes is configured for"));
+    rememberedLayout->addWidget(m_remembered, 1);
+    m_rememberedRow->setVisible(false);
+    l->addWidget(m_rememberedRow);
+    connect(m_remembered, QOverload<int>::of(&QComboBox::activated), this,
+            [this](int index) { chooseRemembered(index); });
+
     l->addWidget(mkLabel(tr("MODEL"), "section", this));
     auto *modelRow = new QHBoxLayout();
     modelRow->setSpacing(th().px(8));
@@ -216,10 +241,24 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     modelRow->addWidget(m_apply);
     l->addLayout(modelRow);
 
+    auto *statusRow = new QHBoxLayout();
+    statusRow->setSpacing(th().px(8));
+    m_busyIndicator = new QLabel(this);
+    m_busyIndicator->setObjectName(QStringLiteral("providerBusyIndicator"));
+    m_busyIndicator->setProperty("role", "faint");
+    m_busyIndicator->setVisible(false);
     m_status = mkLabel(tr("Pick a server and click Check."), "faint", this);
     m_status->setObjectName(QStringLiteral("providerStatus"));
     m_status->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    l->addWidget(m_status);
+    statusRow->addWidget(m_busyIndicator, 0, Qt::AlignTop);
+    statusRow->addWidget(m_status, 1);
+    l->addLayout(statusRow);
+    m_busyTimer = new QTimer(this);
+    m_busyTimer->setInterval(250);
+    connect(m_busyTimer, &QTimer::timeout, this, [this]() {
+        m_busyStep = (m_busyStep + 1) % 4;
+        m_busyIndicator->setText(QStringLiteral("⏳ %1%2").arg(m_busyActivity, QString(m_busyStep, QLatin1Char('.'))));
+    });
     m_contextWarning = mkLabel(QString(), "warning", this);
     m_contextWarning->setObjectName(QStringLiteral("providerContextWarning"));
     m_contextWarning->setWordWrap(true);
@@ -258,8 +297,10 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     connect(m_url, &QLineEdit::returnPressed, this, &LocalProviderPanel::check);
     connect(m_check, &QPushButton::clicked, this, &LocalProviderPanel::check);
     connect(m_detect, &QPushButton::clicked, this, &LocalProviderPanel::detect);
+    connect(m_checkCurrent, &QPushButton::clicked, this, &LocalProviderPanel::checkCurrent);
     connect(m_apply, &QPushButton::clicked, this, &LocalProviderPanel::apply);
     connect(m_backups, &QPushButton::clicked, this, &LocalProviderPanel::openBackups);
+    rebuildRemembered();
     selectPreset(QStringLiteral("ollama"));
 
     // Where Hermes runs decides whether this applies at all. Finding a local
@@ -319,15 +360,63 @@ QStringList LocalProviderPanel::models() const {
 QString LocalProviderPanel::statusText() const { return m_status->text(); }
 QString LocalProviderPanel::currentText() const { return m_current->text(); }
 
+QStringList LocalProviderPanel::rememberedUrls() const {
+    return LocalProvider::rememberedEndpoints();
+}
+int LocalProviderPanel::rememberedCount() const {
+    return m_remembered ? m_remembered->count() : 0;
+}
+QString LocalProviderPanel::rememberedUrl(int index) const {
+    if (!m_remembered || index < 0 || index >= m_remembered->count()) return QString();
+    return m_remembered->itemData(index).toString();
+}
+void LocalProviderPanel::chooseRemembered(int index) {
+    const QString target = rememberedUrl(index);
+    if (target.isEmpty() || !m_available || m_busy) return;
+    if (m_remembered) m_remembered->setCurrentIndex(index);
+    setUrl(target);
+    check();
+}
+void LocalProviderPanel::checkCurrent() {
+    if (m_currentBaseUrl.isEmpty()) return;
+    setUrl(m_currentBaseUrl);
+    check();
+}
+
 void LocalProviderPanel::setStatus(const QString &text, const QString &role) {
     m_status->setText(text);
     m_status->setProperty("role", role);
     repolish(m_status);
 }
 
-void LocalProviderPanel::setBusy(bool busy) {
+void LocalProviderPanel::setBusy(bool busy, const QString &activity) {
     m_busy = busy;
+    if (busy) {
+        m_busyActivity = activity.isEmpty() ? tr("Working") : activity;
+        m_busyStep = 0;
+        m_busyIndicator->setText(QStringLiteral("⏳ %1").arg(m_busyActivity));
+        m_busyIndicator->setVisible(true);
+        m_busyTimer->start();
+    } else {
+        m_busyTimer->stop();
+        m_busyIndicator->setVisible(false);
+        m_busyIndicator->clear();
+    }
     updateButtons();
+}
+
+void LocalProviderPanel::rebuildRemembered() {
+    if (!m_remembered || !m_rememberedRow) return;
+    const QStringList urls = LocalProvider::rememberedEndpoints();
+    m_remembered->clear();
+    for (const QString &url : urls) {
+        const QString label = url == m_currentBaseUrl
+            ? tr("%1  (Hermes now uses)").arg(url)
+            : url;
+        m_remembered->addItem(label, url);
+    }
+    m_rememberedRow->setVisible(!urls.isEmpty());
+    m_remembered->setEnabled(m_available && !m_busy && !urls.isEmpty());
 }
 
 void LocalProviderPanel::updateButtons() {
@@ -336,12 +425,16 @@ void LocalProviderPanel::updateButtons() {
                        static_cast<QWidget *>(m_detect), static_cast<QWidget *>(m_model)})
         w->setEnabled(on);
     for (auto *b : m_presets->buttons()) b->setEnabled(on);
+    if (m_remembered) m_remembered->setEnabled(on && m_remembered->count() > 0);
+    if (m_checkCurrent)
+        m_checkCurrent->setEnabled(on && m_hermesReady && !m_currentBaseUrl.isEmpty());
     m_apply->setEnabled(on && m_hermesReady && !m_checkedUrl.isEmpty() && m_model->count() > 0);
     m_backups->setEnabled(m_available && m_hermesReady);
 }
 
 void LocalProviderPanel::check() {
     if (!m_available || m_busy) return;
+    ++m_detectGeneration;   // a new user action supersedes any in-flight Detect
     QString error;
     const QString base = LocalProvider::normalizeBaseUrl(url(), &error);
     if (base.isEmpty()) {
@@ -349,7 +442,7 @@ void LocalProviderPanel::check() {
         return;
     }
     m_url->setText(base);
-    setBusy(true);
+    setBusy(true, tr("Checking"));
     setStatus(tr("Asking %1 for its models…").arg(base), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
     LocalProvider::probe(base, this, [self](const LocalProvider::ProbeResult &r) {
@@ -364,6 +457,8 @@ void LocalProviderPanel::check() {
             return;
         }
         self->m_checkedUrl = r.baseUrl;
+        LocalProvider::rememberEndpoint(r.baseUrl);
+        self->rebuildRemembered();
         self->m_contexts = r.contextLengths;
         self->m_model->addItems(r.orderedModels());
         self->updateContextWarning();
@@ -377,17 +472,69 @@ void LocalProviderPanel::check() {
     });
 }
 
+QStringList LocalProviderPanel::resultNames(const QList<LocalProvider::ProbeResult> &results) {
+    QStringList names;
+    for (const auto &r : results) {
+        if (r.ok())
+            names << QStringLiteral("%1 (%2)").arg(r.baseUrl).arg(r.models.size());
+        else
+            names << tr("%1 (no models loaded)").arg(r.baseUrl);
+    }
+    return names;
+}
+
+void LocalProviderPanel::applyFoundResult(const LocalProvider::ProbeResult &best) {
+    const auto presets = LocalProvider::presets();
+    int presetIdx = -1;
+    for (int i = 0; i < presets.size(); ++i) {
+        if (!presets[i].baseUrl.isEmpty()
+            && LocalProvider::normalizeBaseUrl(presets[i].baseUrl) == best.baseUrl) {
+            presetIdx = i;
+            break;
+        }
+    }
+    if (presetIdx >= 0) {
+        selectPreset(presets[presetIdx].id);
+    } else {
+        if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom")))
+            custom->setChecked(true);
+        m_url->setText(best.baseUrl);
+        m_hint->setText(tr("Found automatically — a server running on this computer or your network."));
+    }
+    m_checkedUrl = best.baseUrl;
+    m_contexts = best.contextLengths;
+    m_model->clear();
+    m_model->addItems(best.orderedModels());
+    updateContextWarning();
+}
+
 void LocalProviderPanel::detect() {
     if (!m_available || m_busy) return;
-    setBusy(true);
-    setStatus(tr("Looking for model servers on this computer and your network…"), QStringLiteral("faint"));
+    const int generation = ++m_detectGeneration;
+    setBusy(true, tr("Scanning"));
+    setStatus(tr("Scanning this computer and your local network for model servers…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
-    LocalProvider::detectAll(this, [self](const QList<LocalProvider::ProbeResult> &results) {
-        if (!self) return;
-        self->setBusy(false);
+
+    // One place to render a scan outcome, whether it is the first (possibly
+    // timed-out partial) delivery or the late complete sweep.
+    auto applyOutcome = [self, generation](const LocalProvider::DetectOutcome &out) {
+        if (!self || self->m_detectGeneration != generation) return;
+        if (self->m_busy) self->setBusy(false);
+        const auto &results = out.results;
         if (results.isEmpty()) {
+            if (!out.lanComplete) {
+                // Timed out before the sweep finished: do NOT claim there is no
+                // server; report the partial/timeout state and let late
+                // results arrive.
+                self->setStatus(tr("Network scan is taking longer than expected — still checking your local network. "
+                                   "Any server it finds will appear here; you can also enter an address and click Check."),
+                                QStringLiteral("faint"));
+                self->updateButtons();
+                return;
+            }
             self->setStatus(tr("No model server found on this computer or the local network (Ollama 11434, LM Studio 1234, "
-                               "llama.cpp / vLLM 8080 / 8000…). Start one, or enter its address."),
+                               "llama.cpp / vLLM 8080 / 8000, TensorFold 8888…). Start one, enter its address "
+                               "(host:port works), or check a recent/current server."),
                             QStringLiteral("error"));
             self->updateButtons();
             return;
@@ -397,56 +544,54 @@ void LocalProviderPanel::detect() {
             return 0;
         }();
         const LocalProvider::ProbeResult &best = results.at(firstOk);
-        const auto presets = LocalProvider::presets();
-        int presetIdx = -1;
-        for (int i = 0; i < presets.size(); ++i) {
-            if (!presets[i].baseUrl.isEmpty()
-                && LocalProvider::normalizeBaseUrl(presets[i].baseUrl) == best.baseUrl) {
-                presetIdx = i;
-                break;
-            }
-        }
-        if (presetIdx >= 0) {
-            self->selectPreset(presets[presetIdx].id);
-        } else {
-            if (auto *custom = self->findChild<QRadioButton *>(QStringLiteral("preset_custom")))
-                custom->setChecked(true);
-            self->m_url->setText(best.baseUrl);
-            self->m_checkedUrl.clear();
-            self->m_hint->setText(tr("Found automatically — a server running on this computer or your network."));
-        }
-        self->m_checkedUrl = best.baseUrl;
-        self->m_contexts = best.contextLengths;
-        self->m_model->clear();
-        self->m_model->addItems(best.orderedModels());
-        self->updateContextWarning();
-        QStringList names;
-        for (const auto &r : results) {
-            if (r.ok()) {
-                names << QStringLiteral("%1 (%2)").arg(r.baseUrl).arg(r.models.size());
-            } else {
-                names << tr("%1 (no models loaded)").arg(r.baseUrl);
-            }
-        }
+        self->applyFoundResult(best);
+        const QStringList names = resultNames(results);
+        const QString partialNote = out.lanComplete ? QString()
+                                                    : QLatin1Char(' ') + tr("Still scanning the local network…");
         if (best.ok()) {
             QString note;
             if (!best.runningModels.isEmpty())
                 note = tr(" Loaded now: %1.").arg(best.runningModels.join(QStringLiteral(", ")));
-            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note),
+            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note)
+                                + partialNote,
                             QStringLiteral("faint"));
         } else {
             self->setStatus(tr("Found %1, but no model is loaded. Load or pull one, then Detect again.")
-                                .arg(names.join(QStringLiteral(", "))),
+                                .arg(names.join(QStringLiteral(", "))) + partialNote,
                             QStringLiteral("error"));
         }
         self->updateButtons();
-    });
+    };
+
+    auto progress = [self, generation](const QList<LocalProvider::ProbeResult> &found) {
+        if (!self || self->m_detectGeneration != generation) return;
+        if (!self->m_busy) return;
+        if (found.isEmpty()) return;
+        const QStringList names = resultNames(found);
+        for (const auto &r : found) {
+            if (!r.ok()) continue;
+            if (self->m_checkedUrl != r.baseUrl) self->applyFoundResult(r);
+            break;
+        }
+        self->setStatus(tr("Scanning… found so far: %1").arg(names.join(QStringLiteral(", "))),
+                        QStringLiteral("faint"));
+    };
+    LocalProvider::DetectOptions opts = m_detectOptions;
+    opts.progress = progress;
+    LocalProvider::detectAllWithState(this,
+        [applyOutcome](const LocalProvider::DetectOutcome &out) { applyOutcome(out); },
+        opts,
+        [self, generation, applyOutcome](const LocalProvider::DetectOutcome &out) {
+            if (!self || self->m_detectGeneration != generation) return;
+            applyOutcome(out);
+        });
 }
 
 void LocalProviderPanel::apply() {
     if (!m_available || !m_hermesReady || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    ++m_detectGeneration;   // applying supersedes any in-flight Detect late results
     const QString base = m_checkedUrl, model = m_model->currentText();
-    setBusy(true);
+    setBusy(true, tr("Applying"));
     setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
     HermesConfig::apply(LocalProvider::hermesSettings(base, model), this,
@@ -458,6 +603,8 @@ void LocalProviderPanel::apply() {
                 self->setStatus(tr("Nothing was changed."), QStringLiteral("faint"));
                 return;
             case HermesConfig::Outcome::Unchanged:
+                LocalProvider::rememberEndpoint(base);
+                self->rebuildRemembered();
                 self->setStatus(tr("Hermes already uses %1 at %2.").arg(model, base), QStringLiteral("faint"));
                 emit self->applied(model, base);
                 return;
@@ -469,6 +616,8 @@ void LocalProviderPanel::apply() {
                 self->refreshCurrent();
                 return;
             case HermesConfig::Outcome::Applied: {
+                LocalProvider::rememberEndpoint(base);
+                self->rebuildRemembered();
                 QString text = r.backupPath.isEmpty()
                     ? tr("✓ Hermes now uses %1 at %2.")
                           .arg(model, base)
@@ -504,6 +653,13 @@ void LocalProviderPanel::refreshCurrent() {
             } else if (provider.oldValue == QLatin1String("custom") && base.wasSet) {
                 self->m_current->setText(tr("Hermes now uses: %1 at %2").arg(model.wasSet ? model.oldValue : tr("(no model)"),
                                                                           base.oldValue));
+                self->m_currentBaseUrl = LocalProvider::normalizeBaseUrl(base.oldValue);
+                if (!self->m_currentBaseUrl.isEmpty()) {
+                    LocalProvider::rememberEndpoint(self->m_currentBaseUrl);
+                    self->rebuildRemembered();
+                }
+                self->m_checkCurrent->setVisible(!self->m_currentBaseUrl.isEmpty());
+                self->updateButtons();
             } else {
                 self->m_current->setText(tr("Hermes now uses: %1 (%2)").arg(model.wasSet ? model.oldValue : tr("(no model)"),
                                                                          provider.wasSet ? provider.oldValue : tr("auto")));

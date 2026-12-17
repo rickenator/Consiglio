@@ -253,6 +253,12 @@ needs a configured model provider.
   - executable resolution;
   - health and updates (`hermes doctor`, `hermes status`, `hermes update --check`, `hermes update`);
   - provider setup (`hermes setup`, `hermes model`, run in a terminal);
+  - Model Provider (`Connect a Local Model`) scans this computer and one `/24` per
+    attached LAN interface over the usual local-LLM ports (`11434`, `1234`, `8080`,
+    `8000`, `8081`, `8084`, `8888`, `11435`) with a bounded sweep, streams progress and
+    results as they arrive (loopback first), accepts a custom `host:port` or URL, and
+    keeps a short list of recent servers plus Hermes's currently configured endpoint so
+    it stays selectable even when the scan can't reach it;
   - updates;
   - `hermes config show` rendered as sections, and `hermes config set`.
   API keys are never displayed.

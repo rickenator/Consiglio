@@ -10,12 +10,17 @@
 #include <QNetworkRequest>
 #include <QNetworkInterface>
 #include <QPointer>
+#include <QSettings>
 #include <QSharedPointer>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUrl>
 
 #include <algorithm>
+
+#ifdef Q_OS_UNIX
+#include <sys/resource.h>
+#endif
 
 namespace LocalProvider {
 
@@ -246,7 +251,7 @@ void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> do
 }
 
 QList<quint16> candidatePorts() {
-    return {11434, 1234, 8080, 8000, 8081, 8084};
+    return {11434, 1234, 8080, 8000, 8081, 8084, 8888, 11435};
 }
 
 QStringList lanHosts() {
@@ -290,22 +295,45 @@ QStringList lanHosts() {
 
 namespace {
 
+// A /24 x 8 candidate ports is 2032 TCP connects. At 128 concurrent sockets
+// with a 500 ms connect timeout the worst case was 16 waves (~8 s), which
+// raced and lost against the old hard cap and silently discarded reachable
+// servers. 512 concurrent sockets keeps the worst case to 4 waves (~2 s,
+// well inside the adaptive cap) while staying under the common 1024-fd limit.
+constexpr int kScanConcurrency = 512;
+
+// Stay safely under the process's open-file limit (macOS often has a soft
+// limit of 256, Linux 1024): leave headroom for HTTP probes and the app.
+int scanConcurrency()
+{
+#ifdef Q_OS_UNIX
+    struct rlimit rl;
+    if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        const int usable = int(qMin<rlim_t>(rl.rlim_cur, rlim_t(4096))) - 128;
+        return qBound(64, usable, kScanConcurrency);
+    }
+#endif
+    return kScanConcurrency;
+}
+
 // TCP connect sweep: only hosts that accept a connection on one of the ports
 // are worth an HTTP request, so a silent host costs one failed SYN, not a
-// full HTTP timeout.
+// full HTTP timeout. `opened` fires as soon as a port connects so HTTP probes
+// can start immediately instead of waiting for the whole sweep.
 class PortScan : public QObject {
 public:
     PortScan(const QStringList &hosts, const QList<quint16> &ports, int timeoutMs, QObject *parent)
-        : QObject(parent), m_timeout(timeoutMs) {
+        : QObject(parent), m_timeout(timeoutMs), m_concurrency(scanConcurrency()) {
         for (const QString &h : hosts)
             for (quint16 p : ports) m_todo.append({h, p});
     }
     void start() { pump(); }
+    std::function<void(const QString &host, quint16 port)> opened;
     std::function<void(const QList<QPair<QString, quint16>> &)> finished;
 
 private:
     void pump() {
-        while (m_active < 128 && !m_todo.isEmpty()) {
+        while (m_active < m_concurrency && !m_todo.isEmpty()) {
             const auto target = m_todo.takeFirst();
             auto *sock = new QTcpSocket(this);
             auto settled = QSharedPointer<bool>::create(false);
@@ -313,7 +341,10 @@ private:
             auto settle = [this, sock, settled](bool connected, const QString &host, quint16 port) {
                 if (*settled) return;
                 *settled = true;
-                if (connected) m_open.append({host, port});
+                if (connected) {
+                    m_open.append({host, port});
+                    if (opened) opened(host, port);
+                }
                 sock->abort();
                 sock->deleteLater();
                 --m_active;
@@ -334,79 +365,246 @@ private:
     }
 
     int m_timeout = 500;
+    int m_concurrency = kScanConcurrency;
     int m_active = 0;
     bool m_done = false;
     QList<QPair<QString, quint16>> m_todo;
     QList<QPair<QString, quint16>> m_open;
 };
 
-// GET /v1/models from each open port; keep the OpenAI-compatible answers.
-void probeOpen(const QList<QPair<QString, quint16>> &open, QObject *context,
-               std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
-    auto results = QSharedPointer<QList<ProbeResult>>::create();
-    auto pending = QSharedPointer<int>::create(open.size());
-    if (open.isEmpty()) {
-        QTimer::singleShot(0, context, [done, results]() { done(*results); });
-        return;
-    }
-    for (const auto &o : open) {
-        const QString base = QStringLiteral("http://%1:%2/v1").arg(o.first).arg(o.second);
-        probe(base, context, [results, pending, done](const ProbeResult &r) {
-            if (r.ok() || r.error == ProbeError::NoModels) results->append(r);
-            if (--*pending == 0) done(*results);
-        }, timeoutMs);
-    }
-}
-
 } // namespace
 
-void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
-                std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
+void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                      std::function<void(const ProbeResult &)> onResult,
+                      std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
+    // HTTP /v1/models probing starts as soon as each TCP port opens, so a
+    // slow sweep over unreachable hosts can never hold a found server hostage
+    // until the whole /24 has settled.
+    struct State {
+        int pendingHttp = 0;
+        bool sweepDone = false;
+        bool delivered = false;
+        QList<ProbeResult> results;
+        std::function<void(const ProbeResult &)> onResult;
+        std::function<void(const QList<ProbeResult> &)> done;
+        void maybeDone() {
+            if (delivered || !sweepDone || pendingHttp > 0) return;
+            delivered = true;
+            if (done) done(results);
+        }
+    };
+    auto st = QSharedPointer<State>::create();
+    st->onResult = onResult;
+    st->done = done;
     auto *scan = new PortScan(hosts, ports, timeoutMs, context);
-    scan->finished = [scan, context, done, timeoutMs](const QList<QPair<QString, quint16>> &open) {
+    scan->opened = [st, context, timeoutMs](const QString &host, quint16 port) {
+        const QString base = QStringLiteral("http://%1:%2/v1").arg(host).arg(port);
+        ++st->pendingHttp;
+        probe(base, context, [st](const ProbeResult &r) {
+            if (r.ok() || r.error == ProbeError::NoModels) {
+                st->results.append(r);
+                if (st->onResult) st->onResult(r);
+            }
+            --st->pendingHttp;
+            st->maybeDone();
+        }, timeoutMs * 6);
+    };
+    scan->finished = [scan, st](const QList<QPair<QString, quint16>> &) {
         scan->deleteLater();
-        probeOpen(open, context, done, timeoutMs * 6);
+        st->sweepDone = true;
+        st->maybeDone();
     };
     scan->start();
 }
 
-void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
-               int localTimeoutMs, int lanTimeoutMs) {
+void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                std::function<void(const QList<ProbeResult> &)> done, int timeoutMs) {
+    probeHostsStream(hosts, ports, context, {}, done, timeoutMs);
+}
+
+namespace {
+
+// Worst-case time for `targets` TCP connects in waves of kScanConcurrency,
+// plus the HTTP probe budget, plus margin. Floored so the default /24 sweep
+// gets a generous 12 s safety net while a normal sweep finishes in a few
+// seconds and completes immediately.
+int defaultLanCapMs(qint64 targets, int lanTimeoutMs)
+{
+    const qint64 t = qMax(1, lanTimeoutMs);
+    const qint64 concurrency = qMax(1, scanConcurrency());
+    const qint64 waves = (targets + concurrency - 1) / concurrency;
+    const qint64 sweepMs = waves * t;
+    const qint64 httpMs = t * 6;
+    return int(qBound<qint64>(12000, sweepMs + httpMs + 3000, 60000));
+}
+
+} // namespace
+
+void detectAllWithState(QObject *context, std::function<void(const DetectOutcome &)> done,
+                        const DetectOptions &options,
+                        std::function<void(const DetectOutcome &)> lateDone) {
+    const int localTimeoutMs = options.localTimeoutMs;
+    const int lanTimeoutMs = options.lanTimeoutMs;
+    QStringList urls;
+    if (options.includeLocal)
+        for (const Preset &p : presets()) if (!p.baseUrl.isEmpty()) urls << p.baseUrl;
     auto local = QSharedPointer<QList<ProbeResult>>::create();
+    auto localReady = QSharedPointer<QList<bool>>::create();
+    for (int i = 0; i < urls.size(); ++i) {
+        local->append(ProbeResult());
+        localReady->append(false);
+    }
     auto lan = QSharedPointer<QList<ProbeResult>>::create();
-    auto pending = QSharedPointer<int>::create(2);
-    auto finish = [local, lan, pending, done]() {
-        if (--*pending != 0) return;
+    auto localDone = QSharedPointer<bool>::create(false);
+    auto lanSettled = QSharedPointer<bool>::create(false);   // completed or timed out
+    auto lanComplete = QSharedPointer<bool>::create(false);  // sweep truly completed
+    auto lanTimedOut = QSharedPointer<bool>::create(false);
+    auto delivered = QSharedPointer<bool>::create(false);
+    auto lateDelivered = QSharedPointer<bool>::create(false);
+    auto combine = [local, lan, localReady]() {
         QList<ProbeResult> out;
-        for (const ProbeResult &r : *local)
+        for (int i = 0; i < local->size(); ++i) {
+            if (!localReady->at(i)) continue;
+            const ProbeResult &r = local->at(i);
             if (r.ok() || r.error == ProbeError::NoModels) out.append(r);
+        }
         for (const ProbeResult &r : *lan) {
+            if (!(r.ok() || r.error == ProbeError::NoModels)) continue;
             bool dup = false;
             for (const ProbeResult &x : out) if (x.baseUrl == r.baseUrl) { dup = true; break; }
             if (!dup) out.append(r);
         }
         // Servers that listed models first, then servers with none loaded.
         std::stable_partition(out.begin(), out.end(), [](const ProbeResult &r) { return r.ok(); });
-        done(out);
+        return out;
     };
-    detect(context, [local, finish](const QList<ProbeResult> &r) { *local = r; finish(); }, localTimeoutMs);
-    const QStringList hosts = lanHosts();
-    if (hosts.isEmpty()) {
-        QTimer::singleShot(0, context, [finish]() { finish(); });
+    auto notifyProgress = [combine, options]() {
+        if (options.progress) options.progress(combine());
+    };
+    auto makeOutcome = [combine, lanComplete, lanTimedOut]() {
+        DetectOutcome o;
+        o.results = combine();
+        o.lanComplete = *lanComplete;
+        o.lanTimedOut = *lanTimedOut;
+        return o;
+    };
+    auto tryFinish = [delivered, localDone, lanSettled, makeOutcome, done]() {
+        if (*delivered || !*localDone || !*lanSettled) return;
+        *delivered = true;
+        if (done) done(makeOutcome());
+    };
+
+    if (urls.isEmpty()) {
+        *localDone = true;
+        QTimer::singleShot(0, context, tryFinish);
+    } else {
+        auto localLeft = QSharedPointer<int>::create(urls.size());
+        for (int i = 0; i < urls.size(); ++i) {
+            probe(urls[i], context, [local, localReady, localLeft, localDone, i, tryFinish, notifyProgress](const ProbeResult &r) {
+                (*local)[i] = r;
+                (*localReady)[i] = true;
+                notifyProgress();
+                if (--*localLeft == 0) {
+                    *localDone = true;
+                    tryFinish();
+                }
+            }, localTimeoutMs);
+        }
+    }
+
+    const QStringList hosts = options.lanHosts.isEmpty() ? lanHosts() : options.lanHosts;
+    const QList<quint16> ports = options.lanPorts.isEmpty() ? candidatePorts() : options.lanPorts;
+    if (hosts.isEmpty() || ports.isEmpty()) {
+        *lanComplete = true;
+        *lanSettled = true;
+        QTimer::singleShot(0, context, tryFinish);
         return;
     }
     // Bound the LAN part: a slow or odd subnet must not hold the whole probe
-    // (and the model list) hostage; whatever loopback results exist still land.
-    auto lanDone = QSharedPointer<bool>::create(false);
-    auto deliverLan = [lan, lanDone, finish](const QList<ProbeResult> &r) {
-        if (*lanDone) return;
-        *lanDone = true;
-        *lan = r;
-        finish();
-    };
-    probeHosts(hosts, candidatePorts(), context, [deliverLan](const QList<ProbeResult> &r) { deliverLan(r); },
-               lanTimeoutMs);
-    QTimer::singleShot(qMax(4000, lanTimeoutMs * 16), context, [deliverLan]() { deliverLan(QList<ProbeResult>()); });
+    // (and the model list) hostage, but the cap must never discard results.
+    // With 512 concurrent connects a /24 x 8 sweep settles in ~4 waves; the
+    // adaptive cap only fires on a genuinely pathological network.
+    const int capMs = options.lanCapMs > 0
+        ? options.lanCapMs
+        : defaultLanCapMs(qint64(hosts.size()) * qint64(ports.size()), lanTimeoutMs);
+    QPointer<QTimer> capTimer = new QTimer(context);
+    capTimer->setSingleShot(true);
+    QObject::connect(capTimer, &QTimer::timeout, context, [capTimer, delivered, lanComplete, lanSettled,
+                                                           lanTimedOut, tryFinish, notifyProgress]() {
+        if (capTimer) capTimer->deleteLater();
+        if (*lanComplete) return;
+        *lanTimedOut = true;
+        *lanSettled = true;
+        notifyProgress();
+        tryFinish();
+    });
+    capTimer->start(capMs);
+    probeHostsStream(hosts, ports, context,
+        [lan, notifyProgress](const ProbeResult &r) {
+            // Keep collecting even after a timed-out partial outcome: late
+            // results must never be silently dropped.
+            lan->append(r);
+            notifyProgress();
+        },
+        [capTimer, lanComplete, lanSettled, lanTimedOut, delivered, lateDelivered,
+         tryFinish, makeOutcome, notifyProgress, lateDone, context](const QList<ProbeResult> &) {
+            if (capTimer) {
+                capTimer->stop();
+                capTimer->deleteLater();
+            }
+            *lanComplete = true;
+            *lanSettled = true;
+            if (!*delivered) {
+                tryFinish();
+                return;
+            }
+            // We already reported a timed-out partial outcome; surface the
+            // genuinely completed sweep to the caller as late results.
+            if (*lanTimedOut && !*lateDelivered) {
+                *lateDelivered = true;
+                notifyProgress();
+                if (lateDone) {
+                    QTimer::singleShot(0, context, [makeOutcome, lateDone]() { lateDone(makeOutcome()); });
+                }
+            }
+        }, lanTimeoutMs);
+}
+
+void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
+               int localTimeoutMs, int lanTimeoutMs,
+               std::function<void(const QList<ProbeResult> &)> progress) {
+    DetectOptions opts;
+    opts.localTimeoutMs = localTimeoutMs;
+    opts.lanTimeoutMs = lanTimeoutMs;
+    opts.progress = progress;
+    detectAllWithState(context, [done](const DetectOutcome &o) {
+        if (done) done(o.results);
+    }, opts);
+}
+
+QStringList rememberedEndpoints() {
+    QStringList out;
+    const QStringList stored = QSettings().value(QStringLiteral("provider/rememberedEndpoints")).toStringList();
+    for (const QString &s : stored) {
+        QString error;
+        const QString n = normalizeBaseUrl(s, &error);
+        if (!n.isEmpty() && !out.contains(n)) out << n;
+    }
+    return out;
+}
+
+void rememberEndpoint(const QString &baseUrl) {
+    QString error;
+    const QString base = normalizeBaseUrl(baseUrl, &error);
+    if (base.isEmpty()) return;
+    QStringList list = rememberedEndpoints();
+    list.removeAll(base);
+    list.prepend(base);
+    constexpr int kMaxRemembered = 8;
+    while (list.size() > kMaxRemembered) list.removeLast();
+    QSettings s;
+    s.setValue(QStringLiteral("provider/rememberedEndpoints"), list);
+    s.sync();
 }
 
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model) {

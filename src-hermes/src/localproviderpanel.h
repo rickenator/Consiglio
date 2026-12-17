@@ -52,10 +52,18 @@ public:
     QString statusText() const;
     QString currentText() const;
     bool busy() const { return m_busy; }
+    // Recent servers (checked/applied or Hermes's current endpoint).
+    QStringList rememberedUrls() const;
+    int rememberedCount() const;
+    QString rememberedUrl(int index) const;
+    void chooseRemembered(int index);   // fill URL and check it
     // True when Consiglio can read/write Hermes config on this machine (Hermes
     // is installed and the host is local). Probing still works without it.
     bool available() const { return m_available; }
     bool hermesReady() const { return m_hermesReady; }
+    // Override the Detect sweep options (explicit targets/timeouts/cap).
+    // Defaults scan this computer's presets plus lanHosts() x candidatePorts().
+    void setDetectOptions(const LocalProvider::DetectOptions &options) { m_detectOptions = options; }
 
 public slots:
     void check();          // GET <url>/models
@@ -63,6 +71,7 @@ public slots:
     void apply();          // write via HermesConfig
     void refreshCurrent(); // what Hermes uses now
     void openBackups();
+    void checkCurrent();   // check the endpoint Hermes is configured to use
 
 signals:
     void applied(const QString &model, const QString &baseUrl);
@@ -74,25 +83,38 @@ protected:
 
 private:
     void setStatus(const QString &text, const QString &role);
-    void setBusy(bool busy);
+    void setBusy(bool busy, const QString &activity = QString());
     void updateButtons();
+    void rebuildRemembered();
+    void applyFoundResult(const LocalProvider::ProbeResult &best);
+    static QStringList resultNames(const QList<LocalProvider::ProbeResult> &results);
 
     QButtonGroup *m_presets = nullptr;
     QLineEdit *m_url = nullptr;
     QLabel *m_hint = nullptr;
     QPushButton *m_check = nullptr;
     QPushButton *m_detect = nullptr;
+    QComboBox *m_remembered = nullptr;
+    QWidget *m_rememberedRow = nullptr;
     QComboBox *m_model = nullptr;
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;
     QLabel *m_status = nullptr;
+    QLabel *m_busyIndicator = nullptr;
+    QTimer *m_busyTimer = nullptr;
+    int m_busyStep = 0;
+    QString m_busyActivity;
     QLabel *m_contextWarning = nullptr;
     QMap<QString, qint64> m_contexts;
     void updateContextWarning();
     QLabel *m_current = nullptr;
+    QPushButton *m_checkCurrent = nullptr;
     QLabel *m_unavailable = nullptr;
     QPushButton *m_setup = nullptr;
     QString m_checkedUrl;
+    QString m_currentBaseUrl;
+    LocalProvider::DetectOptions m_detectOptions;
+    int m_detectGeneration = 0;
     bool m_busy = false;
     bool m_available = true;
     bool m_hermesReady = true;

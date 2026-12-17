@@ -60,7 +60,8 @@ void probe(const QString &baseUrl, QObject *context, std::function<void(const Pr
 void detect(QObject *context, std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 2500);
 
 // Ports local OpenAI-compatible servers commonly listen on (Ollama, LM
-// Studio, llama.cpp, vLLM, and the usual 8081/8084 ports on a LAN box).
+// Studio, llama.cpp, vLLM, TensorFold's 8888, and the usual 8081/8084 ports
+// on a LAN box). Kept short so a /24 sweep stays bounded.
 QList<quint16> candidatePorts();
 // IPv4 hosts on the subnets this computer is directly attached to, one /24
 // per interface at most, never this computer itself and never loopback.
@@ -70,10 +71,54 @@ QStringList lanHosts();
 // or with no models loaded; nothing for a closed port or a plain web server.
 void probeHosts(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
                 std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 500);
+// Same sweep, but onResult fires for each server as its /v1/models answer
+// arrives, before the final done list.
+void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QObject *context,
+                      std::function<void(const ProbeResult &)> onResult,
+                      std::function<void(const QList<ProbeResult> &)> done, int timeoutMs = 500);
+// Result of an all-sources scan. `lanComplete` is false when the safety cap
+// fired before the /24 sweep finished; the partial results are still valid,
+// and late results still arrive via detectAllWithState's lateDone.
+struct DetectOutcome {
+    QList<ProbeResult> results;
+    bool lanComplete = true;   // LAN sweep (TCP + /v1/models) truly finished
+    bool lanTimedOut = false;  // the safety cap fired before it finished
+};
+
+struct DetectOptions {
+    int localTimeoutMs = 2500;
+    int lanTimeoutMs = 500;
+    // 0 = adaptive default: bounded worst-case for the full sweep, with a
+    // generous margin so a normal sweep finishes well before the cap.
+    int lanCapMs = 0;
+    // Empty = discover this computer's attached /24s / candidatePorts().
+    // Tests (and embedders) can inject explicit targets.
+    QStringList lanHosts;
+    QList<quint16> lanPorts;
+    bool includeLocal = true;   // also probe this computer's preset URLs
+    std::function<void(const QList<ProbeResult> &)> progress;
+};
+
 // detect() on this computer plus probeHosts() on the LAN, joined (servers
-// with models first, then ones with no models; never duplicates).
+// with models first, then ones with no models; never duplicates). When
+// progress is set it receives the combined results found so far as each
+// loopback/LAN answer lands (local results first, promptly).
 void detectAll(QObject *context, std::function<void(const QList<ProbeResult> &)> done,
-               int localTimeoutMs = 2500, int lanTimeoutMs = 500);
+               int localTimeoutMs = 2500, int lanTimeoutMs = 500,
+               std::function<void(const QList<ProbeResult> &)> progress = {});
+// Full-state variant: `done` reports whether the LAN sweep completed, and
+// partial results are never discarded when the cap fires. If the sweep
+// completes after a timed-out `done`, `lateDone` fires with the complete
+// set (and lanComplete=true).
+void detectAllWithState(QObject *context, std::function<void(const DetectOutcome &)> done,
+                        const DetectOptions &options = DetectOptions{},
+                        std::function<void(const DetectOutcome &)> lateDone = {});
+
+// Servers the user has checked/used or that Hermes currently points at,
+// persisted in QSettings (sandbox-safe), newest first, deduplicated. Returns
+// normalized base URLs (with /v1).
+QStringList rememberedEndpoints();
+void rememberEndpoint(const QString &baseUrl);
 
 // The settings that point Hermes at it (key, value), in write order.
 QList<QPair<QString, QString>> hermesSettings(const QString &baseUrl, const QString &model);
