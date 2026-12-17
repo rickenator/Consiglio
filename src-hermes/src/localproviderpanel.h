@@ -57,6 +57,15 @@ public:
     int rememberedCount() const;
     QString rememberedUrl(int index) const;
     void chooseRemembered(int index);   // fill URL and check it
+    // Servers found by the last Detect, in the order shown in the selector.
+    // Every successful server is listed (ones with models first, then servers
+    // that answered with no models loaded); selecting one fills URL, models,
+    // context lengths and enables/disables Use This Model for that server.
+    int foundServerCount() const;
+    QStringList foundServerUrls() const;
+    QString foundServerLabel(int index) const;
+    void chooseFoundServer(int index);  // apply a found server without another probe
+    int currentFoundServer() const;
     // True when Consiglio can read/write Hermes config on this machine (Hermes
     // is installed and the host is local). Probing still works without it.
     bool available() const { return m_available; }
@@ -87,6 +96,11 @@ private:
     void updateButtons();
     void rebuildRemembered();
     void applyFoundResult(const LocalProvider::ProbeResult &best);
+    // Replace the found-servers selector with `results` and select the default
+    // (current endpoint, else first server with models, else first found).
+    void setFoundResults(const QList<LocalProvider::ProbeResult> &results);
+    int foundIndexForUrl(const QString &url) const;
+    static QString foundLabel(const LocalProvider::ProbeResult &r);
     static QStringList resultNames(const QList<LocalProvider::ProbeResult> &results);
 
     QButtonGroup *m_presets = nullptr;
@@ -96,6 +110,10 @@ private:
     QPushButton *m_detect = nullptr;
     QComboBox *m_remembered = nullptr;
     QWidget *m_rememberedRow = nullptr;
+    QWidget *m_foundRow = nullptr;
+    QComboBox *m_found = nullptr;
+    QList<LocalProvider::ProbeResult> m_foundResults;
+    bool m_foundUserChosen = false;
     QComboBox *m_model = nullptr;
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;

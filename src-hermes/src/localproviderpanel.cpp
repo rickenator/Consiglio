@@ -22,6 +22,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace {
 
 Theme &th() { return Theme::instance(); }
@@ -227,6 +229,26 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     connect(m_remembered, QOverload<int>::of(&QComboBox::activated), this,
             [this](int index) { chooseRemembered(index); });
 
+    m_foundRow = new QWidget(this);
+    m_foundRow->setObjectName(QStringLiteral("providerFoundRow"));
+    auto *foundLayout = new QHBoxLayout(m_foundRow);
+    foundLayout->setContentsMargins(0, 0, 0, 0);
+    foundLayout->setSpacing(th().px(8));
+    foundLayout->addWidget(mkLabel(tr("Found servers"), "faint", m_foundRow));
+    m_found = new QComboBox(m_foundRow);
+    m_found->setObjectName(QStringLiteral("providerFoundServers"));
+    m_found->setMinimumWidth(th().px(220));
+    m_found->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    ui::describe(m_found, tr("Found servers"),
+                 tr("Pick which detected server to use; its address, models and context lengths fill in below"));
+    foundLayout->addWidget(m_found, 1);
+    m_foundRow->setVisible(false);
+    l->addWidget(m_foundRow);
+    connect(m_found, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
+        m_foundUserChosen = true;
+        chooseFoundServer(index);
+    });
+
     l->addWidget(mkLabel(tr("MODEL"), "section", this));
     auto *modelRow = new QHBoxLayout();
     modelRow->setSpacing(th().px(8));
@@ -292,6 +314,12 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
         if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
         m_model->clear(); m_contexts.clear(); updateContextWarning();
         m_checkedUrl.clear();
+        if (m_found) {
+            m_found->blockSignals(true);
+            m_found->setCurrentIndex(-1);
+            m_found->blockSignals(false);
+            m_foundUserChosen = false;
+        }
         updateButtons();
     });
     connect(m_url, &QLineEdit::returnPressed, this, &LocalProviderPanel::check);
@@ -340,6 +368,12 @@ void LocalProviderPanel::setUrl(const QString &url) {
     if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
     m_model->clear(); m_contexts.clear(); updateContextWarning();
     m_checkedUrl.clear();
+    if (m_found) {
+        m_found->blockSignals(true);
+        m_found->setCurrentIndex(-1);
+        m_found->blockSignals(false);
+        m_foundUserChosen = false;
+    }
     updateButtons();
 }
 void LocalProviderPanel::selectPreset(const QString &id) {
@@ -376,6 +410,45 @@ void LocalProviderPanel::chooseRemembered(int index) {
     if (m_remembered) m_remembered->setCurrentIndex(index);
     setUrl(target);
     check();
+}
+
+int LocalProviderPanel::foundServerCount() const {
+    return m_found ? m_found->count() : 0;
+}
+QStringList LocalProviderPanel::foundServerUrls() const {
+    QStringList out;
+    if (!m_found) return out;
+    for (int i = 0; i < m_found->count(); ++i) out << m_found->itemData(i).toString();
+    return out;
+}
+QString LocalProviderPanel::foundServerLabel(int index) const {
+    if (!m_found || index < 0 || index >= m_found->count()) return QString();
+    return m_found->itemText(index);
+}
+int LocalProviderPanel::currentFoundServer() const {
+    if (!m_found) return -1;
+    return m_found->currentIndex();
+}
+void LocalProviderPanel::chooseFoundServer(int index) {
+    if (!m_found || !m_available || m_busy) return;
+    if (index < 0 || index >= m_foundResults.size() || index >= m_found->count()) return;
+    m_foundUserChosen = true;
+    m_found->setCurrentIndex(index);
+    const LocalProvider::ProbeResult &r = m_foundResults.at(index);
+    applyFoundResult(r);
+    if (r.ok()) {
+        QString note;
+        if (!r.runningModels.isEmpty())
+            note = tr(" Loaded now: %1.").arg(r.runningModels.join(QStringLiteral(", ")));
+        setStatus(tr("✓ %1 answered with %2 model(s).%3 Pick one and click Use This Model.")
+                      .arg(r.baseUrl).arg(r.models.size()).arg(note),
+                  QStringLiteral("faint"));
+    } else {
+        setStatus(tr("%1 answered but has no model loaded. Load or pull one, then check again.")
+                      .arg(r.baseUrl),
+                  QStringLiteral("error"));
+    }
+    updateButtons();
 }
 void LocalProviderPanel::checkCurrent() {
     if (m_currentBaseUrl.isEmpty()) return;
@@ -426,6 +499,7 @@ void LocalProviderPanel::updateButtons() {
         w->setEnabled(on);
     for (auto *b : m_presets->buttons()) b->setEnabled(on);
     if (m_remembered) m_remembered->setEnabled(on && m_remembered->count() > 0);
+    if (m_found) m_found->setEnabled(on && m_found->count() > 0);
     if (m_checkCurrent)
         m_checkCurrent->setEnabled(on && m_hermesReady && !m_currentBaseUrl.isEmpty());
     m_apply->setEnabled(on && m_hermesReady && !m_checkedUrl.isEmpty() && m_model->count() > 0);
@@ -461,6 +535,13 @@ void LocalProviderPanel::check() {
         self->rebuildRemembered();
         self->m_contexts = r.contextLengths;
         self->m_model->addItems(r.orderedModels());
+        if (self->m_found) {
+            const int fi = self->foundIndexForUrl(r.baseUrl);
+            self->m_found->blockSignals(true);
+            self->m_found->setCurrentIndex(fi);
+            self->m_found->blockSignals(false);
+            self->m_foundUserChosen = fi >= 0;
+        }
         self->updateContextWarning();
         QString note;
         if (!r.runningModels.isEmpty())
@@ -470,6 +551,64 @@ void LocalProviderPanel::check() {
                         QStringLiteral("faint"));
         self->updateButtons();
     });
+}
+
+QString LocalProviderPanel::foundLabel(const LocalProvider::ProbeResult &r) {
+    if (r.ok())
+        return tr("%1  ·  %2 model(s)").arg(r.baseUrl).arg(r.models.size());
+    return tr("%1  ·  no models loaded").arg(r.baseUrl);
+}
+
+int LocalProviderPanel::foundIndexForUrl(const QString &url) const {
+    if (url.isEmpty()) return -1;
+    for (int i = 0; i < m_foundResults.size(); ++i)
+        if (m_foundResults.at(i).baseUrl == url) return i;
+    return -1;
+}
+
+void LocalProviderPanel::setFoundResults(const QList<LocalProvider::ProbeResult> &results) {
+    if (!m_found || !m_foundRow) return;
+    QList<LocalProvider::ProbeResult> unique;
+    for (const auto &r : results) {
+        if (!(r.ok() || r.error == LocalProvider::ProbeError::NoModels)) continue;
+        bool seen = false;
+        for (const auto &u : unique) {
+            if (u.baseUrl == r.baseUrl) { seen = true; break; }
+        }
+        if (!seen) unique.append(r);
+    }
+    // Servers with models first, then servers that answered with none loaded.
+    std::stable_partition(unique.begin(), unique.end(),
+                          [](const LocalProvider::ProbeResult &r) { return r.ok(); });
+    m_foundResults = unique;
+
+    const QString previous = m_found->currentData().toString();
+    m_found->blockSignals(true);
+    m_found->clear();
+    for (const auto &r : m_foundResults)
+        m_found->addItem(foundLabel(r), r.baseUrl);
+
+    int chosen = -1;
+    if (m_foundUserChosen && !previous.isEmpty())
+        chosen = foundIndexForUrl(previous);
+    if (chosen < 0) {
+        // Default: the endpoint Hermes already uses when it is among the
+        // found servers, otherwise the first server that listed models.
+        const int current = foundIndexForUrl(m_currentBaseUrl);
+        if (current >= 0 && m_foundResults.at(current).ok()) chosen = current;
+        if (chosen < 0) {
+            for (int i = 0; i < m_foundResults.size(); ++i) {
+                if (m_foundResults.at(i).ok()) { chosen = i; break; }
+            }
+        }
+        if (chosen < 0 && !m_foundResults.isEmpty()) chosen = 0;
+        m_foundUserChosen = false;
+    }
+    m_found->setCurrentIndex(chosen);
+    m_found->blockSignals(false);
+    m_foundRow->setVisible(!m_foundResults.isEmpty());
+    if (chosen >= 0) applyFoundResult(m_foundResults.at(chosen));
+    updateButtons();
 }
 
 QStringList LocalProviderPanel::resultNames(const QList<LocalProvider::ProbeResult> &results) {
@@ -511,6 +650,14 @@ void LocalProviderPanel::applyFoundResult(const LocalProvider::ProbeResult &best
 void LocalProviderPanel::detect() {
     if (!m_available || m_busy) return;
     const int generation = ++m_detectGeneration;
+    m_foundUserChosen = false;
+    m_foundResults.clear();
+    if (m_found) {
+        m_found->blockSignals(true);
+        m_found->clear();
+        m_found->blockSignals(false);
+    }
+    if (m_foundRow) m_foundRow->setVisible(false);
     setBusy(true, tr("Scanning"));
     setStatus(tr("Scanning this computer and your local network for model servers…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
@@ -522,6 +669,7 @@ void LocalProviderPanel::detect() {
         if (self->m_busy) self->setBusy(false);
         const auto &results = out.results;
         if (results.isEmpty()) {
+            if (self->m_foundRow) self->m_foundRow->setVisible(false);
             if (!out.lanComplete) {
                 // Timed out before the sweep finished: do NOT claim there is no
                 // server; report the partial/timeout state and let late
@@ -539,20 +687,30 @@ void LocalProviderPanel::detect() {
             self->updateButtons();
             return;
         }
-        const int firstOk = [&results]() {
-            for (int i = 0; i < results.size(); ++i) if (results[i].ok()) return i;
-            return 0;
-        }();
-        const LocalProvider::ProbeResult &best = results.at(firstOk);
-        self->applyFoundResult(best);
+        // Every found server goes in the selector; selecting one fills URL,
+        // models, context lengths and the Apply state for that server.
+        self->setFoundResults(results);
+        bool rememberedAny = false;
+        for (const auto &r : results) {
+            if (r.ok()) {
+                LocalProvider::rememberEndpoint(r.baseUrl);
+                rememberedAny = true;
+            }
+        }
+        if (rememberedAny) self->rebuildRemembered();
         const QStringList names = resultNames(results);
         const QString partialNote = out.lanComplete ? QString()
                                                     : QLatin1Char(' ') + tr("Still scanning the local network…");
-        if (best.ok()) {
+        const int selected = self->currentFoundServer();
+        const LocalProvider::ProbeResult *picked = nullptr;
+        if (selected >= 0 && selected < self->m_foundResults.size())
+            picked = &self->m_foundResults.at(selected);
+        if (picked && picked->ok()) {
             QString note;
-            if (!best.runningModels.isEmpty())
-                note = tr(" Loaded now: %1.").arg(best.runningModels.join(QStringLiteral(", ")));
-            self->setStatus(tr("✓ Found: %1.%2 Pick a model and click Use This Model.").arg(names.join(QStringLiteral(", ")), note)
+            if (!picked->runningModels.isEmpty())
+                note = tr(" Loaded now: %1.").arg(picked->runningModels.join(QStringLiteral(", ")));
+            self->setStatus(tr("✓ Found: %1.%2 Pick a server and a model, then click Use This Model.")
+                                .arg(names.join(QStringLiteral(", ")), note)
                                 + partialNote,
                             QStringLiteral("faint"));
         } else {
@@ -567,12 +725,8 @@ void LocalProviderPanel::detect() {
         if (!self || self->m_detectGeneration != generation) return;
         if (!self->m_busy) return;
         if (found.isEmpty()) return;
+        self->setFoundResults(found);
         const QStringList names = resultNames(found);
-        for (const auto &r : found) {
-            if (!r.ok()) continue;
-            if (self->m_checkedUrl != r.baseUrl) self->applyFoundResult(r);
-            break;
-        }
         self->setStatus(tr("Scanning… found so far: %1").arg(names.join(QStringLiteral(", "))),
                         QStringLiteral("faint"));
     };

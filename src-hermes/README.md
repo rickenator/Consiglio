@@ -258,7 +258,12 @@ needs a configured model provider.
     `8000`, `8081`, `8084`, `8888`, `11435`) with a bounded sweep, streams progress and
     results as they arrive (loopback first), accepts a custom `host:port` or URL, and
     keeps a short list of recent servers plus Hermes's currently configured endpoint so
-    it stays selectable even when the scan can't reach it;
+    it stays selectable even when the scan can't reach it. After Detect, every found
+    server is listed in the **Found servers** selector (URL + model count; servers that
+    answered with no models loaded say so). Picking one fills the URL, MODEL dropdown,
+    context lengths/warning and enables **Use This Model** for that server's models;
+    the default prefers Hermes's current endpoint when found, otherwise the first
+    server that listed models, and detected servers also join Recent servers;
   - updates;
   - `hermes config show` rendered as sections, and `hermes config set`.
   API keys are never displayed.

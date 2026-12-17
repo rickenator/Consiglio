@@ -1110,6 +1110,168 @@ private slots:
                  qPrintable(panel.statusText()));
         QCOMPARE(panel.selectedModel(), QStringLiteral("qwen-test"));
     }
+
+    // #185: Detect lists every found server in the Found servers selector and
+    // selecting one fills URL, model dropdown, context lengths and Apply for
+    // that server (lefty's DeepSeek and godzilla's Qwen4 are both reachable).
+    void panelDetectListsAllFoundServersAndSelectsEach() {
+        FakeOpenAi deepseek;
+        deepseek.mode = QStringLiteral("vllm");
+        deepseek.models = QStringList{QStringLiteral("DeepSeek-V4.1-Flash-1214")};
+        deepseek.maxModelLen = 1048576;
+        FakeOpenAi qwen;
+        qwen.mode = QStringLiteral("vllm");
+        qwen.models = QStringList{QStringLiteral("Qwen4-35B-A3B-ablate2way")};
+        qwen.maxModelLen = 4096;   // below Hermes's minimum, should warn
+        FakeOpenAi empty;
+        empty.mode = QStringLiteral("empty");
+        if (!deepseek.listening() || !qwen.listening() || !empty.listening())
+            QSKIP("could not start fake servers");
+
+        write(cfg(), QStringLiteral("model.provider: custom\nmodel.base_url: %1\nmodel.default: DeepSeek-V4.1-Flash-1214\n")
+                        .arg(deepseek.base()).toUtf8());
+        LocalProviderPanel panel;
+        panel.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(deepseek.base()), 10000);
+
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{deepseek.port(), qwen.port(), empty.port()};
+        opts.lanCapMs = 8000;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 12000);
+
+        // Both model-serving servers and the one with no models loaded are
+        // listed once each.
+        QCOMPARE(panel.foundServerCount(), 3);
+        const QStringList urls = panel.foundServerUrls();
+        QCOMPARE(urls.count(deepseek.base()), 1);
+        QCOMPARE(urls.count(qwen.base()), 1);
+        QCOMPARE(urls.count(empty.base()), 1);
+        QVERIFY(urls.contains(deepseek.base()));
+        QVERIFY(urls.contains(qwen.base()));
+        QVERIFY(urls.contains(empty.base()));
+        QVERIFY2(panel.statusText().contains(QStringLiteral("Found")), qPrintable(panel.statusText()));
+        auto *foundRow = panel.findChild<QWidget *>(QStringLiteral("providerFoundRow"));
+        QVERIFY(foundRow && !foundRow->isHidden());
+        auto *foundCombo = panel.findChild<QComboBox *>(QStringLiteral("providerFoundServers"));
+        QVERIFY(foundCombo);
+        QVERIFY(!foundCombo->accessibleName().isEmpty());
+        bool emptyLabelHasNoModels = false;
+        for (int i = 0; i < panel.foundServerCount(); ++i) {
+            if (panel.foundServerUrls().at(i) == empty.base()
+                && panel.foundServerLabel(i).contains(QStringLiteral("no models loaded")))
+                emptyLabelHasNoModels = true;
+            QVERIFY(panel.foundServerLabel(i).contains(panel.foundServerUrls().at(i)));
+        }
+        QVERIFY(emptyLabelHasNoModels);
+
+        auto *apply = panel.findChild<QPushButton *>(QStringLiteral("providerApply"));
+        auto *warning = panel.findChild<QLabel *>(QStringLiteral("providerContextWarning"));
+        QVERIFY(apply && warning);
+
+        // Default prefers Hermes's current endpoint (deepseek) and its model
+        // dropdown is populated, not only a status line.
+        QCOMPARE(panel.url(), deepseek.base());
+        QCOMPARE(panel.selectedModel(), QStringLiteral("DeepSeek-V4.1-Flash-1214"));
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("DeepSeek-V4.1-Flash-1214")}));
+        QVERIFY(apply->isEnabled());
+        QVERIFY(warning->isHidden());
+
+        // Switch to godzilla's Qwen4: URL, model dropdown, contexts/warning.
+        const int qwenIdx = panel.foundServerUrls().indexOf(qwen.base());
+        QVERIFY(qwenIdx >= 0);
+        panel.chooseFoundServer(qwenIdx);
+        QCOMPARE(panel.currentFoundServer(), qwenIdx);
+        QCOMPARE(foundCombo->currentIndex(), qwenIdx);
+        QCOMPARE(panel.url(), qwen.base());
+        QCOMPARE(panel.selectedModel(), QStringLiteral("Qwen4-35B-A3B-ablate2way"));
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("Qwen4-35B-A3B-ablate2way")}));
+        QVERIFY(apply->isEnabled());
+        QVERIFY(!warning->isHidden());
+        QVERIFY2(warning->text().contains(QStringLiteral("Qwen4-35B-A3B-ablate2way")), qPrintable(warning->text()));
+
+        // Switch back to lefty's DeepSeek: Qwen's small-context warning clears.
+        const int deepseekIdx = panel.foundServerUrls().indexOf(deepseek.base());
+        QVERIFY(deepseekIdx >= 0);
+        panel.chooseFoundServer(deepseekIdx);
+        QCOMPARE(panel.url(), deepseek.base());
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("DeepSeek-V4.1-Flash-1214")}));
+        QVERIFY(apply->isEnabled());
+        QVERIFY(warning->isHidden());
+
+        // A found server with no models loaded is selectable and disables Apply.
+        const int emptyIdx = panel.foundServerUrls().indexOf(empty.base());
+        QVERIFY(emptyIdx >= 0);
+        panel.chooseFoundServer(emptyIdx);
+        QCOMPARE(panel.url(), empty.base());
+        QVERIFY(panel.models().isEmpty());
+        QVERIFY(!apply->isEnabled());
+        QVERIFY2(panel.statusText().contains(QStringLiteral("no model loaded")), qPrintable(panel.statusText()));
+    }
+
+    // #185: a single found server still populates the model dropdown
+    // immediately and lists itself in the Found servers selector.
+    void panelSingleServerDetectPopulatesModelDropdownAndFoundSelector() {
+        FakeOpenAi server;
+        server.models = QStringList{QStringLiteral("DeepSeek-V4.1-Flash-1214")};
+        if (!server.listening()) QSKIP("could not start fake server");
+        LocalProviderPanel panel;
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{server.port()};
+        opts.lanCapMs = 4000;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 12000);
+        QCOMPARE(panel.foundServerCount(), 1);
+        QCOMPARE(panel.foundServerUrls().first(), server.base());
+        QCOMPARE(panel.currentFoundServer(), 0);
+        QCOMPARE(panel.url(), server.base());
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("DeepSeek-V4.1-Flash-1214")}));
+        QCOMPARE(panel.selectedModel(), QStringLiteral("DeepSeek-V4.1-Flash-1214"));
+        QVERIFY(panel.statusText().contains(QStringLiteral("Found")));
+        QVERIFY(panel.findChild<QPushButton *>(QStringLiteral("providerApply"))->isEnabled());
+    }
+
+    // #185: the same local server reached through loopback and this machine's
+    // own address appears once in the Found servers selector, preferring
+    // loopback (no duplicate entries).
+    void panelFoundServersDedupeLoopbackAndOwnAddress() {
+        QString own;
+        for (const QHostAddress &a : QNetworkInterface::allAddresses()) {
+            if (a.protocol() != QAbstractSocket::IPv4Protocol || a.isLoopback() || a.isLinkLocal()) continue;
+            const QString s = a.toString();
+            if (s.startsWith(QStringLiteral("127."))) continue;
+            if (LocalProvider::ownAddresses().contains(s)) { own = s; break; }
+        }
+        if (own.isEmpty()) QSKIP("no non-loopback IPv4 address on this machine");
+        FakeOpenAi server(0, nullptr, QHostAddress::AnyIPv4);
+        if (!server.listening()) QSKIP("could not start fake server");
+        LocalProviderPanel panel;
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1"), own};
+        opts.lanPorts = QList<quint16>{server.port()};
+        opts.lanCapMs = 5000;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 12000);
+        QCOMPARE(panel.foundServerCount(), 1);
+        const QString url = panel.foundServerUrls().first();
+        QCOMPARE(QUrl(url).host(), QStringLiteral("127.0.0.1"));
+        QCOMPARE(panel.url(), url);
+        QVERIFY(panel.models().contains(QStringLiteral("qwen-test")));
+    }
 };
 
 QTEST_MAIN(LocalProviderTest)
