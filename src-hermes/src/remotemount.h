@@ -23,19 +23,37 @@ public:
     // The argv for sshfs; pure, so tests can pin it.
     static QStringList sshfsArgv(const QString &destination, const QStringList &sshOptions,
                                  const QString &remotePath, const QString &mountPoint);
-    // Mountpoint for a destination inside the app's data dir.
-    static QString mountPointFor(const QString &destination);
+    // Mountpoint for a destination+remote path inside the app's data dir.
+    // Keyed by BOTH the destination and the remote path, so changing the
+    // remote workspace never reuses a stale mount for the same host.
+    static QString mountPointFor(const QString &destination, const QString &remotePath = QString());
+    static QString mountBase();
 
     // True only if /proc/mounts (or an injected file) has an entry whose
     // target is this path. Absence is what stops a local folder being used as
     // if it were remote.
     static bool isMounted(const QString &path, const QString &mountsFile = QString());
+    // True only when the mount table proves `point` is mounted from
+    // `destination` (source matches destination:*).
+    static bool isMountedFor(const QString &destination, const QString &remotePath,
+                             const QString &mountsFile = QString());
 
     static MountResult mount(const QString &destination, const QStringList &sshOptions,
                              const QString &remotePath);
     static bool unmount(const QString &mountPoint, QString *error);
 
+    // Earlier detection than the first mount attempt: sshfs availability and a
+    // clear hint shown in Connection / the Files pane.
+    static bool sshfsAvailable();
+    static QString sshfsMissingHint();
+    // Mount points we own under the app-data mount dir that are currently in
+    // the mount table. Used for lazy cleanup on host switch / app exit.
+    static QStringList ownedMountPoints(const QString &mountsFile = QString());
+    static bool cleanupOwned(QString *error = nullptr);
+
     // Tests point these at fixtures / a temp dir.
     static void setMountsFileForTests(const QString &path);
     static void setMountBaseForTests(const QString &path);
+    static void setMountTimeoutMsForTests(int ms);
+    static QString mountsFileForTests();
 };

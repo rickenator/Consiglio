@@ -216,6 +216,22 @@ void AcpClient::shutdown() {
     resetSessionState();
 }
 
+bool AcpClient::isTransportRunning() const {
+    return m_transport && m_transport->isRunning();
+}
+
+void AcpClient::prepareRelaunch() {
+    if (!isTransportRunning()) return;
+    if (!m_sessionId.isEmpty()) {
+        m_restoreSessionId = m_sessionId;
+        m_restoreCwd = m_sessionCwd;
+    }
+    if (m_restartTimer) m_restartTimer->stop();
+    cancelPendingPermissions(false);
+    stopProcess();
+    resetSessionState();
+}
+
 void AcpClient::restartAgent() {
     if (!m_sessionId.isEmpty()) {
         m_restoreSessionId = m_sessionId;

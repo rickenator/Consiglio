@@ -6,7 +6,6 @@
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
-#include <QFileDialog>
 #include <QHBoxLayout>
 #include <QPainter>
 #include <QStyledItemDelegate>
@@ -87,6 +86,11 @@ SessionRail::SessionRail(QWidget *parent) : QWidget(parent) {
     m_workspaceBtn->setIconSize(QSize(t.px(16), t.px(16)));
     layout->addWidget(m_workspaceBtn);
 
+    m_hostLabel = new ui::ElidedLabel(this, Qt::ElideMiddle);
+    m_hostLabel->setObjectName(QStringLiteral("railHostLabel"));
+    m_hostLabel->setProperty("role", "faint");
+    layout->addWidget(m_hostLabel);
+
     m_newBtn = new QPushButton(tr("New Session"), this);
     m_newBtn->setProperty("role", "primary");
     m_newBtn->setCursor(Qt::PointingHandCursor);
@@ -148,12 +152,7 @@ SessionRail::SessionRail(QWidget *parent) : QWidget(parent) {
     m_emptyMessage = tr("No previous sessions yet.");
 
     connect(m_workspaceBtn, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(this, tr("Choose Workspace"), m_workspace,
-                                                              QFileDialog::ShowDirsOnly);
-        if (!dir.isEmpty()) {
-            setWorkspace(dir);
-            emit dirChanged(m_workspace);
-        }
+        emit chooseWorkspaceRequested();
     });
     connect(m_newBtn, &QPushButton::clicked, this, [this]() {
         if (QDir(m_workspace).exists()) emit startRequested(m_workspace);
@@ -177,6 +176,7 @@ SessionRail::SessionRail(QWidget *parent) : QWidget(parent) {
     connect(&Theme::instance(), &Theme::changed, this, &SessionRail::restyle);
 
     setWorkspace(QDir::homePath());
+    setHost(QStringLiteral("This machine"), false);
     setConnected(false);
     applyFilter();
     restyle();
@@ -188,6 +188,21 @@ void SessionRail::restyle() {
     m_newBtn->setIcon(t.icon("plus", t.tokens().accentText));
     m_stopBtn->setIcon(t.icon("x"));
     m_sessionsList->viewport()->update();
+}
+
+void SessionRail::setHost(const QString &name, bool remote) {
+    if (!m_hostLabel) return;
+    const QString display = name.isEmpty() ? QStringLiteral("This machine") : name;
+    const QString text = remote ? tr("Hermes on %1").arg(display) : tr("Hermes · This machine");
+    m_hostLabel->setFullText(text);
+    ui::describe(m_hostLabel, tr("Hermes host: %1").arg(display),
+                 remote ? tr("Sessions in this window run on %1").arg(display)
+                        : tr("Sessions in this window run on this computer"));
+    m_hostLabel->setProperty("remoteHost", remote);
+}
+
+QString SessionRail::hostLabelText() const {
+    return m_hostLabel ? m_hostLabel->fullText() : QString();
 }
 
 void SessionRail::setWorkspace(const QString &dir) {

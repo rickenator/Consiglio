@@ -12,6 +12,7 @@
 #include "mainwindow.h"
 #include "settingsdialog.h"
 #include "theme.h"
+#include "workspacepicker.h"
 
 #include <QAction>
 #include <QApplication>
@@ -259,6 +260,23 @@ static void tourDialogs(MainWindow &w, bool real) {
         files->setChecked(false);
         QMetaObject::invokeMethod(&w, "onPaletteAction", Q_ARG(QString, QStringLiteral("app:files")));
         settle(200);
+    }
+
+    // Unified workspace picker (Locations browser with host badges) and the
+    // sshfs Connect-to-server dialog.
+    if (QDialog *wp = w.createWorkspacePicker(&w)) {
+        wp->show();
+        settle(250);
+        shot(wp, "workspace-picker");
+        wp->close();
+        wp->deleteLater();
+    }
+    {
+        ConnectDialog cd(&w);
+        cd.show();
+        settle(150);
+        shot(&cd, "connect-dialog");
+        cd.close();
     }
 
     // Settings pages.

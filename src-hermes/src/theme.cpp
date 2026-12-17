@@ -706,6 +706,14 @@ QLabel#railActiveTitle { font-weight: 600; color: %text; background: transparent
 QLineEdit#railFilter { background: %window; }
 QListWidget#railSessions { padding-bottom: %p10px; }
 QListWidget#railSessions::item { padding: %p8px %p10px; margin: 1px 0; }
+QLabel#railHostLabel { padding-left: %p2px; }
+QLabel#railHostLabel[remoteHost="true"] { color: %accent; }
+QListWidget#filePaneSidebar, QListWidget#pickerLocations {
+    background: %surface; border-right: 1px solid %border; padding: %p6px;
+}
+QListWidget#filePaneSidebar::item, QListWidget#pickerLocations::item {
+    padding: %p5px %p8px; margin: 1px 0;
+}
 QLabel#statusDot { background: transparent; }
 QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent; }
 

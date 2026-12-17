@@ -38,6 +38,7 @@ void FilePicker::setupUI() {
     m_pathLabel = new QLabel(panel);
     m_pathLabel->setObjectName("filePickerPath");
     m_pathLabel->setProperty("role", "faint");
+    m_pathLabel->setWordWrap(true);
     panelLayout->addWidget(m_pathLabel);
 
     m_filter = new QLineEdit(panel);
@@ -84,6 +85,17 @@ void FilePicker::setupUI() {
 
 void FilePicker::open(const QString &root) {
     m_root = root;
+    if (!m_unavailableMessage.isEmpty()) {
+        m_list->clear();
+        m_pathLabel->setText(m_remoteRoot.isEmpty()
+                                 ? m_unavailableMessage
+                                 : QStringLiteral("%1\n%2").arg(m_remoteRoot, m_unavailableMessage));
+        if (parentWidget()) setGeometry(parentWidget()->rect());
+        show();
+        raise();
+        m_filter->setFocus();
+        return;
+    }
     navigateTo(root);
     if (parentWidget()) setGeometry(parentWidget()->rect());
     show();
@@ -99,14 +111,73 @@ void FilePicker::closeOverlay() {
         input->setFocus();
 }
 
+void FilePicker::setRemoteMapping(const QString &remoteRoot, const QString &localMountRoot) {
+    m_unavailableMessage.clear();
+    m_remoteRoot = QDir::cleanPath(remoteRoot);
+    if (m_remoteRoot.isEmpty() || m_remoteRoot == QLatin1String(".")) m_remoteRoot = QStringLiteral("/");
+    m_localRoot = QDir::cleanPath(localMountRoot);
+}
+
+void FilePicker::clearRemoteMapping() {
+    m_remoteRoot.clear();
+    m_localRoot.clear();
+    m_unavailableMessage.clear();
+}
+
+void FilePicker::showUnavailable(const QString &remoteRoot, const QString &message) {
+    m_remoteRoot = QDir::cleanPath(remoteRoot);
+    m_localRoot.clear();
+    m_unavailableMessage = message;
+    m_root.clear();
+    m_current.clear();
+    m_list->clear();
+    m_pathLabel->setText(QStringLiteral("%1\n%2").arg(remoteRoot, message));
+    if (parentWidget()) setGeometry(parentWidget()->rect());
+    show();
+    raise();
+    m_filter->setFocus();
+}
+
+QString FilePicker::remoteForLocal(const QString &local) const {
+    if (m_remoteRoot.isEmpty() || m_localRoot.isEmpty()) return local;
+    const QString root = QDir::cleanPath(m_localRoot);
+    const QString clean = QDir::cleanPath(local);
+    if (clean == root) return m_remoteRoot;
+    const QString prefix = root == QLatin1String("/") ? root : root + QLatin1Char('/');
+    if (!clean.startsWith(prefix)) return local;
+    const QString rel = clean.mid(prefix.size());
+    if (m_remoteRoot == QLatin1String("/")) return QStringLiteral("/") + rel;
+    return m_remoteRoot + QLatin1Char('/') + rel;
+}
+
+QString FilePicker::pathLabelText() const { return m_pathLabel ? m_pathLabel->text() : QString(); }
+
+QString FilePicker::currentDisplayPath() const {
+    if (!m_current.isEmpty()) return remoteForLocal(m_current);
+    return m_root;
+}
+
 void FilePicker::navigateTo(const QString &dir) {
-    m_current = dir;
-    m_pathLabel->setText(dir);
+    if (!m_unavailableMessage.isEmpty()) return;
+    QString clean = QDir::cleanPath(dir);
+    // Never navigate above the root: the picker is a browser rooted at the
+    // workspace (or the remote mount), not a way into local app data.
+    if (!m_localRoot.isEmpty()) {
+        const QString root = QDir::cleanPath(m_localRoot);
+        if (clean != root && !clean.startsWith(root + QLatin1Char('/'))) clean = root;
+    }
+    m_current = clean;
+    m_pathLabel->setText(m_root.isEmpty() ? clean : remoteForLocal(clean));
     refreshList();
 }
 
 void FilePicker::refreshList() {
     const QString filter = m_filter->text().trimmed().toLower();
+    if (!m_unavailableMessage.isEmpty()) {
+        m_list->clear();
+        m_pathLabel->setText(m_unavailableMessage);
+        return;
+    }
     QDir dir(m_current);
     if (!dir.exists()) {
         m_list->clear();
@@ -119,8 +190,11 @@ void FilePicker::refreshList() {
 
     m_list->clear();
     // A ".." row at the top lets the user climb out of the cwd (e.g. to reach
-    // /tmp when rooted at a workspace). Omitted at the filesystem root.
-    if (m_current != "/") {
+    // /tmp when rooted at a workspace). Omitted at the clamped root (filesystem
+    // root, or the sshfs mount root for a remote workspace).
+    const QString clampedRoot = m_localRoot.isEmpty() ? QStringLiteral("/") : QDir::cleanPath(m_localRoot);
+    const bool atClamp = QDir::cleanPath(m_current) == clampedRoot;
+    if (!atClamp) {
         auto *up = new QListWidgetItem("..", m_list);
         QDir parent(m_current);
         parent.cdUp();
@@ -139,7 +213,7 @@ void FilePicker::refreshList() {
         // Directories get a subtle folder glyph so they read as navigable.
         item->setIcon(Theme::instance().icon(isDir ? "folder" : "file-text",
                                              isDir ? Theme::instance().tokens().accent : QColor()));
-        item->setToolTip(info.absoluteFilePath());
+        item->setToolTip(remoteForLocal(info.absoluteFilePath()));
     }
     if (m_list->currentRow() < 0 && m_list->count() > 0) {
         m_list->setCurrentRow(0);
@@ -162,12 +236,15 @@ void FilePicker::selectItem(QListWidgetItem *item) {
     // Insert the entry: files as-is, directories with a trailing "/" so the
     // reference reads as a folder — matching the CLI's path completion, which
     // is how you reference a directory like /tmp in your message.
-    const QString text = QFileInfo(path).isDir() ? path + "/" : path;
+    const bool isDir = QFileInfo(path).isDir();
+    const QString shown = remoteForLocal(path);
+    const QString text = isDir ? shown + "/" : shown;
     emit pathSelected(text);
     closeOverlay();
 }
 
 void FilePicker::onRunHighlighted() {
+    if (!m_unavailableMessage.isEmpty()) return;
     auto *item = m_list->currentItem();
     if (item) {
         selectItem(item);

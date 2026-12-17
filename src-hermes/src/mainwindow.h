@@ -18,6 +18,7 @@
 #include "filepicker.h"
 #include "filepane.h"
 #include "fontsettings.h"
+#include "hostmanager.h"
 #include "sessionrail.h"
 
 class QComboBox;
@@ -120,6 +121,10 @@ public:
     bool noProvider() const { return m_noProvider; }
     // Build (but don't exec) dialogs — used by the screenshot tour.
     QDialog *createCommandDialog(const QString &name, const QString &prefill = QString());
+    class WorkspacePicker *createWorkspacePicker(QWidget *parent = nullptr);
+    void openWorkspacePicker();
+    void applyWorkspace(const QString &dir, const HostProfile &host);
+    void refreshFilesForWorkspace();
     // Seed an already-built command dialog the same way opening it from the menu would.
     void seedCommandDialog(class CommandHostDialog *dialog);
     // Connect a command dialog's Save/Refresh to Hermes and seed it: what
@@ -238,6 +243,7 @@ private:
     bool isActiveTab(const Tab *tab) const;
     std::shared_ptr<Tab> createTab(const QString &dir);
     void startTabClient(const std::shared_ptr<Tab> &tab);
+    void resetTabsForHostSwitch();
     void wireTab(const std::shared_ptr<Tab> &tab);
     void wireChat(const std::shared_ptr<Tab> &tab);
     void wireClient(const std::shared_ptr<Tab> &tab);
@@ -439,6 +445,7 @@ private:
     QMap<QString, PermissionBinding> m_permissionDialogs; // open approval prompts by client+request key
     QPointer<CommandHostDialog> m_commandUi;
     QString m_pendingConfigId;
+    QString m_activeHostId;          // last host seen by connectToHermes (switch detection)
     QString m_pendingPersistLine;
     QStringList m_pendingQuietLines;
     QSet<int> m_commandUiQuietTokens;
