@@ -10,8 +10,10 @@
 #include <QNetworkRequest>
 #include <QNetworkInterface>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QSharedPointer>
+#include <QSet>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUrl>
@@ -72,6 +74,54 @@ bool isLoopbackOrLan(const QUrl &url) {
     return a.isLoopback() || a.isInSubnet(QHostAddress(QStringLiteral("10.0.0.0")), 8)
         || a.isInSubnet(QHostAddress(QStringLiteral("172.16.0.0")), 12)
         || a.isInSubnet(QHostAddress(QStringLiteral("192.168.0.0")), 16);
+}
+
+bool isLoopbackHost(const QString &host) {
+    const QString h = host.trimmed().toLower();
+    return h == QLatin1String("localhost") || h == QLatin1String("::1")
+        || h == QLatin1String("127.0.0.1");
+}
+
+// True when two host strings name the same machine reachable locally: both are
+// loopback, or both are this machine's own interface addresses (or one of
+// each). Two unrelated LAN hosts with identical model lists on the same port
+// are different servers and stay separate.
+bool hostsAreLocalAlias(const QString &a, const QString &b) {
+    if (a.compare(b, Qt::CaseInsensitive) == 0) return true;
+    const bool la = isLoopbackHost(a), lb = isLoopbackHost(b);
+    if (la && lb) return true;
+    const QStringList own = ownAddresses();
+    const bool oa = la || own.contains(a), ob = lb || own.contains(b);
+    return oa && ob;
+}
+
+// Same server reported through two local names (127.0.0.1 and the machine's
+// own NIC address): same port, same /v1 path and the same model set.
+bool equivalentResults(const ProbeResult &a, const ProbeResult &b) {
+    if (a.baseUrl == b.baseUrl) return true;
+    const QUrl ua(a.baseUrl), ub(b.baseUrl);
+    if (ua.port() != ub.port() || ua.path() != ub.path()) return false;
+    if (!hostsAreLocalAlias(ua.host(), ub.host())) return false;
+    if (a.error != b.error && a.error != ProbeError::None && b.error != ProbeError::None) return false;
+    QSet<QString> sa, sb;
+    for (const QString &m : a.models) sa.insert(m);
+    for (const QString &m : b.models) sb.insert(m);
+    if (sa != sb) return false;
+    if (sa.isEmpty()) return a.error == b.error;
+    return true;
+}
+
+// Append `r` unless an equivalent result is already listed. Prefer the
+// loopback URL when the same server is seen through both loopback and own IP.
+bool appendUniqueResult(QList<ProbeResult> &list, const ProbeResult &r) {
+    for (int i = 0; i < list.size(); ++i) {
+        if (!equivalentResults(list[i], r)) continue;
+        if (!isLoopbackHost(QUrl(list[i].baseUrl).host()) && isLoopbackHost(QUrl(r.baseUrl).host()))
+            list[i] = r;
+        return false;
+    }
+    list.append(r);
+    return true;
 }
 
 ProbeResult interpret(const QString &base, QNetworkReply *reply, bool timedOut) {
@@ -254,43 +304,115 @@ QList<quint16> candidatePorts() {
     return {11434, 1234, 8080, 8000, 8081, 8084, 8888, 11435};
 }
 
-QStringList lanHosts() {
-    QStringList own, out;
-    QList<QPair<quint32, int>> nets;
+bool isVirtualInterfaceName(const QString &name) {
+    const QString n = name.trimmed().toLower();
+    if (n.isEmpty()) return false;
+    // Container / VM / overlay / tunnel interfaces whose subnets are not the
+    // user's LAN. Keep physical eth/en/wl/wlan/bond/bridge ("br0", not br-<hex>).
+    static const char *const kPrefixes[] = {
+        "docker", "veth", "virbr", "podman", "cni", "flannel", "kube", "cali",
+        "weave", "tun", "tap", "wg", "tailscale", "utun", "vmnet", "vboxnet",
+        "lxc", "lxd", "zt",
+    };
+    for (const char *prefix : kPrefixes) {
+        if (n.startsWith(QLatin1String(prefix))) return true;
+    }
+    // Docker creates br-<12 hex digits> (15 chars total); "br0"/"br-lan" stay.
+    static const QRegularExpression brHex(QStringLiteral("^br-[0-9a-f]{12}$"));
+    return brHex.match(n).hasMatch();
+}
+
+namespace {
+
+constexpr int kMaxLanHosts = 4096;
+
+QList<ScanInterface> currentScanInterfaces() {
+    QList<ScanInterface> list;
     for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
         const auto f = iface.flags();
         if (!(f & QNetworkInterface::IsUp) || !(f & QNetworkInterface::IsRunning)) continue;
-        if (f & QNetworkInterface::IsLoopBack) continue;
-        if (f & QNetworkInterface::IsPointToPoint) continue;
+        const bool loopback = f & QNetworkInterface::IsLoopBack;
+        const bool p2p = f & QNetworkInterface::IsPointToPoint;
         for (const QNetworkAddressEntry &e : iface.addressEntries()) {
             if (e.ip().protocol() != QAbstractSocket::IPv4Protocol) continue;
-            if (e.ip().isLoopback() || e.ip().isLinkLocal()) continue;
-            own << e.ip().toString();
-            int prefix = e.prefixLength();
-            if (prefix <= 0 || prefix > 32) prefix = 24;
-            const quint32 ip = e.ip().toIPv4Address();
-            if (prefix < 24) {
-                // a big subnet (a /16 docker bridge, say): sweep only the /24
-                // this computer sits in, never 65,000 addresses.
-                nets.append({ip & 0xFFFFFF00u, 24});
-            } else {
-                const quint32 mask = prefix == 32 ? 0xFFFFFFFFu : ~((1u << (32 - prefix)) - 1);
-                nets.append({ip & mask, prefix});
-            }
+            ScanInterface si;
+            si.name = iface.name();
+            si.address = e.ip().toString();
+            si.prefixLength = e.prefixLength();
+            si.up = true;
+            si.running = true;
+            si.loopback = loopback;
+            si.pointToPoint = p2p;
+            list.append(si);
         }
     }
+    return list;
+}
+
+} // namespace
+
+QStringList lanHostsFor(const QList<ScanInterface> &interfaces, QStringList *ownOut) {
+    QStringList own;
+    QList<QPair<quint32, int>> nets;
+    QSet<quint64> seenNets;
+    for (const ScanInterface &iface : interfaces) {
+        if (!iface.up || !iface.running) continue;
+        if (iface.loopback) continue;
+        if (iface.pointToPoint) continue;
+        if (isVirtualInterfaceName(iface.name)) continue;
+        const QHostAddress addr(iface.address);
+        if (addr.isNull() || addr.protocol() != QAbstractSocket::IPv4Protocol) continue;
+        if (addr.isLoopback() || addr.isLinkLocal()) continue;
+        const QString ip = addr.toString();
+        if (!own.contains(ip)) own << ip;
+        int prefix = iface.prefixLength;
+        if (prefix <= 0 || prefix > 32) prefix = 24;
+        const quint32 ipv4 = addr.toIPv4Address();
+        quint32 base = 0;
+        int netPrefix = prefix;
+        if (prefix < 24) {
+            // A big subnet (a /16 tunnel/bridge, say): sweep only the /24 this
+            // computer sits in, never 65,000 addresses.
+            base = ipv4 & 0xFFFFFF00u;
+            netPrefix = 24;
+        } else {
+            const quint32 mask = prefix == 32 ? 0xFFFFFFFFu : ~((1u << (32 - prefix)) - 1);
+            base = ipv4 & mask;
+            netPrefix = prefix;
+        }
+        const quint64 key = (quint64(base) << 8) | quint64(netPrefix);
+        if (!seenNets.contains(key)) {
+            seenNets.insert(key);
+            nets.append({base, netPrefix});
+        }
+    }
+    QStringList out;
+    out << QStringLiteral("127.0.0.1");
+    for (const QString &ip : own) if (!out.contains(ip)) out << ip;
     for (const auto &net : nets) {
         const int prefix = net.second;
         const quint32 mask = prefix == 32 ? 0xFFFFFFFFu : ~((1u << (32 - prefix)) - 1);
         const quint32 first = net.first;
         const quint32 last = first | ~mask;
-        for (quint32 h = first + 1; h < last; ++h) {
+        for (quint32 h = first + 1; h < last && out.size() < kMaxLanHosts; ++h) {
             const QString s = QHostAddress(h).toString();
-            if (own.contains(s) || out.contains(s)) continue;
+            if (s == QLatin1String("127.0.0.1") || own.contains(s) || out.contains(s)) continue;
             out << s;
         }
+        if (out.size() >= kMaxLanHosts) break;
     }
+    if (ownOut) *ownOut = own;
     return out;
+}
+
+QStringList ownAddresses() {
+    QStringList own;
+    lanHostsFor(currentScanInterfaces(), &own);
+    return own;
+}
+
+QStringList lanHosts() {
+    return lanHostsFor(currentScanInterfaces());
 }
 
 namespace {
@@ -402,8 +524,7 @@ void probeHostsStream(const QStringList &hosts, const QList<quint16> &ports, QOb
         ++st->pendingHttp;
         probe(base, context, [st](const ProbeResult &r) {
             if (r.ok() || r.error == ProbeError::NoModels) {
-                st->results.append(r);
-                if (st->onResult) st->onResult(r);
+                if (appendUniqueResult(st->results, r) && st->onResult) st->onResult(r);
             }
             --st->pendingHttp;
             st->maybeDone();
@@ -466,13 +587,11 @@ void detectAllWithState(QObject *context, std::function<void(const DetectOutcome
         for (int i = 0; i < local->size(); ++i) {
             if (!localReady->at(i)) continue;
             const ProbeResult &r = local->at(i);
-            if (r.ok() || r.error == ProbeError::NoModels) out.append(r);
+            if (r.ok() || r.error == ProbeError::NoModels) appendUniqueResult(out, r);
         }
         for (const ProbeResult &r : *lan) {
             if (!(r.ok() || r.error == ProbeError::NoModels)) continue;
-            bool dup = false;
-            for (const ProbeResult &x : out) if (x.baseUrl == r.baseUrl) { dup = true; break; }
-            if (!dup) out.append(r);
+            appendUniqueResult(out, r);
         }
         // Servers that listed models first, then servers with none loaded.
         std::stable_partition(out.begin(), out.end(), [](const ProbeResult &r) { return r.ok(); });

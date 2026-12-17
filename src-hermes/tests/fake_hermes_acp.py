@@ -31,8 +31,14 @@ NEW_COMMAND = os.environ.get("FAKE_ACP_NEW_COMMAND", "")
 REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
 HAS_HISTORY = bool(os.environ.get("FAKE_ACP_HAS_HISTORY"))
 REPLAY_FILE = os.environ.get("FAKE_ACP_REPLAY_FILE")
+CUSTOM_CHOICES = os.environ.get("FAKE_ACP_CUSTOM_CHOICES") == "1"
+MODEL_GUARD = os.environ.get("FAKE_ACP_MODEL_GUARD") == "1"
+MODEL_GUARD_ALIAS_SID = os.environ.get("FAKE_ACP_MODEL_GUARD_ALIAS_SID") == "1"
+MODEL_SET_CONFIG_UNSUPPORTED = os.environ.get("FAKE_ACP_MODEL_SET_CONFIG_UNSUPPORTED") == "1"
+ECHO_CONFIG_OPTIONS = os.environ.get("FAKE_ACP_ECHO_CONFIG_OPTIONS") == "1"
 history = []  # (user_text, reply) for /undo and /retry when HAS_HISTORY is set
 session_counter = 0
+current_model_perm = None
 config = {"edit_approval_policy": "ask", "model": "fake/model", "reasoning_effort": "medium"}
 
 # FAKE_ACP_CONFIG_FILE=1: behave like a real install's config, kept in
@@ -773,11 +779,20 @@ def config_options():
     reasoning = [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]
     if os.environ.get("FAKE_ACP_REASONING_XHIGH") == "1":
         reasoning.append(("xhigh", "Xhigh"))
+    if CUSTOM_CHOICES:
+        model_choices = [
+            ("custom:lefty:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:godzilla:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("fake/model", model_label or "Fake"),
+            ("fake/large", "Fake Large"),
+        ]
+    else:
+        model_choices = [("fake/model", model_label or "Fake"), ("fake/large", "Fake Large")]
     return [
         select("edit_approval_policy", "Edits", "mode",
                [("ask", "Ask every time"), ("workspace_session", "Auto-approve in workspace"),
                 ("session", "Auto-approve everything")], "When file edits need approval"),
-        select("model", "Model", "model", [("fake/model", model_label or "Fake"), ("fake/large", "Fake Large")]),
+        select("model", "Model", "model", model_choices),
         select("reasoning_effort", "Reasoning", "thought_level", reasoning),
     ]
 
@@ -931,7 +946,7 @@ def handle_prompt(rid, sid, text):
 
 
 def main():
-    global session_counter, current_prompt
+    global session_counter, current_prompt, current_model_perm
     args = sys.argv[1:]
     cli_verbs = ("skills", "profile", "--version", "model", "status", "update", "--setup")
     if args[:2] == ["acp", "--setup"] or (args[:1] and args[0] in cli_verbs) or (CONFIG_FILE and args[:1] != ["acp"]):
@@ -956,6 +971,17 @@ def main():
                 chunk(psid, "permission:%s/%s" % (outcome.get("outcome"), outcome.get("optionId", "")))
                 end_turn(prid)
                 current_prompt = None
+            elif current_model_perm and rid == current_model_perm["perm_rid"]:
+                p = current_model_perm
+                current_model_perm = None
+                outcome = msg.get("result", {}).get("outcome", {})
+                if outcome.get("outcome") == "selected" and outcome.get("optionId") == "allow_once":
+                    config[p["cid"]] = p["value"]
+                    respond(p["rid"], {"configOptions": config_options()} if ECHO_CONFIG_OPTIONS else {})
+                else:
+                    send({"jsonrpc": "2.0", "id": p["rid"], "error": {
+                        "code": -32603, "message": "Internal error",
+                        "data": {"details": "model_switch_cancelled"}}})
             continue
         if method == "initialize":
             respond(rid, initialize_result())
@@ -988,13 +1014,40 @@ def main():
             update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": cmds})
         elif method == "session/set_config_option":
             cid = params.get("configId")
+            value = params.get("value")
             if cid not in config:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown config option"}})
-            elif params.get("value") == "explode":
+            elif cid == "model" and MODEL_SET_CONFIG_UNSUPPORTED:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown config option"}})
+            elif value == "explode":
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "rejected"}})
+            elif cid == "model" and MODEL_GUARD and value != config.get("model"):
+                perm_rid = "model-perm-%s" % rid
+                sid = params.get("sessionId", "")
+                if MODEL_GUARD_ALIAS_SID:
+                    sid = "logical-" + sid
+                current_model_perm = {"rid": rid, "cid": cid, "value": value, "perm_rid": perm_rid}
+                send({"jsonrpc": "2.0", "id": perm_rid, "method": "session/request_permission",
+                      "params": {"sessionId": sid,
+                                 "toolCall": {
+                                     "toolCallId": "model-confirm-%s" % rid,
+                                     "title": "Model Selection Warning: %s" % value,
+                                     "kind": "other", "status": "pending",
+                                     "content": [{"type": "content",
+                                                  "content": {"type": "text",
+                                                              "text": "Switch to %s? This may abandon a large cached context." % value}}],
+                                     "rawInput": {"model": value, "provider": cid, "guards": ["context_cache"]}},
+                                 "options": [{"optionId": "allow_once", "kind": "allow_once",
+                                              "name": "Switch anyway"},
+                                             {"optionId": "deny", "kind": "reject_once",
+                                              "name": "Cancel"}]}})
             else:
-                config[cid] = params.get("value")
-                respond(rid, {"configOptions": []})  # what Hermes v0.23 really returns
+                config[cid] = value
+                # Hermes v0.23 returns an empty list; newer builds echo the options.
+                respond(rid, {"configOptions": config_options() if ECHO_CONFIG_OPTIONS else []})
+        elif method == "session/set_model":
+            config["model"] = params.get("modelId")
+            respond(rid, {"configOptions": config_options()} if ECHO_CONFIG_OPTIONS else {})
         elif method == "session/set_mode":
             respond(rid, {})
             update(params.get("sessionId"), {"sessionUpdate": "current_mode_update",

@@ -304,7 +304,7 @@ private slots:
 
 private:
     enum class ReqKind { Initialize, NewSession, ResumeSession, LoadSession, ListSessions, Prompt,
-                         QuietPrompt, SetConfigOption, SetMode, ForkSession };
+                         QuietPrompt, SetConfigOption, SetMode, SetModel, ForkSession };
 
     bool launchInternal();
     void stopProcess();
@@ -369,8 +369,9 @@ private:
     QString m_savedModelId;
     QString m_savedSessionId;
     // Pending optimistic config changes: request id -> (configId, previous, new).
-    struct ConfigChange { QString id; QString previous; QString value; bool mode = false; };
+    struct ConfigChange { QString id; QString previous; QString value; bool mode = false; bool fallbackTried = false; };
     QMap<QString, ConfigChange> m_configChanges;
+    bool hasPendingModelChange() const;
 
     // Quiet (hidden) slash commands.
     struct QuietJob { QString text; int token = 0; bool urgent = false; };

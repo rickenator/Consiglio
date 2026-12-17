@@ -674,7 +674,9 @@ void AcpClient::parseConfigOptions(const QJsonArray &options) {
         opt.description = o.value("description").toString();
         opt.category = o.value("category").toString();
         opt.type = o.value("type").toString();
-        opt.currentValue = o.value("currentValue").toVariant().toString();
+        const QJsonObject oo = o;
+        opt.currentValue = (oo.contains("currentValue") ? oo.value("currentValue")
+                                                        : oo.value("current_value")).toVariant().toString();
         // Choices may be flat ({value,name}) or grouped ({group,name,options}).
         for (const auto &c : o.value("options").toArray()) {
             const QJsonObject co = c.toObject();
@@ -764,9 +766,9 @@ void AcpClient::synthesizeModelConfigOption() {
 }
 
 void AcpClient::parseSessionConfig(const QJsonObject &result) {
-    if (result.contains("configOptions") && result.value("configOptions").isArray()) {
-        parseConfigOptions(result.value("configOptions").toArray());
-    }
+    const QJsonValue configOptions = result.contains("configOptions")
+        ? result.value("configOptions") : result.value("config_options");
+    if (configOptions.isArray()) parseConfigOptions(configOptions.toArray());
     if (result.contains("modes") && result.value("modes").isObject()) {
         const QJsonObject modes = result.value("modes").toObject();
         m_modes.clear();
@@ -964,6 +966,13 @@ void AcpClient::cancelPendingPermissions(bool notifyAgent) {
     }
 }
 
+bool AcpClient::hasPendingModelChange() const {
+    for (auto it = m_configChanges.cbegin(); it != m_configChanges.cend(); ++it) {
+        if (!it->mode && it->id == QLatin1String("model")) return true;
+    }
+    return false;
+}
+
 // ─── Wire ─────────────────────────────────────────────────────────────────
 
 QString AcpClient::idKey(const QJsonValue &id) {
@@ -1059,8 +1068,17 @@ void AcpClient::handleAgentRequest(const QJsonObject &msg) {
             opt.kind = oo.value("kind").toString();
             if (!opt.optionId.isEmpty()) req.options.append(opt);
         }
-        const bool stale = !req.sessionId.isEmpty() && req.sessionId != m_sessionId;
-        if (req.key.isEmpty() || stale || req.options.isEmpty()) {
+        const bool stale = !req.sessionId.isEmpty() && req.sessionId != m_sessionId
+            && req.sessionId != m_openingSessionId;
+        // A guarded-model confirmation can arrive with an agent-side session
+        // alias while our own model switch is pending. Accept it so the user
+        // sees the card and can allow it instead of silently cancelling.
+        const bool modelConfirm = req.toolCallId.startsWith(QLatin1String("model-confirm-"))
+            || req.title.contains(QLatin1String("Context Switch"))
+            || req.title.contains(QLatin1String("Model Selection Warning"))
+            || req.title.contains(QLatin1String("Expensive Model Warning"))
+            || req.title.contains(QLatin1String("Data-Training Tier Warning"));
+        if (req.key.isEmpty() || (stale && !(modelConfirm && hasPendingModelChange())) || req.options.isEmpty()) {
             // Not ours to answer meaningfully: answer "cancelled" so the agent
             // isn't left waiting for its timeout.
             QJsonObject outcome;
@@ -1097,6 +1115,8 @@ QString AcpClient::describeError(int code, const QString &message, const QJsonVa
     if (code == -32603) {
         if (details == QLatin1String("admitted_turn_failed"))
             return QObject::tr("Hermes couldn't complete this request.");
+        if (details == QLatin1String("model_switch_cancelled"))
+            return QObject::tr("The model switch was cancelled.");
         if (!details.isEmpty()) {
             QString first = details.section(QLatin1Char('\n'), 0, 0).trimmed();
             if (first.size() > 300) first = first.left(299) + QChar(0x2026);
@@ -1167,8 +1187,31 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             emit forkFailed(text.isEmpty() ? message : text);
             return;
         case ReqKind::SetConfigOption:
+        case ReqKind::SetModel:
         case ReqKind::SetMode: {
             const ConfigChange change = m_configChanges.take(key);
+            const QString details = e.value("data").toObject().value("details").toString();
+            const QString low = (text + QLatin1Char(' ') + details).toLower();
+            const bool cancelled = details == QLatin1String("model_switch_cancelled")
+                || low.contains(QLatin1String("model_switch_cancelled"));
+            // Older/diverging agents may advertise a model catalogue without
+            // accepting session/set_config_option("model"). Fall back once to
+            // the dedicated ACP session/set_model method instead of rolling
+            // the selection back.
+            if (kind == ReqKind::SetConfigOption && !change.mode
+                && change.id == QLatin1String("model") && !change.fallbackTried && !cancelled
+                && !m_sessionId.isEmpty()) {
+                QJsonObject params;
+                params[QStringLiteral("sessionId")] = m_sessionId;
+                params[QStringLiteral("modelId")] = change.value;
+                const int id = m_nextReqId++;
+                if (sendRequest(id, QStringLiteral("session/set_model"), params, ReqKind::SetModel)) {
+                    ConfigChange retry = change;
+                    retry.fallbackTried = true;
+                    m_configChanges.insert(QString::number(id), retry);
+                    return;
+                }
+            }
             if (change.mode) {
                 if (m_currentMode == change.value) { m_currentMode = change.previous; emit modesChanged(); }
             } else {
@@ -1179,7 +1222,8 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
                 }
                 emit configOptionsChanged();
             }
-            emit configChangeFailed(change.mode ? QStringLiteral("mode") : change.id, text);
+            emit configChangeFailed(change.mode ? QStringLiteral("mode") : change.id,
+                                    change.id == QLatin1String("model") ? message : text);
             return;
         }
         }
@@ -1258,12 +1302,25 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         // The spec says the reply carries the full option state; some Hermes
         // versions reply with an empty list, so only an actual list replaces
         // ours (the optimistic value already stands).
-        const QJsonArray options = result.value("configOptions").toArray();
-        if (!options.isEmpty()) parseConfigOptions(options);
+        const QJsonValue opts = result.contains("configOptions")
+            ? result.value("configOptions") : result.value("config_options");
+        if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
         if (!isRemote())
             ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
                                                    .arg(change.id, change.previous, change.value), true);
         emit configChangeSucceeded(change.id);
+        break;
+    }
+    case ReqKind::SetModel: {
+        const ConfigChange change = m_configChanges.take(key);
+        const QJsonValue opts = result.contains("configOptions")
+            ? result.value("configOptions") : result.value("config_options");
+        if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
+        const QString modelId = change.id.isEmpty() ? QStringLiteral("model") : change.id;
+        if (!isRemote())
+            ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
+                                                   .arg(modelId, change.previous, change.value), true);
+        emit configChangeSucceeded(modelId);
         break;
     }
     case ReqKind::SetMode: {
@@ -1343,7 +1400,9 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
     } else if (quiet && (kind == "tool_call" || kind == "tool_call_update")) {
         return;
     } else if (kind == "config_option_update" || kind == "config_options_update") {
-        if (update.value("configOptions").isArray()) parseConfigOptions(update.value("configOptions").toArray());
+        const QJsonValue opts = update.contains("configOptions")
+            ? update.value("configOptions") : update.value("config_options");
+        if (opts.isArray()) parseConfigOptions(opts.toArray());
     } else if (kind == "current_mode_update") {
         const QString mode = update.value("currentModeId").toString(update.value("modeId").toString());
         if (!mode.isEmpty() && mode != m_currentMode) { m_currentMode = mode; emit modesChanged(); }
