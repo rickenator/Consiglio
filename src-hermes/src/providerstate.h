@@ -103,6 +103,10 @@ public:
     // legacy applied signal). Returns true when it emitted the consequence.
     bool noteGlobalApplied(const ModelRef &ref, const QString &source);
     QString lastAppliedSource() const { return m_lastAppliedSource; }
+    // The exact confirm wording for a global default change: applies-to scope
+    // plus what happens to the active session (idle switches/new session; busy
+    // keeps current until turn ends).
+    QString confirmAppliesTo(const ModelRef &ref) const;
 
     // ── Host / remote scope ────────────────────────────────────────────────
     bool isRemoteHost() const;
@@ -141,7 +145,6 @@ private:
     void updateMismatchWarning();
     ModelRef findOptionModel(AcpClient *client) const;
     QString findModelOptionId(AcpClient *client) const;
-    QString confirmAppliesTo(const ModelRef &ref) const;
 
     mutable QMap<QString, QString> m_customProviders;
     mutable QMap<QString, QStringList> m_providerModels;

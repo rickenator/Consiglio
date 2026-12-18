@@ -1960,10 +1960,32 @@ QWidget *SettingsDialog::buildConfig() {
         m_setResult->setText(tr("Reading the current value…"));
         m_setResult->setVisible(true);
         QPointer<SettingsDialog> self(this);
-        HermesConfig::apply({{key, m_setValue->text()}}, this, [self, key](const HermesConfig::Result &r) {
+        const QString value = m_setValue->text();
+        const bool modelKey = key == QLatin1String("model.provider") || key == QLatin1String("model.base_url")
+            || key == QLatin1String("model.default") || key == QLatin1String("model.context_length");
+        HermesConfig::ConfirmDetails details;
+        if (modelKey) {
+            // #195: a model.* Set is a Hermes-default change; use the same
+            // title/scope/current-session consequence wording as every other
+            // Hermes-default surface.
+            ProviderState::instance().reloadConfigCatalog();
+            const ModelRef cur = ProviderState::instance().globalDefault();
+            QString prov = cur.providerId;
+            QString base = cur.baseUrl;
+            QString model = cur.modelId;
+            qint64 ctx = cur.contextLength;
+            if (key == QLatin1String("model.provider")) prov = value;
+            else if (key == QLatin1String("model.base_url")) base = value;
+            else if (key == QLatin1String("model.default")) model = value;
+            else if (key == QLatin1String("model.context_length")) ctx = value.trimmed().toLongLong();
+            const ModelRef target = ProviderState::instance().fromConfig(prov, base, model, ctx);
+            details.title = tr("Change Hermes default model?");
+            details.intro = tr("Consiglio will change the Hermes default for new sessions in Hermes's config file. "
+                               "Nothing is written until you click Apply.");
+            details.appliesTo = ProviderState::instance().confirmAppliesTo(target);
+        }
+        HermesConfig::apply({{key, value}}, this, [self, key, modelKey](const HermesConfig::Result &r) {
             if (!self) return;
-            const bool modelKey = key == QLatin1String("model.provider") || key == QLatin1String("model.base_url")
-                || key == QLatin1String("model.default") || key == QLatin1String("model.context_length");
             switch (r.outcome) {
             case HermesConfig::Outcome::Cancelled:
                 self->m_setResult->setText(tr("Nothing was changed."));
@@ -1993,7 +2015,7 @@ QWidget *SettingsDialog::buildConfig() {
                 break;
             }
             }
-        });
+        }, details);
     };
     connect(apply, &QPushButton::clicked, this, doSet);
     connect(m_setValue, &QLineEdit::returnPressed, this, doSet);

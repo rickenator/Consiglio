@@ -60,10 +60,19 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
     if (!f.open(QIODevice::ReadOnly)) return;
     const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
     enum class Block { None, Custom, Aliases } block = Block::None;
-    int blockIndent = -1;
+    int entryIndent = -1;   // indent of provider entries in the custom_providers block
     QString currentProvider;
     bool inModels = false;
     int modelsIndent = -1;
+    int modelKeyIndent = -1;
+    bool inNested = false;  // skipping an unknown nested block (reasoning_efforts, extra_body, ...)
+    int nestedIndent = -1;
+
+    auto addModel = [providerModels](const QString &provider, const QString &model) {
+        if (!providerModels || provider.isEmpty() || model.isEmpty()) return;
+        QStringList &list = (*providerModels)[provider];
+        if (!list.contains(model)) list << model;
+    };
 
     auto flatCustom = [custom](const QString &line) {
         const QString t = line.trimmed();
@@ -94,16 +103,18 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
         if (lead == 0) {
             if (trimmed == QLatin1String("custom_providers:")) {
                 block = Block::Custom;
-                blockIndent = -1;
+                entryIndent = -1;
                 currentProvider.clear();
                 inModels = false;
+                inNested = false;
                 continue;
             }
             if (trimmed == QLatin1String("model_aliases:")) {
                 block = Block::Aliases;
-                blockIndent = -1;
+                entryIndent = -1;
                 currentProvider.clear();
                 inModels = false;
+                inNested = false;
                 continue;
             }
             if (flatCustom(trimmed)) {
@@ -126,8 +137,8 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
         }
 
         if (block == Block::Aliases) {
-            if (blockIndent < 0) blockIndent = indent;
-            if (indent < blockIndent) {
+            if (entryIndent < 0) entryIndent = indent;
+            if (indent < entryIndent) {
                 block = Block::None;
                 continue;
             }
@@ -139,80 +150,112 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
             continue;
         }
 
-        if (block == Block::Custom) {
-            if (blockIndent < 0) blockIndent = indent;
-            if (indent < blockIndent) {
-                block = Block::None;
-                inModels = false;
-                continue;
-            }
-            // Optional per-provider model list (`models:` block, inline list,
-            // or scalar `model:`) — used for the non-blocking mismatch warning
-            // when model.default belongs to a different configured endpoint.
-            if (inModels) {
-                if (indent > modelsIndent && trimmed.startsWith(QLatin1String("- "))) {
+        if (block != Block::Custom) continue;
+        if (entryIndent < 0) entryIndent = indent;
+        if (indent < entryIndent) {
+            block = Block::None;
+            inModels = false;
+            inNested = false;
+            continue;
+        }
+        if (inNested) {
+            if (indent > nestedIndent) continue;
+            inNested = false;
+            nestedIndent = -1;
+        }
+        // Optional per-provider model catalogue: inline list, list items, or a
+        // nested mapping (`models:\n  <model-id>:\n    context_length: ...`).
+        if (inModels) {
+            if (indent > modelsIndent) {
+                if (trimmed.startsWith(QLatin1String("- "))) {
                     const QString item = stripQuotes(trimmed.mid(2).trimmed());
-                    if (!item.isEmpty() && !currentProvider.isEmpty() && providerModels)
-                        (*providerModels)[currentProvider] << item;
+                    addModel(currentProvider, item);
+                    modelKeyIndent = indent;
                     continue;
                 }
-                if (indent <= modelsIndent) inModels = false;
-            }
-            // List form: "- name: lefty" / "  base_url: ..."
-            QString item = trimmed;
-            bool listEntry = false;
-            if (item.startsWith(QLatin1String("- "))) {
-                item = item.mid(2).trimmed();
-                listEntry = true;
-            }
-            if (listEntry) { currentProvider.clear(); inModels = false; }
-            const int colon = keyColon(item);
-            if (colon <= 0) continue;
-            const QString key = stripQuotes(item.left(colon));
-            const QString val = stripQuotes(item.mid(colon + 1));
-            if (key == QLatin1String("models")) {
-                if (val.isEmpty()) {
-                    inModels = true;
-                    modelsIndent = indent;
-                } else if (providerModels && !currentProvider.isEmpty()) {
-                    QString inner = val.trimmed();
-                    if (inner.startsWith('[') && inner.endsWith(']'))
-                        inner = inner.mid(1, inner.size() - 2);
-                    for (const QString &part : inner.split(QLatin1Char(','))) {
-                        const QString m = stripQuotes(part.trimmed());
-                        if (!m.isEmpty()) (*providerModels)[currentProvider] << m;
-                    }
+                const int colon = keyColon(trimmed);
+                if (colon <= 0) continue;
+                const QString key = stripQuotes(trimmed.left(colon));
+                // First-level keys under models: are model ids; deeper keys
+                // (context_length, max_token, ...) belong to that model entry.
+                if (modelKeyIndent < 0 || indent <= modelKeyIndent) {
+                    addModel(currentProvider, key);
+                    modelKeyIndent = indent;
                 }
                 continue;
             }
-            if (key == QLatin1String("model") && !val.isEmpty() && providerModels && !currentProvider.isEmpty()) {
-                (*providerModels)[currentProvider] << stripQuotes(val);
-                continue;
-            }
-            if (key == QLatin1String("base_url") || key == QLatin1String("base-url") || key == QLatin1String("url")) {
-                if (!currentProvider.isEmpty() && !val.isEmpty()) (*custom)[currentProvider] = val;
-                continue;
-            }
-            if (key == QLatin1String("name")) {
-                if (!val.isEmpty()) currentProvider = val;
-                continue;
-            }
+            inModels = false;
+            modelKeyIndent = -1;
+        }
+
+        // List-form entry: "- name: lefty" at the entry indent. Nested list
+        // items (reasoning_efforts etc.) are deeper and handled/skipped below.
+        QString item = trimmed;
+        bool listEntry = false;
+        if (trimmed.startsWith(QLatin1String("- "))) {
+            if (indent != entryIndent) continue;   // nested list item of an unknown section
+            item = trimmed.mid(2).trimmed();
+            listEntry = true;
+            currentProvider.clear();
+            inModels = false;
+            inNested = false;
+        }
+        const int colon = keyColon(item);
+        if (colon <= 0) continue;
+        const QString key = stripQuotes(item.left(colon));
+        const QString val = stripQuotes(item.mid(colon + 1));
+        if (key == QLatin1String("models")) {
             if (val.isEmpty()) {
-                // "  lefty:" starts a provider entry.  Nested indent is > blockIndent.
-                currentProvider = key;
-                inModels = false;
-                if (indent > blockIndent) blockIndent = indent;
-                continue;
-            }
-            // "name: http://host:port/v1" one-line form.
-            if (val.startsWith(QLatin1String("http://")) || val.startsWith(QLatin1String("https://"))) {
-                currentProvider = key;
-                (*custom)[key] = val;
+                inModels = true;
+                modelsIndent = indent;
+                modelKeyIndent = -1;
             } else {
-                currentProvider = key;
+                QString inner = val.trimmed();
+                if (inner.startsWith('[') && inner.endsWith(']'))
+                    inner = inner.mid(1, inner.size() - 2);
+                for (const QString &part : inner.split(QLatin1Char(',')))
+                    addModel(currentProvider, stripQuotes(part.trimmed()));
             }
             continue;
         }
+        if (key == QLatin1String("model") && !val.isEmpty() && providerModels && !currentProvider.isEmpty()) {
+            addModel(currentProvider, val);
+            continue;
+        }
+        if (key == QLatin1String("base_url") || key == QLatin1String("base-url") || key == QLatin1String("url")) {
+            if (!currentProvider.isEmpty() && !val.isEmpty()) (*custom)[currentProvider] = val;
+            continue;
+        }
+        if (key == QLatin1String("name")) {
+            if (!val.isEmpty()) currentProvider = val;
+            continue;
+        }
+        if (val.isEmpty()) {
+            // In list form, fields deeper than the entry are nested sections
+            // (reasoning_efforts:, extra_body:, ...), not new provider names.
+            // In block form a provider key sits exactly at entryIndent.
+            if (indent == entryIndent || listEntry) {
+                currentProvider = key;
+                inModels = false;
+                modelKeyIndent = -1;
+            } else {
+                inModels = false;
+                inNested = true;
+                nestedIndent = indent;
+            }
+            continue;
+        }
+        // One-line block form: "name: http://host:port/v1".
+        if (val.startsWith(QLatin1String("http://")) || val.startsWith(QLatin1String("https://"))) {
+            if (indent == entryIndent) {
+                currentProvider = key;
+                (*custom)[key] = val;
+            }
+            continue;
+        }
+        // A non-URL scalar at the entry indent is a block-form provider name;
+        // deeper scalars (key_env, models_discovered, ...) are ignored.
+        if (indent == entryIndent && !listEntry) currentProvider = key;
     }
 }
 
@@ -827,8 +870,19 @@ void ProviderState::applyHermesDefault(const ModelRef &refIn, const QString &sou
         return;
     }
     ModelRef ref = refIn;
+    reloadConfigCatalog();
     ref.baseUrl = normUrl(ref.baseUrl);
     if (ref.providerId.isEmpty() && !ref.baseUrl.isEmpty()) ref.providerId = QStringLiteral("custom");
+    if (ref.baseUrl.isEmpty()) {
+        // Even if a caller only supplied a provider/model choice, resolve the
+        // endpoint from custom_providers so a global apply never writes
+        // model.default without updating model.base_url.
+        QString key = ref.providerName;
+        if (key.isEmpty() && ref.providerId.startsWith(QLatin1String("custom:")))
+            key = ref.providerId.mid(7);
+        if (!key.isEmpty() && m_customProviders.contains(key))
+            ref.baseUrl = normUrl(m_customProviders.value(key));
+    }
     if (ref.modelId.trimmed().isEmpty()) {
         bad.error = tr("Pick a model before applying the Hermes default.");
         finishSoon(bad);
