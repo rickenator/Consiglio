@@ -86,6 +86,10 @@ public:
     ModelRef globalDefault() const { return m_global; }
     bool globalKnown() const { return m_globalKnown; }
     QString globalDisplayLine() const;
+    // Non-blocking warning when config.yaml's model.default is not offered by
+    // the configured provider/base_url (alias target or another custom
+    // provider's model list says it belongs elsewhere). Empty = consistent.
+    QString globalMismatchWarning() const;
     // Read model.* from Hermes config and refresh displays only.
     void refreshGlobal(QObject *context = nullptr, std::function<void()> done = {});
     // Detect a config change made elsewhere (restore, Configuration Set,
@@ -114,6 +118,10 @@ public:
     void syncSession(AcpClient *client, const QString &source = QString());
     bool switchSessionModel(AcpClient *client, const ModelRef &ref, QString *error = nullptr);
     void clearSession(AcpClient *client);
+    // The active tab's client (for the confirm wording "Current session: stays
+    // on X / will switch to Y" matching what will actually happen).
+    void setActiveClient(AcpClient *client);
+    AcpClient *activeClient() const { return m_activeClient; }
 
     // Testing helper: forget cached host/global/session state.
     void resetForTest();
@@ -130,10 +138,13 @@ private:
     void ensureCatalogFresh() const;
     void setCatalogFromFile() const;
     void setGlobalInternal(const ModelRef &ref, const QString &source, bool emitApplied);
+    void updateMismatchWarning();
     ModelRef findOptionModel(AcpClient *client) const;
     QString findModelOptionId(AcpClient *client) const;
+    QString confirmAppliesTo(const ModelRef &ref) const;
 
     mutable QMap<QString, QString> m_customProviders;
+    mutable QMap<QString, QStringList> m_providerModels;
     mutable QMap<QString, QString> m_aliases;
     mutable QString m_catalogPath;
     mutable qint64 m_catalogMtime = -1;
@@ -141,9 +152,11 @@ private:
 
     ModelRef m_global;
     bool m_globalKnown = false;
+    QString m_mismatchWarning;
     QString m_lastAppliedSource;
     QString m_lastAppliedKey;
     qint64 m_lastAppliedMs = 0;
+    AcpClient *m_activeClient = nullptr;
 
     QHash<QString, ModelRef> m_sessions;
     QSet<QString> m_trackedClients;

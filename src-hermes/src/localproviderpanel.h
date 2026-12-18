@@ -120,6 +120,8 @@ private:
     QList<LocalProvider::ProbeResult> m_foundResults;
     bool m_foundUserChosen = false;
     bool m_applyingFoundResult = false;   // avoids manual-preset reset while filling a found server
+    bool m_manualServerChoice = false;    // user typed/picked a server; scan refreshes must not overwrite it
+    bool m_manualModelChoice = false;     // user picked a model; found-server refresh must not overwrite it
     QComboBox *m_model = nullptr;
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;
@@ -129,6 +131,8 @@ private:
     int m_busyStep = 0;
     QString m_busyActivity;
     QLabel *m_contextWarning = nullptr;
+    QLabel *m_mismatchWarning = nullptr;
+    void updateMismatchWarning();
     QMap<QString, qint64> m_contexts;
     void updateContextWarning();
     QLabel *m_current = nullptr;

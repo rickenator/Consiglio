@@ -63,10 +63,19 @@ bool restore(const QString &backupPath, QString *safetyBackup, QString *error);
 // Plain-text summary of a change list ("model.default: (not set) → qwen").
 QString describe(const QList<Change> &changes);
 
+// Extra wording for a specific kind of apply (e.g. the Hermes default model
+// change, which has an explicit Session vs Hermes-default scope consequence).
+struct ConfirmDetails {
+    QString title;       // defaults to "Change Hermes settings?"
+    QString intro;       // defaults to the generic explanation
+    QString appliesTo;   // e.g. "Applies to: Hermes default for new sessions. Current session: …"
+};
+
 // Confirm hook (tests replace it). Default: ConfirmChangesDialog.
 using ConfirmHandler = std::function<bool(QWidget *parent, const QList<Change> &changes, const QString &configPath)>;
 void setConfirmHandler(ConfirmHandler handler);   // empty = the default dialog
-bool confirm(QWidget *parent, const QList<Change> &changes, const QString &configPath);
+bool confirm(QWidget *parent, const QList<Change> &changes, const QString &configPath,
+             const ConfirmDetails &details = {});
 
 using RestoreConfirmHandler = std::function<bool(QWidget *parent, const Backup &backup, const QString &configPath)>;
 void setRestoreConfirmHandler(RestoreConfirmHandler handler);
@@ -93,7 +102,7 @@ struct Result {
 // The async UI path: read → confirm → back up → write. `done` runs on the
 // GUI thread once. `context` going away cancels quietly.
 void apply(const QList<QPair<QString, QString>> &wanted, QWidget *parent,
-           std::function<void(const Result &)> done);
+           std::function<void(const Result &)> done, const ConfirmDetails &details = {});
 
 // Read current values for `keys` (in parallel). `done(values, error)`;
 // each Change has key/oldValue/wasSet filled.

@@ -793,11 +793,12 @@ void CommandHostDialog::buildPickerBody() {
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
 
     if (m_plan.name == QLatin1String("model")) {
-        m_persist = new QCheckBox(tr("Also set as Hermes default (/global)"), body);
+        m_persist = new QCheckBox(tr("Make this the Hermes default for new sessions (updates config.yaml)"), body);
         m_persist->setObjectName(QStringLiteral("commandPersistDefault"));
-        ui::describe(m_persist, tr("Also set as Hermes default"),
-                     tr("Also persist the choice with /model --global so the Hermes default (config.yaml) and "
-                        "new sessions use it. Without this, only this tab's session model changes."));
+        ui::describe(m_persist, tr("Make this the Hermes default for new sessions"),
+                     tr("Also change Hermes's config.yaml (model.provider, model.base_url, model.default) through "
+                        "Consiglio's confirm + config backup + Config Versions path. Without this, only this tab's "
+                        "session model changes (Model for this session)."));
         layout->addWidget(m_persist);
         connect(m_persist, &QCheckBox::toggled, this, [this](bool) { updateSaveEnabled(); });
     }
@@ -1299,8 +1300,9 @@ void CommandHostDialog::updateInfoPanel() {
             if (ref.valid && !ref.baseUrl.isEmpty()) lines << tr("Endpoint  %1").arg(ref.baseUrl);
             if (ref.valid && !ref.alias.isEmpty())
                 lines << tr("Alias     %1 → %2").arg(ref.alias, ref.resolvedRaw);
-            lines << tr("Scope     Session — this tab's next turn only; config.yaml is not changed unless you "
-                        "tick “Also set as Hermes default (/global)”");
+            lines << tr("Scope     Model for this session (this tab) — next turn only; Hermes default for new "
+                        "sessions is unchanged unless you tick “Make this the Hermes default for new sessions "
+                        "(updates config.yaml)”");
         }
         if (!shown.description.isEmpty()) lines << shown.description;
         if (lines.isEmpty() && emptyList) {

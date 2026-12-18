@@ -98,10 +98,13 @@ private slots:
         QVERIFY(!d.saveButton()->isEnabled());
         auto *persist = d.findChild<QCheckBox *>(QStringLiteral("commandPersistDefault"));
         QVERIFY(persist);
-        QVERIFY2(persist->text().contains(QStringLiteral("Hermes default")), qPrintable(persist->text()));
-        QVERIFY2(persist->text().contains(QStringLiteral("/global")) || persist->toolTip().contains(QStringLiteral("--global")),
-                 qPrintable(persist->toolTip()));
-        QVERIFY2(d.previewBody().contains(QStringLiteral("Scope")), qPrintable(d.previewBody()));
+        QVERIFY2(persist->text().contains(QStringLiteral("Make this the Hermes default for new sessions")),
+                 qPrintable(persist->text()));
+        QVERIFY2(persist->text().contains(QStringLiteral("config.yaml")), qPrintable(persist->text()));
+        QVERIFY2(d.previewBody().contains(QStringLiteral("Model for this session (this tab)")),
+                 qPrintable(d.previewBody()));
+        QVERIFY2(d.previewBody().contains(QStringLiteral("Hermes default for new sessions")),
+                 qPrintable(d.previewBody()));
 
         bool applied = false;
         CommandApplyRequest seen;
@@ -125,7 +128,8 @@ private slots:
         QCOMPARE(seen.method, CommandApply::ConfigOption);
         QCOMPARE(seen.configId, QString("model"));
         QCOMPARE(seen.value, QString("nous:hermes"));
-        QCOMPARE(seen.persistLine, QString("/model nous:hermes --global"));
+        QVERIFY(seen.persistAsHermesDefault);
+        QVERIFY(seen.persistLine.isEmpty());
         // Dialog stays open until endApply(true).
         QVERIFY(d.isVisible() || !d.isApplying() || d.isApplying());
     }
@@ -177,7 +181,8 @@ private slots:
             d.setSelectedValue("gpt-4o-mini");
             d.setPersistAsDefault(true);
             QCOMPARE(d.commandLine(), QString("/model gpt-4o-mini --session"));
-            QCOMPARE(d.applyRequest().persistLine, QString("/model gpt-4o-mini --global"));
+            QVERIFY(d.applyRequest().persistAsHermesDefault);
+            QVERIFY(d.applyRequest().persistLine.isEmpty());
         }
         {   // 009: Branch forks through ACP; a name only goes with switching.
             CommandCatalog::Command cmd; cmd.name = QStringLiteral("branch");

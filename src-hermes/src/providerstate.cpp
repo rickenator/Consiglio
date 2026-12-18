@@ -54,13 +54,16 @@ int keyColon(const QString &line) {
 // config.yaml: custom_providers (name -> base_url) and model_aliases
 // (alias -> provider:model).  Handles nested block maps, flat dotted keys and
 // provider names containing dots or colons.
-void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<QString, QString> *aliases) {
+void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<QString, QString> *aliases,
+                     QMap<QString, QStringList> *providerModels = nullptr) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return;
     const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
     enum class Block { None, Custom, Aliases } block = Block::None;
     int blockIndent = -1;
     QString currentProvider;
+    bool inModels = false;
+    int modelsIndent = -1;
 
     auto flatCustom = [custom](const QString &line) {
         const QString t = line.trimmed();
@@ -93,12 +96,14 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
                 block = Block::Custom;
                 blockIndent = -1;
                 currentProvider.clear();
+                inModels = false;
                 continue;
             }
             if (trimmed == QLatin1String("model_aliases:")) {
                 block = Block::Aliases;
                 blockIndent = -1;
                 currentProvider.clear();
+                inModels = false;
                 continue;
             }
             if (flatCustom(trimmed)) {
@@ -138,7 +143,20 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
             if (blockIndent < 0) blockIndent = indent;
             if (indent < blockIndent) {
                 block = Block::None;
+                inModels = false;
                 continue;
+            }
+            // Optional per-provider model list (`models:` block, inline list,
+            // or scalar `model:`) — used for the non-blocking mismatch warning
+            // when model.default belongs to a different configured endpoint.
+            if (inModels) {
+                if (indent > modelsIndent && trimmed.startsWith(QLatin1String("- "))) {
+                    const QString item = stripQuotes(trimmed.mid(2).trimmed());
+                    if (!item.isEmpty() && !currentProvider.isEmpty() && providerModels)
+                        (*providerModels)[currentProvider] << item;
+                    continue;
+                }
+                if (indent <= modelsIndent) inModels = false;
             }
             // List form: "- name: lefty" / "  base_url: ..."
             QString item = trimmed;
@@ -147,11 +165,30 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
                 item = item.mid(2).trimmed();
                 listEntry = true;
             }
-            if (listEntry) currentProvider.clear();
+            if (listEntry) { currentProvider.clear(); inModels = false; }
             const int colon = keyColon(item);
             if (colon <= 0) continue;
             const QString key = stripQuotes(item.left(colon));
             const QString val = stripQuotes(item.mid(colon + 1));
+            if (key == QLatin1String("models")) {
+                if (val.isEmpty()) {
+                    inModels = true;
+                    modelsIndent = indent;
+                } else if (providerModels && !currentProvider.isEmpty()) {
+                    QString inner = val.trimmed();
+                    if (inner.startsWith('[') && inner.endsWith(']'))
+                        inner = inner.mid(1, inner.size() - 2);
+                    for (const QString &part : inner.split(QLatin1Char(','))) {
+                        const QString m = stripQuotes(part.trimmed());
+                        if (!m.isEmpty()) (*providerModels)[currentProvider] << m;
+                    }
+                }
+                continue;
+            }
+            if (key == QLatin1String("model") && !val.isEmpty() && providerModels && !currentProvider.isEmpty()) {
+                (*providerModels)[currentProvider] << stripQuotes(val);
+                continue;
+            }
             if (key == QLatin1String("base_url") || key == QLatin1String("base-url") || key == QLatin1String("url")) {
                 if (!currentProvider.isEmpty() && !val.isEmpty()) (*custom)[currentProvider] = val;
                 continue;
@@ -163,6 +200,7 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
             if (val.isEmpty()) {
                 // "  lefty:" starts a provider entry.  Nested indent is > blockIndent.
                 currentProvider = key;
+                inModels = false;
                 if (indent > blockIndent) blockIndent = indent;
                 continue;
             }
@@ -228,8 +266,10 @@ QString ModelRef::tooltip() const {
     }
     if (!scope.isEmpty()) {
         lines << (scope == QLatin1String(kScopeSession)
-                      ? QObject::tr("Scope: Session — this tab's next turn only; config.yaml is not changed")
-                      : QObject::tr("Scope: Hermes default — config.yaml (model.provider/base_url/default), new sessions"));
+                      ? QObject::tr("Scope: Model for this session (this tab) — next turn only; "
+                                    "Hermes default for new sessions is unchanged")
+                      : QObject::tr("Scope: Hermes default for new sessions — config.yaml "
+                                    "(model.provider/base_url/default)"));
     }
     if (contextLength > 0) lines << QObject::tr("Context: %1 tokens").arg(contextLength);
     return lines.join(QLatin1Char('\n'));
@@ -444,15 +484,18 @@ ProviderState::ProviderState() : QObject(nullptr) {
 
 void ProviderState::resetForTest() {
     m_customProviders.clear();
+    m_providerModels.clear();
     m_aliases.clear();
     m_catalogPath.clear();
     m_catalogMtime = -1;
     m_catalogSize = -1;
     m_global = ModelRef();
     m_globalKnown = false;
+    m_mismatchWarning.clear();
     m_lastAppliedSource.clear();
     m_lastAppliedKey.clear();
     m_lastAppliedMs = 0;
+    m_activeClient = nullptr;
     m_sessions.clear();
     m_trackedClients.clear();
     m_hostId.clear();
@@ -484,9 +527,10 @@ void ProviderState::ensureCatalogFresh() const {
 
 void ProviderState::setCatalogFromFile() const {
     m_customProviders.clear();
+    m_providerModels.clear();
     m_aliases.clear();
     const QString path = HermesConfig::configPath();
-    if (!path.isEmpty()) parseConfigMaps(path, &m_customProviders, &m_aliases);
+    if (!path.isEmpty()) parseConfigMaps(path, &m_customProviders, &m_aliases, &m_providerModels);
     const QFileInfo fi(path);
     m_catalogMtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : -1;
     m_catalogSize = fi.exists() ? fi.size() : -1;
@@ -558,22 +602,104 @@ ModelRef ProviderState::fromConfig(const QString &providerIn, const QString &bas
     return r;
 }
 
+QString ProviderState::globalMismatchWarning() const {
+    if (isRemoteHost() || !m_globalKnown || !m_global.valid) return m_mismatchWarning;
+    return m_mismatchWarning;
+}
+
+void ProviderState::updateMismatchWarning() {
+    m_mismatchWarning.clear();
+    if (isRemoteHost() || !m_globalKnown || !m_global.valid) return;
+    ensureCatalogFresh();
+    const QString model = m_global.modelId.trimmed();
+    if (model.isEmpty()) return;
+    const QString base = normUrl(m_global.baseUrl).toLower();
+    const QString activeProvider = base.isEmpty() ? QString()
+        : providerNameForUrl(m_customProviders, base);
+
+    // 1. model.default is an alias whose resolved target belongs to a
+    //    different provider/endpoint than the configured base_url.
+    auto ait = m_aliases.constFind(model);
+    if (ait != m_aliases.constEnd() && !ait.value().trimmed().isEmpty()) {
+        const ModelRef target = parseValue(ait.value().trimmed(), QString(), QString(),
+                                           m_customProviders, {});
+        if (target.valid) {
+            const QString targetBase = normUrl(target.baseUrl).toLower();
+            const bool providerDiffers = !target.providerId.isEmpty()
+                && !m_global.providerId.isEmpty() && target.providerId != m_global.providerId;
+            const bool baseDiffers = !targetBase.isEmpty() && !base.isEmpty() && targetBase != base;
+            const bool modelDiffers = !target.modelId.isEmpty() && target.modelId != model;
+            if (providerDiffers || baseDiffers || modelDiffers) {
+                m_mismatchWarning = tr("Hermes config mismatch: model.default “%1” is alias “%2”, which resolves "
+                                       "to %3, but Hermes is configured with provider “%4”%5. New sessions may fail "
+                                       "until config.yaml agrees; this is a warning only (nothing is blocked).")
+                    .arg(model, ait.key(),
+                         target.label().isEmpty() ? ait.value() : target.label(),
+                         m_global.providerId.isEmpty() ? tr("(not set)") : m_global.providerId,
+                         base.isEmpty() ? QString() : tr(" at %1").arg(base));
+            }
+        }
+    }
+
+    // 2. The active endpoint's custom_providers model list does not include
+    //    model.default, and another configured provider does list it.
+    if (m_mismatchWarning.isEmpty() && !activeProvider.isEmpty()
+        && m_providerModels.contains(activeProvider) && !m_providerModels.value(activeProvider).isEmpty()
+        && !m_providerModels.value(activeProvider).contains(model)) {
+        QString owner;
+        QString ownerUrl;
+        for (auto it = m_providerModels.cbegin(); it != m_providerModels.cend(); ++it) {
+            if (it.key() == activeProvider) continue;
+            if (!it.value().contains(model)) continue;
+            const QString url = normUrl(m_customProviders.value(it.key()));
+            if (url.toLower() == base) continue;
+            owner = it.key();
+            ownerUrl = url;
+            break;
+        }
+        if (!owner.isEmpty()) {
+            m_mismatchWarning = tr("Hermes config mismatch: model.default “%1” is not listed by the configured "
+                                   "provider “%2” at %3; provider “%4” at %5 lists it. New sessions may fail "
+                                   "until config.yaml agrees; this is a warning only (nothing is blocked).")
+                .arg(model, activeProvider, base, owner, ownerUrl);
+        }
+    }
+
+    // 3. The default model name is listed by another provider whose endpoint
+    //    differs from model.base_url (even without a models list on the active
+    //    provider entry).
+    if (m_mismatchWarning.isEmpty() && !base.isEmpty()) {
+        for (auto it = m_providerModels.cbegin(); it != m_providerModels.cend(); ++it) {
+            if (it.key() == activeProvider) continue;
+            if (!it.value().contains(model)) continue;
+            const QString url = normUrl(m_customProviders.value(it.key()));
+            if (!url.isEmpty() && url.toLower() != base) {
+                m_mismatchWarning = tr("Hermes config mismatch: model.default “%1” belongs to provider “%2” at %3, "
+                                       "but Hermes is configured with base_url %4. New sessions may fail until "
+                                       "config.yaml agrees; this is a warning only (nothing is blocked).")
+                    .arg(model, it.key(), url, base);
+                break;
+            }
+        }
+    }
+}
+
 QString ProviderState::globalDisplayLine() const {
     if (isRemoteHost())
-        return tr("Hermes default: managed on %1 (remote host)").arg(activeHostName());
+        return tr("Hermes default for new sessions: managed on %1 (remote host)").arg(activeHostName());
     if (!m_globalKnown)
-        return tr("Hermes default: reading…");
+        return tr("Hermes default for new sessions: reading…");
     if (!m_global.valid)
-        return tr("Hermes default: not set");
+        return tr("Hermes default for new sessions: not set");
     const QString model = !m_global.friendlyModel.isEmpty() ? m_global.friendlyModel
                          : !m_global.modelId.isEmpty() ? m_global.modelId
                          : m_global.label();
     if (!m_global.baseUrl.isEmpty())
-        return tr("Hermes default: %1 at %2").arg(model, m_global.baseUrl);
+        return tr("Hermes default for new sessions: %1 at %2").arg(model, m_global.baseUrl);
     const QString prov = !m_global.providerName.isEmpty() ? m_global.providerName : m_global.providerId;
     if (!prov.isEmpty())
-        return tr("Hermes default: %1 (%2)").arg(model, prov);
-    return tr("Hermes default: %1").arg(model);
+        return tr("Hermes default for new sessions: %1 (%2)").arg(model, prov);
+    return tr("Hermes default for new sessions: %1").arg(model);
 }
 
 void ProviderState::refreshGlobal(QObject *context, std::function<void()> done) {
@@ -600,6 +726,7 @@ void ProviderState::refreshGlobal(QObject *context, std::function<void()> done) 
                 m_global = ModelRef();
             }
             m_globalKnown = true;
+            updateMismatchWarning();
             emit globalDefaultChanged();
             if (done) done();
         });
@@ -623,6 +750,7 @@ void ProviderState::setGlobalInternal(const ModelRef &ref, const QString &source
     m_lastAppliedSource = source;
     m_lastAppliedKey = r.key();
     m_lastAppliedMs = QDateTime::currentMSecsSinceEpoch();
+    updateMismatchWarning();
     if (!r.baseUrl.isEmpty()) LocalProvider::rememberEndpoint(r.baseUrl);
     emit globalDefaultChanged();
     if (emitApplied) emit globalDefaultApplied(source);
@@ -649,6 +777,37 @@ void ProviderState::reloadAndNotifyApplied(const QString &source, QObject *conte
         m_lastAppliedMs = QDateTime::currentMSecsSinceEpoch();
         emit globalDefaultApplied(source);
     });
+}
+
+QString ProviderState::confirmAppliesTo(const ModelRef &ref) const {
+    const QString target = !ref.friendlyModel.isEmpty() ? ref.friendlyModel
+                          : !ref.modelId.isEmpty() ? ref.modelId
+                          : ref.label();
+    const ModelRef cur = m_activeClient ? sessionModel(m_activeClient) : ModelRef();
+    const QString current = cur.valid ? cur.label() : tr("none");
+    QString currentLine;
+    if (m_activeClient && m_activeClient->isBusy()) {
+        currentLine = tr("Current session: stays on %1 until its current turn finishes; it switches to %2 on the "
+                         "next session.").arg(current, target);
+    } else if (m_activeClient && m_activeClient->isConnected()) {
+        currentLine = tr("Current session: will switch to %1 (a new session starts with the new default when you "
+                         "apply because Hermes is connected and idle).").arg(target);
+    } else if (cur.valid) {
+        currentLine = tr("Current session: stays on %1; the next session uses %2.").arg(current, target);
+    } else {
+        currentLine = tr("Current session: none; the next session uses %1.").arg(target);
+    }
+    return tr("Applies to: Hermes default for new sessions.\n%1").arg(currentLine);
+}
+
+void ProviderState::setActiveClient(AcpClient *client) {
+    if (m_activeClient == client) return;
+    m_activeClient = client;
+    if (client) {
+        connect(client, &QObject::destroyed, this, [this, client]() {
+            if (m_activeClient == client) m_activeClient = nullptr;
+        });
+    }
 }
 
 void ProviderState::applyHermesDefault(const ModelRef &refIn, const QString &source, QWidget *parent,
@@ -695,13 +854,18 @@ void ProviderState::applyHermesDefault(const ModelRef &refIn, const QString &sou
 
     reloadConfigCatalog();
     QPointer<ProviderState> self(this);
+    HermesConfig::ConfirmDetails details;
+    details.title = tr("Change Hermes default model?");
+    details.intro = tr("Consiglio will change the Hermes default for new sessions in Hermes's config file. "
+                       "Nothing is written until you click Apply.");
+    details.appliesTo = confirmAppliesTo(ref);
     HermesConfig::apply(wanted, parent, [self, ref, source, done](const HermesConfig::Result &r) {
         if (!self) return;
         if (r.outcome == HermesConfig::Outcome::Applied || r.outcome == HermesConfig::Outcome::Unchanged) {
             self->setGlobalInternal(ref, source, true);
         }
         if (done) done(r);
-    });
+    }, details);
 }
 
 bool ProviderState::isRemoteHost() const { return !HostManager::active().isLocal(); }

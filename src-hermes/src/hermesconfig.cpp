@@ -80,14 +80,26 @@ bool runSync(const QStringList &args, QString *out, int *code, int timeoutMs = 3
 
 class ConfirmChangesDialog : public QDialog {
 public:
-    ConfirmChangesDialog(const QList<Change> &changes, const QString &path, QWidget *parent) : QDialog(parent) {
+    ConfirmChangesDialog(const QList<Change> &changes, const QString &path, const ConfirmDetails &details,
+                         QWidget *parent) : QDialog(parent) {
         setObjectName(QStringLiteral("confirmConfigChanges"));
-        setWindowTitle(tr("Change Hermes settings?"));
+        setWindowTitle(details.title.isEmpty() ? tr("Change Hermes settings?") : details.title);
         auto *l = new QVBoxLayout(this);
-        auto *intro = new QLabel(tr("Consiglio will change these settings in Hermes's config file. "
-                                    "Nothing is written until you click Apply."), this);
+        auto *intro = new QLabel(details.intro.isEmpty()
+            ? tr("Consiglio will change these settings in Hermes's config file. "
+                 "Nothing is written until you click Apply.")
+            : details.intro, this);
+        intro->setObjectName(QStringLiteral("configChangesIntro"));
         intro->setWordWrap(true);
         l->addWidget(intro);
+        if (!details.appliesTo.isEmpty()) {
+            auto *applies = new QLabel(details.appliesTo, this);
+            applies->setObjectName(QStringLiteral("configChangesAppliesTo"));
+            applies->setProperty("role", "muted");
+            applies->setWordWrap(true);
+            applies->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            l->addWidget(applies);
+        }
         auto *table = new QTableWidget(changes.size(), 3, this);
         table->setObjectName(QStringLiteral("configChangesTable"));
         table->setHorizontalHeaderLabels({tr("Setting"), tr("Current value"), tr("New value")});
@@ -323,9 +335,10 @@ QString historyMessage(const QList<Change> &changes) {
 
 void setConfirmHandler(ConfirmHandler handler) { confirmHandler() = std::move(handler); }
 
-bool confirm(QWidget *parent, const QList<Change> &changes, const QString &path) {
+bool confirm(QWidget *parent, const QList<Change> &changes, const QString &path,
+             const ConfirmDetails &details) {
     if (confirmHandler()) return confirmHandler()(parent, changes, path);
-    ConfirmChangesDialog dlg(changes, path, parent);
+    ConfirmChangesDialog dlg(changes, path, details, parent);
     return dlg.exec() == QDialog::Accepted;
 }
 
@@ -477,7 +490,7 @@ void read(const QStringList &keys, QObject *context,
 }
 
 void apply(const QList<QPair<QString, QString>> &wanted, QWidget *parent,
-           std::function<void(const Result &)> done) {
+           std::function<void(const Result &)> done, const ConfirmDetails &details) {
     QPointer<QWidget> guard(parent);
     QObject *context = parent ? static_cast<QObject *>(parent) : qApp;
     if (wanted.isEmpty()) {
@@ -540,7 +553,7 @@ void apply(const QList<QPair<QString, QString>> &wanted, QWidget *parent,
             done(*result);
             return;
         }
-        if (!confirm(guard.data(), result->changes, configPath())) {
+        if (!confirm(guard.data(), result->changes, configPath(), details)) {
             result->outcome = Outcome::Cancelled;
             done(*result);
             return;

@@ -79,6 +79,8 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 signals:
     void restartRequested();
@@ -98,6 +100,8 @@ private:
     QWidget *buildFooter();
     void updateDirty();
     bool confirmDiscard();
+    void fitToScreen();
+    void updateCompactChrome();
     void fillHostCombo();
     void loadHostFields();
     int draftHostIndex(const QString &id) const;
@@ -135,6 +139,9 @@ private:
     QListWidget *m_nav = nullptr;
     QStackedWidget *m_pages = nullptr;
     QStringList m_pageIds;
+    QWidget *m_footer = nullptr;
+    QLabel *m_footerHint = nullptr;
+    bool m_screenFitted = false;
 
     // Appearance
     QButtonGroup *m_themeGroup = nullptr;
@@ -183,6 +190,7 @@ private:
     QCheckBox *m_autoRestart = nullptr;
     QLabel *m_authLabel = nullptr;
     QLabel *m_hermesDefault = nullptr;
+    QLabel *m_hermesDefaultWarning = nullptr;
     QWidget *m_outputCard = nullptr;
     QLabel *m_outputTitle = nullptr;
     ui::Spinner *m_outputSpinner = nullptr;

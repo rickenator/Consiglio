@@ -162,7 +162,7 @@ public:
         if (m_shell) req.value = m_shell->selectedValue();
         if (name() == QLatin1String("model") && m_shell && m_shell->persistAsDefault()
             && !req.value.isEmpty()) {
-            req.persistLine = QStringLiteral("/model %1 --global").arg(req.value);
+            req.persistAsHermesDefault = true;
         }
         return req;
     }

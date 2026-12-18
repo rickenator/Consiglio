@@ -513,7 +513,7 @@ private slots:
         QVERIFY(bytes(cfg()).contains("model.base_url: " + server.base().toUtf8()));
         QCOMPARE(HermesConfig::backups().size(), 1);
         QCOMPARE(bytes(HermesConfig::backups().first().path), userConfig());
-        QVERIFY(panel.statusText().contains("Hermes now uses qwen-test"));
+        QVERIFY(panel.statusText().contains("Hermes default for new sessions: qwen-test"));
     }
 
     void panelWritesNothingWhenTheServerIsDownOr404() {
@@ -649,7 +649,7 @@ private slots:
             if (combo->itemData(i).toString() == server.base()) comboIdx = i;
         }
         QVERIFY(comboIdx >= 0);
-        QVERIFY2(combo->itemText(comboIdx).contains("Hermes now uses"), qPrintable(combo->itemText(comboIdx)));
+        QVERIFY2(combo->itemText(comboIdx).contains("Hermes default for new sessions"), qPrintable(combo->itemText(comboIdx)));
 
         auto *checkCurrent = panel.findChild<QPushButton *>(QStringLiteral("providerCheckCurrent"));
         QVERIFY(checkCurrent && !checkCurrent->isHidden());
@@ -1423,13 +1423,13 @@ private slots:
         QCOMPARE(applied.first().at(0).toString(), QStringLiteral("DeepSeek-V4.1-Flash-1214"));
         QCOMPARE(applied.first().at(1).toString(), good.base());
         QVERIFY(bytes(cfg()).contains("model.base_url: " + good.base().toUtf8()));
-        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes now uses")));
+        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes default for new sessions")));
 
         // The superseded sweep finishes later: it must not clobber the result.
         QTest::qWait(3200);
         QVERIFY(!panel.busy());
         QCOMPARE(panel.url(), good.base());
-        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes now uses")) || panel.statusText().contains(QStringLiteral("already uses")));
+        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes default for new sessions")) || panel.statusText().contains(QStringLiteral("already uses")));
     }
 
     // Coherence: the panel labels its Hermes-default scope, fills a canonical
@@ -1458,7 +1458,7 @@ private slots:
         other.refreshCurrent();
         QTRY_VERIFY_WITH_TIMEOUT(other.currentText().contains(QStringLiteral("old-model"))
                                      && other.currentText().contains(server.base()), 10000);
-        QVERIFY(other.currentText().startsWith(QStringLiteral("Hermes default:")));
+        QVERIFY(other.currentText().startsWith(QStringLiteral("Hermes default for new sessions:")));
         auto *scope = other.findChild<QLabel *>(QStringLiteral("providerScopeNote"));
         QVERIFY(scope && scope->text().contains(QStringLiteral("Hermes default")));
         QVERIFY(scope->text().contains(QStringLiteral("config.yaml")));
@@ -1482,7 +1482,7 @@ private slots:
         panel.apply();
         QTRY_COMPARE_WITH_TIMEOUT(applied.count(), 1, 15000);
         HermesConfig::setConfirmHandler({});
-        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains(QStringLiteral("Hermes now uses qwen-test")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains(QStringLiteral("Hermes default for new sessions: qwen-test")), 5000);
         QTRY_VERIFY_WITH_TIMEOUT(other.currentText().contains(QStringLiteral("qwen-test"))
                                      && other.currentText().contains(server.base()), 10000);
         QVERIFY(other.rememberedUrls().contains(server.base()));
@@ -1538,6 +1538,75 @@ private slots:
         QCOMPARE(tinyApplied.count(), 0);
         QCOMPARE(snapshot(), before);
         HermesConfig::setConfirmHandler({});
+    }
+
+    void panelShowsMismatchWarningAndKeepsManualChoiceOverScan() {
+        ProviderState::instance().resetForTest();
+        ProviderState::instance().refreshHost();
+        write(cfg(), QStringLiteral(
+            "model.provider: custom\n"
+            "model.base_url: http://192.168.1.243:8084/v1\n"
+            "model.default: GLM-5.3-Flash\n"
+            "custom_providers:\n"
+            "  \"lefty:8000\":\n"
+            "    base_url: http://192.168.1.249:8000/v1\n"
+            "    models:\n"
+            "      - GLM-5.3-Flash\n"
+            "  godzilla-abliterated:\n"
+            "    base_url: http://192.168.1.243:8084/v1\n"
+            "    models:\n"
+            "      - Qwen4-35B-A3B-ablate2way\n").toUtf8());
+        bool globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+
+        FakeOpenAi manual;
+        manual.mode = QStringLiteral("vllm");
+        manual.models = QStringList{QStringLiteral("manual-model")};
+        manual.maxModelLen = 65536;
+        FakeOpenAi scanned;
+        scanned.mode = QStringLiteral("vllm");
+        scanned.models = QStringList{QStringLiteral("scanned-model")};
+        scanned.maxModelLen = 65536;
+        if (!manual.listening() || !scanned.listening()) QSKIP("could not start fake servers");
+
+        LocalProviderPanel panel;
+        panel.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(QStringLiteral("GLM-5.3-Flash")), 10000);
+        auto *mismatch = panel.findChild<QLabel *>(QStringLiteral("providerMismatchWarning"));
+        QVERIFY(mismatch);
+        QTRY_VERIFY_WITH_TIMEOUT(!mismatch->isHidden(), 5000);
+        QVERIFY2(mismatch->text().contains(QStringLiteral("GLM-5.3-Flash")), qPrintable(mismatch->text()));
+        QVERIFY2(mismatch->text().contains(QStringLiteral("warning only")), qPrintable(mismatch->text()));
+
+        // Manual URL/model selection survives a scan refresh that finds other
+        // servers; the scan still lists them under Found servers.
+        panel.setUrl(manual.base());
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains(QStringLiteral("manual-model")), 8000);
+        QCOMPARE(panel.selectedModel(), QStringLiteral("manual-model"));
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 200;
+        opts.lanTimeoutMs = 800;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{scanned.port()};
+        opts.lanCapMs = 5000;
+        panel.setDetectOptions(opts);
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.foundServerCount() > 0, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 8000);
+        QCOMPARE(panel.url(), manual.base());
+        QCOMPARE(panel.selectedModel(), QStringLiteral("manual-model"));
+        QVERIFY(panel.foundServerUrls().contains(scanned.base()));
+        QVERIFY2(panel.statusText().contains(QStringLiteral("kept your manual")), qPrintable(panel.statusText()));
+
+        // Picking a found server explicitly still switches to it.
+        const int idx = panel.foundServerUrls().indexOf(scanned.base());
+        QVERIFY(idx >= 0);
+        panel.chooseFoundServer(idx);
+        QCOMPARE(panel.url(), scanned.base());
+        QCOMPARE(panel.selectedModel(), QStringLiteral("scanned-model"));
     }
 };
 

@@ -150,11 +150,12 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     setWindowTitle(tr("Settings"));
     setObjectName("settingsDialog");
     resize(th().px(940), th().px(700));
-    setMinimumSize(th().px(680), th().px(460));
+    setMinimumSize(th().px(360), th().px(280));
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
+    outer->setSizeConstraint(QLayout::SetNoConstraint);
     auto *body = new QHBoxLayout();
     body->setSpacing(0);
     outer->addLayout(body, 1);
@@ -170,6 +171,10 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
 
     m_pages = new QStackedWidget(this);
     m_pages->setObjectName("settingsPage");
+    // Pages are scroll areas; let the stack shrink below its content hint so
+    // the dialog can fit 720x480 / 640x480 screens without clipping Save/Cancel.
+    m_pages->setMinimumSize(0, 0);
+    m_pages->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     body->addWidget(m_pages, 1);
 
     struct P { const char *id; const char *icon; QString title; QWidget *(SettingsDialog::*build)(); };
@@ -234,10 +239,15 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
                                             : tr("model.provider, model.base_url and model.default in "
                                                  "Hermes's config.yaml; applies to new sessions"));
         }
+        if (m_hermesDefaultWarning) {
+            const QString warning = ProviderState::instance().globalMismatchWarning();
+            m_hermesDefaultWarning->setText(warning);
+            m_hermesDefaultWarning->setVisible(!warning.isEmpty());
+        }
         if (m_lmHermesDefault) m_lmHermesDefault->setText(line);
         if (m_lmHermesDefault) m_lmHermesDefault->setToolTip(ProviderState::instance().globalDefault().valid
                                                                 ? ProviderState::instance().globalDefault().tooltip()
-                                                                : tr("Hermes default in config.yaml (new sessions)"));
+                                                                : tr("Hermes default for new sessions in config.yaml"));
     });
     m_nav->setCurrentRow(0);
     m_scaleAtLayout = th().scale();
@@ -248,17 +258,23 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
 
 QWidget *SettingsDialog::buildFooter() {
     auto *footer = new QWidget(this);
+    m_footer = footer;
     footer->setStyleSheet(QStringLiteral("QWidget#settingsFooter { border-top: 1px solid %1; }")
                               .arg(th().tokens().border.name()));
     footer->setObjectName("settingsFooter");
+    footer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     auto *fl = new QHBoxLayout(footer);
     fl->setContentsMargins(th().px(16), th().px(10), th().px(16), th().px(12));
     fl->setSpacing(th().px(8));
-    fl->addWidget(label(tr("Settings changes are staged: Save applies, Cancel discards. "
-                           "Page actions run immediately."), "faint", footer), 1);
+    m_footerHint = label(tr("Settings changes are staged: Save applies, Cancel discards. "
+                            "Page actions run immediately."), "faint", footer);
+    m_footerHint->setObjectName(QStringLiteral("settingsFooterHint"));
+    m_footerHint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    fl->addWidget(m_footerHint, 1);
     m_dirtyLabel = label(tr("No unsaved changes"), "faint", footer);
     m_dirtyLabel->setObjectName(QStringLiteral("settingsDirtyLabel"));
     m_dirtyLabel->setAccessibleName(tr("Unsaved changes status"));
+    m_dirtyLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     fl->addWidget(m_dirtyLabel);
 
     m_cancelButton = new QPushButton(tr("Cancel"), footer);
@@ -644,21 +660,57 @@ void SettingsDialog::restyle() {
         s->setMinimumWidth(th().px(116));
         s->adjustSize();
     }
-    setMinimumSize(th().px(680), th().px(460));
+    setMinimumSize(th().px(360), th().px(280));
+    updateCompactChrome();
     if (isVisible() && !qFuzzyCompare(scale, m_scaleAtLayout)) {
         const double ratio = scale / qMax(0.01, m_scaleAtLayout);
         int w = qRound(width() * ratio);
         int h = qRound(height() * ratio);
         if (const QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen()) {
             const QRect avail = scr->availableGeometry();
-            w = qMin(w, qRound(avail.width() * 0.92));
-            h = qMin(h, qRound(avail.height() * 0.92));
+            w = qMin(w, qRound(avail.width() * 0.96));
+            h = qMin(h, qRound(avail.height() * 0.96));
         }
         w = qMax(w, minimumWidth());
         h = qMax(h, minimumHeight());
         resize(w, h);
     }
     m_scaleAtLayout = scale;
+}
+
+void SettingsDialog::showEvent(QShowEvent *event) {
+    QDialog::showEvent(event);
+    fitToScreen();
+    updateCompactChrome();
+}
+
+void SettingsDialog::resizeEvent(QResizeEvent *event) {
+    QDialog::resizeEvent(event);
+    updateCompactChrome();
+}
+
+void SettingsDialog::fitToScreen() {
+    QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen();
+    if (!scr) return;
+    const QRect avail = scr->availableGeometry();
+    int w = qMin(width(), qRound(avail.width() * 0.96));
+    int h = qMin(height(), qRound(avail.height() * 0.96));
+    w = qMax(w, minimumWidth());
+    h = qMax(h, minimumHeight());
+    if (w != width() || h != height()) resize(w, h);
+    if (!m_screenFitted) {
+        m_screenFitted = true;
+        QPoint p = avail.center() - QPoint(w / 2, h / 2);
+        p.setX(qBound(avail.left(), p.x(), qMax(avail.left(), avail.right() - w + 1)));
+        p.setY(qBound(avail.top(), p.y(), qMax(avail.top(), avail.bottom() - h + 1)));
+        move(p);
+    }
+}
+
+void SettingsDialog::updateCompactChrome() {
+    const bool compact = width() < th().px(760);
+    if (m_footerHint) m_footerHint->setVisible(!compact);
+    if (m_footer) m_footer->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
 }
 
 void SettingsDialog::showPage(const QString &id) {
@@ -679,9 +731,13 @@ QWidget *SettingsDialog::page(const QString &title, const QString &subtitle, QWi
     auto *scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setMinimumSize(0, 0);
+    scroll->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     auto *w = new QWidget(scroll);
     w->setObjectName("settingsPage");
+    w->setMinimumSize(0, 0);
     auto *l = new QVBoxLayout(w);
     l->setContentsMargins(th().px(28), th().px(14), th().px(28), th().px(14));
     l->setSpacing(th().px(8));
@@ -1079,9 +1135,15 @@ QWidget *SettingsDialog::buildAgent() {
     m_hermesDefault = label(ProviderState::instance().globalDisplayLine(), "faint", prov);
     m_hermesDefault->setObjectName(QStringLiteral("settingsHermesDefault"));
     m_hermesDefault->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_hermesDefault->setToolTip(tr("Hermes default from config.yaml (model.provider, model.base_url, "
-                                   "model.default); applies to new sessions, not just the open tab's next turn"));
+    m_hermesDefault->setToolTip(tr("Hermes default for new sessions from config.yaml (model.provider, "
+                                   "model.base_url, model.default); changes new sessions, not the Model for this "
+                                   "session (this tab) or its next turn"));
     cl->addWidget(m_hermesDefault);
+    m_hermesDefaultWarning = label(ProviderState::instance().globalMismatchWarning(), "warning", prov);
+    m_hermesDefaultWarning->setObjectName(QStringLiteral("settingsHermesDefaultWarning"));
+    m_hermesDefaultWarning->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_hermesDefaultWarning->setVisible(!ProviderState::instance().globalMismatchWarning().isEmpty());
+    cl->addWidget(m_hermesDefaultWarning);
     ProviderState::instance().refreshGlobal(this);
     auto *prowBox = new QWidget(prov);
     auto *prow = new ui::FlowLayout(prowBox, th().px(8), th().px(8));
@@ -1390,10 +1452,10 @@ QWidget *SettingsDialog::buildProvider() {
     QWidget *w;
     QVBoxLayout *l;
     QWidget *pageWidget = page(tr("Model Provider"),
-                               tr("Set the Hermes default model (config.yaml): point Hermes at a model running on "
-                                  "this computer or your network — Ollama, LM Studio, a llama.cpp server, or any "
-                                  "OpenAI-compatible URL. No account, no key. This changes new sessions, not the "
-                                  "open tab's next turn."),
+                               tr("Set the Hermes default for new sessions (config.yaml): point Hermes at a model "
+                                  "running on this computer or your network — Ollama, LM Studio, a llama.cpp server, "
+                                  "or any OpenAI-compatible URL. No account, no key. This changes new sessions, not "
+                                  "the open tab's Model for this session or its next turn."),
                                &w, &l);
     QVBoxLayout *cl;
     auto *c = card(w, &cl);
@@ -1402,9 +1464,10 @@ QWidget *SettingsDialog::buildProvider() {
     l->addWidget(c);
     l->addWidget(label(tr("For a cloud provider (OpenRouter, Anthropic, OpenAI, Nous Portal…), use Configure "
                           "Provider… on the Hermes Agent page: keys stay in Hermes."), "faint", w));
-    l->addWidget(label(tr("Scope: Hermes default — “Use This Model” sets config.yaml for new sessions and runs "
-                          "immediately after its confirmation; it is not queued by the dialog's Save. To change "
-                          "only this tab's next turn, use the Session model picker."), "faint", w));
+    l->addWidget(label(tr("Scope: Hermes default for new sessions — “Use This Model” sets config.yaml for new "
+                          "sessions and runs immediately after its confirmation; it is not queued by the dialog's "
+                          "Save. To change only the Model for this session (this tab) or its next turn, use the "
+                          "toolbar's session model picker."), "faint", w));
     l->addStretch(1);
     connect(panel, &LocalProviderPanel::applied, this, &SettingsDialog::providerChanged);
     connect(panel, &LocalProviderPanel::restored, this, [this]() {
@@ -1638,7 +1701,7 @@ QWidget *SettingsDialog::buildLocalModel() {
         r->addWidget(*target, 1);
         cl->addLayout(r);
     };
-    row(tr("Hermes default"), &m_lmHermesDefault);
+    row(tr("Hermes default for new sessions"), &m_lmHermesDefault);
     m_lmHermesDefault->setObjectName(QStringLiteral("localModelHermesDefault"));
     m_lmHermesDefault->setText(ProviderState::instance().globalDisplayLine());
     cl->addWidget(divider(status));
@@ -1660,8 +1723,8 @@ QWidget *SettingsDialog::buildLocalModel() {
     m_lmStart = button(tr("Start"), "circle-play", tr("Start the model server"), buttons);
     m_lmStop = button(tr("Stop"), "circle-pause", tr("Stop the model server"), buttons);
     m_lmUse = button(tr("Use with Hermes"), "plug",
-                     tr("Set the Hermes default (config.yaml) to the local endpoint — confirm + config backup, "
-                        "then new sessions use it (hermes config set)"), buttons, "primary");
+                     tr("Set the Hermes default for new sessions (config.yaml) to the local endpoint — confirm + "
+                        "config backup, then new sessions use it (hermes config set)"), buttons, "primary");
     m_lmRemove = button(tr("Remove"), "trash-2", tr("Delete the model and the server"), buttons);
     for (auto *b : {m_lmInstall, m_lmStart, m_lmStop, m_lmUse, m_lmRemove}) flow->addWidget(b);
     al->addWidget(buttons);
@@ -1702,12 +1765,12 @@ QWidget *SettingsDialog::buildLocalModel() {
                 if (!self) return;
                 QString text;
                 switch (r.outcome) {
-                case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed — the Hermes default is unchanged."); break;
+                case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed — the Hermes default for new sessions is unchanged."); break;
                 case HermesConfig::Outcome::Unchanged:
-                    text = tr("Hermes default already uses %1.").arg(LocalModel::modelName()); break;
+                    text = tr("Hermes default for new sessions already uses %1.").arg(LocalModel::modelName()); break;
                 case HermesConfig::Outcome::Failed: text = tr("Failed: %1").arg(r.error); break;
                 case HermesConfig::Outcome::Applied: {
-                    text = tr("Hermes default now uses %1. New sessions use it.").arg(LocalModel::modelName());
+                    text = tr("Hermes default for new sessions now uses %1. New sessions use it.").arg(LocalModel::modelName());
                     if (!r.commitId.isEmpty())
                         text += QLatin1Char(' ') + tr("Config version %1 recorded.").arg(r.commitId);
                     if (!r.historyWarning.isEmpty())
@@ -1921,8 +1984,8 @@ QWidget *SettingsDialog::buildConfig() {
                 if (!r.historyWarning.isEmpty())
                     text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
                 if (modelKey)
-                    text += QLatin1Char(' ') + tr("Scope: Hermes default — every provider panel and new sessions "
-                                                  "now use it.");
+                    text += QLatin1Char(' ') + tr("Scope: Hermes default for new sessions — every provider panel and "
+                                                  "new sessions use it; the current tab's session model is separate.");
                 self->m_setResult->setText(text);
                 self->loadConfiguration();
                 if (modelKey)
@@ -2043,8 +2106,10 @@ QWidget *SettingsDialog::buildConfigHistory() {
     l->addWidget(statusCard);
 
     auto *buttonsBox = new QWidget(w);
-    auto *bar = new ui::FlowLayout(buttonsBox, th().px(8), th().px(8));
+    auto *bar = new QGridLayout(buttonsBox);
     bar->setContentsMargins(0, 0, 0, 0);
+    bar->setHorizontalSpacing(th().px(8));
+    bar->setVerticalSpacing(th().px(8));
     auto *refresh = button(tr("Refresh"), "refresh-cw", tr("Reload the configuration version list"), buttonsBox);
     refresh->setObjectName(QStringLiteral("configHistoryRefresh"));
     m_chSnapshot = button(tr("Snapshot"), "camera", tr("Record the current configuration as a new version"), buttonsBox);
@@ -2057,13 +2122,19 @@ QWidget *SettingsDialog::buildConfigHistory() {
                          buttonsBox, "primary");
     m_chRestore->setObjectName(QStringLiteral("configHistoryRestore"));
     m_chRestore->setEnabled(false);
-    bar->addWidget(refresh);
-    bar->addWidget(m_chSnapshot);
-    bar->addWidget(openFolder);
-    bar->addWidget(m_chRestore);
+    // A grid (not a one-row flow) keeps Restore… visible and clickable at
+    // compact widths and high zoom instead of wrapping below the clipped box.
+    bar->addWidget(refresh, 0, 0);
+    bar->addWidget(m_chSnapshot, 0, 1);
+    bar->addWidget(openFolder, 1, 0);
+    bar->addWidget(m_chRestore, 1, 1);
+    bar->setColumnStretch(0, 1);
+    bar->setColumnStretch(1, 1);
+    buttonsBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     l->addWidget(buttonsBox);
-    l->addWidget(label(tr("Snapshot and Restore are immediate actions (Restore asks first); "
-                          "they are not staged by Save."), "faint", w));
+    l->addWidget(label(tr("Refresh, Snapshot, Open Folder and Restore… are immediate actions (Restore asks first "
+                          "and snapshots the current state so it can be undone); they are not staged by Save."),
+                       "faint", w));
 
     l->addWidget(label(tr("VERSIONS"), "section", w));
     m_chList = new QListWidget(w);
@@ -2304,8 +2375,8 @@ bool SettingsDialog::restoreSelectedConfigHistory() {
     refreshConfigHistory();
     if (m_chStatus) {
         m_chStatus->setText(error.isEmpty()
-            ? tr("✓ Restored configuration version %1 (%2). Hermes default and new sessions use the restored "
-                 "Hermes config; restart Consiglio if you restored Consiglio settings.").arg(commit.shortId, commit.message)
+            ? tr("✓ Restored configuration version %1 (%2). Hermes default for new sessions uses the restored "
+                 "Hermes config; new sessions inherit it. Restart Consiglio if you restored Consiglio settings.").arg(commit.shortId, commit.message)
             : error);
         m_chStatus->setProperty("role", error.isEmpty() ? "muted" : "warning");
         m_chStatus->style()->unpolish(m_chStatus);

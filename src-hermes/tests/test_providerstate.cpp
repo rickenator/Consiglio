@@ -5,6 +5,7 @@
 // gating for local config-writing panels.
 
 #include <QComboBox>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QLabel>
@@ -14,6 +15,8 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTimer>
+#include <QApplication>
 #include <QtTest>
 
 #include "acpclient.h"
@@ -124,7 +127,8 @@ private slots:
         QVERIFY2(r.label().contains(QStringLiteral("lefty · DeepSeek-V4.1-Flash-1214")), qPrintable(r.label()));
         QVERIFY(r.label().contains(QStringLiteral("@ http://192.168.1.249:8888/v1")));
         QVERIFY(r.tooltip().contains(QStringLiteral("Raw id: custom:lefty:DeepSeek-V4.1-Flash-1214")));
-        QVERIFY(r.tooltip().contains(QStringLiteral("Scope: Session")));
+        QVERIFY2(r.tooltip().contains(QStringLiteral("Scope: Model for this session (this tab)")),
+                 qPrintable(r.tooltip()));
 
         // A custom_providers name containing a colon is matched as the longest prefix.
         ModelRef colon = ProviderState::instance().parseChoice(
@@ -217,7 +221,7 @@ private slots:
         QCOMPARE(applied.first().at(0).toString(), QStringLiteral("test-suite"));
         QVERIFY(changed.count() >= 1);
         QVERIFY2(ProviderState::instance().globalDisplayLine().contains(
-                     QStringLiteral("Hermes default: qwen-test at http://127.0.0.1:11434/v1")),
+                     QStringLiteral("Hermes default for new sessions: qwen-test at http://127.0.0.1:11434/v1")),
                  qPrintable(ProviderState::instance().globalDisplayLine()));
         const QByteArray after = bytes(cfgPath());
         QVERIFY(after.contains("model.provider: custom"));
@@ -350,6 +354,129 @@ private slots:
         QCOMPARE(applied.last().at(0).toString(), QStringLiteral("config-restore"));
         QTRY_VERIFY_WITH_TIMEOUT(ProviderState::instance().globalDisplayLine().contains(
                                      QStringLiteral("restored-model")), 10000);
+    }
+
+    void mismatchWarningIsNonBlockingAndConfirmUsesExplicitScopeWording() {
+        write(cfgPath(),
+              "model.provider: custom\n"
+              "model.base_url: http://192.168.1.243:8084/v1\n"
+              "model.default: GLM-5.3-Flash\n"
+              "custom_providers:\n"
+              "  \"lefty:8000\":\n"
+              "    base_url: http://192.168.1.249:8000/v1\n"
+              "    models:\n"
+              "      - GLM-5.3-Flash\n"
+              "  godzilla-abliterated:\n"
+              "    base_url: http://192.168.1.243:8084/v1\n"
+              "    models:\n"
+              "      - Qwen4-35B-A3B-ablate2way\n");
+        bool globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        QVERIFY2(ProviderState::instance().globalDisplayLine().contains(
+                     QStringLiteral("Hermes default for new sessions: GLM-5.3-Flash at "
+                                    "http://192.168.1.243:8084/v1")),
+                 qPrintable(ProviderState::instance().globalDisplayLine()));
+        const QString warning = ProviderState::instance().globalMismatchWarning();
+        QVERIFY2(warning.contains(QStringLiteral("mismatch")), qPrintable(warning));
+        QVERIFY2(warning.contains(QStringLiteral("GLM-5.3-Flash")), qPrintable(warning));
+        QVERIFY2(warning.contains(QStringLiteral("warning only")), qPrintable(warning));
+
+        // Consistent config has no warning.
+        write(cfgPath(),
+              "model.provider: custom\n"
+              "model.base_url: http://192.168.1.249:8000/v1\n"
+              "model.default: GLM-5.3-Flash\n"
+              "custom_providers:\n"
+              "  \"lefty:8000\":\n"
+              "    base_url: http://192.168.1.249:8000/v1\n"
+              "    models:\n"
+              "      - GLM-5.3-Flash\n"
+              "  godzilla-abliterated:\n"
+              "    base_url: http://192.168.1.243:8084/v1\n"
+              "    models:\n"
+              "      - Qwen4-35B-A3B-ablate2way\n");
+        globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        QVERIFY2(ProviderState::instance().globalMismatchWarning().isEmpty(),
+                 qPrintable(ProviderState::instance().globalMismatchWarning()));
+
+        // Alias pointing at a different endpoint also warns (non-blocking).
+        write(cfgPath(),
+              "model.provider: custom\n"
+              "model.base_url: http://192.168.1.243:8084/v1\n"
+              "model.default: fast\n"
+              "custom_providers:\n"
+              "  lefty:\n"
+              "    base_url: http://192.168.1.249:8888/v1\n"
+              "  godzilla-abliterated:\n"
+              "    base_url: http://192.168.1.243:8084/v1\n"
+              "model_aliases:\n"
+              "  fast: custom:lefty:DeepSeek-V4.1-Flash-1214\n");
+        globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        QVERIFY2(ProviderState::instance().globalMismatchWarning().contains(QStringLiteral("alias")),
+                 qPrintable(ProviderState::instance().globalMismatchWarning()));
+
+        // The default confirmation dialog uses the explicit global scope
+        // wording and still lets the change proceed (mismatch is a warning,
+        // not a hard block).
+        write(cfgPath(), "model.provider: custom\n"
+                         "model.base_url: http://127.0.0.1:11434/v1\n"
+                         "model.default: old-model\n");
+        QSignalSpy applied(&ProviderState::instance(), &ProviderState::globalDefaultApplied);
+        QString dialogTitle, appliesTo;
+        bool sawDialog = false;
+        QTimer timer;
+        timer.setInterval(20);
+        QObject::connect(&timer, &QTimer::timeout, [&]() {
+            for (QWidget *t : QApplication::topLevelWidgets()) {
+                auto *d = qobject_cast<QDialog *>(t);
+                if (!d || !d->isVisible() || d->objectName() != QLatin1String("confirmConfigChanges")) continue;
+                dialogTitle = d->windowTitle();
+                if (auto *a = d->findChild<QLabel *>(QStringLiteral("configChangesAppliesTo")))
+                    appliesTo = a->text();
+                sawDialog = true;
+                timer.stop();
+                d->reject();
+                return;
+            }
+        });
+        timer.start();
+        const ModelRef ref = ProviderState::instance().fromEndpoint(
+            QStringLiteral("http://127.0.0.1:11434/v1"), QStringLiteral("qwen-test"), 65536);
+        bool done = false;
+        HermesConfig::Result result;
+        ProviderState::instance().applyHermesDefault(ref, QStringLiteral("test-suite"), nullptr,
+            [&](const HermesConfig::Result &r) { result = r; done = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        timer.stop();
+        QVERIFY2(sawDialog, "default confirm dialog was not shown");
+        QCOMPARE(dialogTitle, QStringLiteral("Change Hermes default model?"));
+        QVERIFY2(appliesTo.contains(QStringLiteral("Applies to: Hermes default for new sessions.")),
+                 qPrintable(appliesTo));
+        QVERIFY2(appliesTo.contains(QStringLiteral("Current session:")), qPrintable(appliesTo));
+        QVERIFY2(appliesTo.contains(QStringLiteral("next session")) ||
+                 appliesTo.contains(QStringLiteral("will switch to")), qPrintable(appliesTo));
+        QCOMPARE(result.outcome, HermesConfig::Outcome::Cancelled);
+        QCOMPARE(bytes(cfgPath()), QByteArray("model.provider: custom\n"
+                                              "model.base_url: http://127.0.0.1:11434/v1\n"
+                                              "model.default: old-model\n"));
+        QCOMPARE(applied.count(), 0);
+
+        // Confirming proceeds despite any mismatch warning.
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) {
+            return true;
+        });
+        done = false;
+        ProviderState::instance().applyHermesDefault(ref, QStringLiteral("test-suite"), nullptr,
+            [&](const HermesConfig::Result &r) { result = r; done = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 15000);
+        QCOMPARE(result.outcome, HermesConfig::Outcome::Applied);
+        QCOMPARE(applied.count(), 1);
+        HermesConfig::setConfirmHandler({});
     }
 
     void sessionSwitchIsSessionOnlyAndCreatesNoHistoryCommit() {
