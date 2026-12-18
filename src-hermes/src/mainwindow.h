@@ -425,6 +425,7 @@ private:
     void setNoProvider(bool none);
     void providerApplied(const QString &model, const QString &baseUrl);
     void configRestored();
+    void onGlobalDefaultApplied(const QString &source);
     void openCloudProviderSetup();
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;

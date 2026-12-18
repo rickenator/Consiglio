@@ -629,7 +629,10 @@ bool AcpClient::setConfigOption(const QString &configId, const QString &value) {
     if (index < 0) return false;
     const QString previous = m_configOptions[index].currentValue;
     if (previous == value) return true;
-    if (!isRemote()) {
+    // The session model is session-scoped in Hermes (session/set_model); a
+    // switch here never rewrites config.yaml, so it must not create a config
+    // history snapshot/commit. Global default changes go through HermesConfig.
+    if (!isRemote() && configId != QLatin1String("model")) {
         const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
             QStringLiteral("Snapshot before changing %1").arg(configId));
         if (!prep.ok()) {
@@ -1305,7 +1308,7 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         const QJsonValue opts = result.contains("configOptions")
             ? result.value("configOptions") : result.value("config_options");
         if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
-        if (!isRemote())
+        if (!isRemote() && change.id != QLatin1String("model"))
             ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
                                                    .arg(change.id, change.previous, change.value), true);
         emit configChangeSucceeded(change.id);
@@ -1317,9 +1320,8 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             ? result.value("configOptions") : result.value("config_options");
         if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
         const QString modelId = change.id.isEmpty() ? QStringLiteral("model") : change.id;
-        if (!isRemote())
-            ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
-                                                   .arg(modelId, change.previous, change.value), true);
+        // session/set_model is session-only (never rewrites config.yaml): no
+        // bogus config-history commit for a tab's model switch.
         emit configChangeSucceeded(modelId);
         break;
     }

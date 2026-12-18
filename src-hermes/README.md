@@ -248,6 +248,51 @@ needs a configured model provider.
   effort, approval policy, plus anything a future Hermes adds) become toolbar pickers.
   They are also listed under Settings → Session. When the window is narrow, the
   secondary pickers step out of the toolbar first.
+- **Provider selection: Session vs Hermes default.** Every surface labels its scope:
+  - **Session** — the front toolbar model picker and the `/model` dialog default
+    change only the active tab's ACP session model (this tab's next turn). The picker's
+    accessible name/tooltip says `Session model: …`, and plain selection never rewrites
+    `config.yaml` or creates a Config Versions commit. Each tab keeps its own session
+    model; switching tabs updates the picker and status bar without background tabs
+    overwriting the active tab. The toolbar dropdown has a separate **Set as Hermes
+    default…** action that opens the same confirmation/backup path as other global
+    writes. In `/model`, tick **Also set as Hermes default (/global)** to persist with
+    `/model <model> --global`; leaving it unticked is session-only.
+  - **Hermes default** — `Use This Model` (Model Provider / Configure Provider),
+    Settings → Local Model → **Use with Hermes**, Settings → Configuration → Set for
+    `model.provider` / `model.base_url` / `model.default` / `model.context_length`, and
+    Config Versions restore all change the Hermes default in `config.yaml`. They share
+    one consequence: confirm the exact keys, back up `config.yaml`, record the change
+    in Config Versions history, update every panel's `Hermes default: <model> at <url>`
+    display and Recent servers live, and start a new session with the new model when
+    connected and idle. If a turn is busy, the default is saved but applies to the next
+    session; the current session keeps its model until it finishes. Caneling any confirm
+    (or a blocked backup) writes nothing and leaves the previous default and active
+    session model in place. Configure Provider and Settings → Model Provider share the
+    same panel/state and live-sync while both are open; Configure Provider and Settings
+    show the Hermes-default line in Settings → Hermes Agent.
+  - **Canonical identity** — choices are shown as `Provider · Model @ endpoint` with raw
+    `provider:model` / `custom:<name>:<model>` ids and alias resolution in the tooltip.
+    Parsing understands Hermes `custom_providers` names (including dotted or colon
+    names), `model_aliases`, grouped ACP choices and URL endpoints; equivalent
+    provider/model/endpoint entries are de-duplicated.
+  - **Discovery agrees with configuration** — Local Model / Model Provider scans list
+    live Found servers, Recent/Check Current always includes Hermes's default endpoint
+    even when unreachable, manual URL Check works, and selecting any found/current server
+    fills a canonical ModelRef whose Apply uses the same confirm/backup/history path.
+  - **Remote Hermes host** — when Hermes runs on another host, the local config-writing
+    provider panels say the provider and configuration live on that host, disable local
+    writes, and do not touch this machine's `config.yaml`; the ACP session picker still
+    works against the remote model inventory. Switching hosts refreshes scope/state and
+    switching back restores the local behavior.
+  - **Failures are explicit** — unreachable/401/no-models/invalid URL/below-64K
+    context/permission denied or cancelled/blocked backup roll the optimistic UI back,
+    keep the previous model/default active, and show one clear message; disabled
+    actions explain why (including tooltips). Warnings for a model below Hermes's
+    64,000-token minimum are consistent across panels, and applying one is refused
+    without writing.
+  - API keys and other secrets stay in Hermes's own environment; they are never
+    displayed, written by these panels, or included in Config Versions history.
 - **Setup and configuration** are under Settings → Hermes Agent and Settings →
   Configuration:
   - executable resolution;
@@ -263,10 +308,20 @@ needs a configured model provider.
     answered with no models loaded say so). Picking one fills the URL, MODEL dropdown,
     context lengths/warning and enables **Use This Model** for that server's models;
     the default prefers Hermes's current endpoint when found, otherwise the first
-    server that listed models, and detected servers also join Recent servers;
+    server that listed models, and detected servers also join Recent servers. The page
+    is the **Hermes default** surface: its current line reads `Hermes default: <model> at
+    <url>`, and Use This Model confirms, backs up and records the write in Config
+    Versions before propagating the new default everywhere;
+  - Local Model: **Use with Hermes** sets the Hermes default (`model.provider`,
+    `model.base_url`, `model.default`, `model.context_length`) through the same
+    confirm/backup/history/propagation path and shows the live Hermes-default line;
+  - Config Versions: restoring a version restores Hermes's config and therefore the
+    Hermes default for new sessions (with the same propagation), not just the open
+    tab's session model;
   - updates;
-  - `hermes config show` rendered as sections, and `hermes config set`.
-  API keys are never displayed.
+  - `hermes config show` rendered as sections, and `hermes config set` (changing a
+    `model.*` key updates the Hermes default for new sessions everywhere).
+  API keys are never displayed and never enter Config Versions.
 - Light, dark and system themes, Ctrl+= / Ctrl+- zoom, and a shortcut on every common
   action. Every control has a tooltip and an accessible name.
 

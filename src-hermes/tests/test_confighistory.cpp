@@ -343,14 +343,23 @@ private slots:
         QVERIFY(client.newSession(m_root));
         QTRY_VERIFY_WITH_TIMEOUT(ready.count() >= 1, 15000);
 
-        // ACP config option change (e.g. model/reasoning/edits).
+        // A session-only model switch must not create a bogus ConfigHistory
+        // commit (config.yaml is never rewritten by a session model switch).
+        const int commitsBeforeModel = ConfigHistory::instance().history().size();
         QVERIFY(client.setConfigOption(QStringLiteral("model"), QStringLiteral("fake/large")));
         QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() >= 1, 10000);
         auto commits = ConfigHistory::instance().history();
+        QCOMPARE(commits.size(), commitsBeforeModel);
+
+        // A non-model ACP config option path still records a commit.
+        QVERIFY(client.setConfigOption(QStringLiteral("edit_approval_policy"), QStringLiteral("workspace_session")));
+        QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() >= 2, 10000);
+        commits = ConfigHistory::instance().history();
         QVERIFY(!commits.isEmpty());
-        QVERIFY2(commits.first().message.contains(QStringLiteral("model:")), qPrintable(commits.first().message));
-        QVERIFY(commits.first().message.contains(QStringLiteral("fake/model")));
-        QVERIFY(commits.first().message.contains(QStringLiteral("fake/large")));
+        QVERIFY2(commits.first().message.contains(QStringLiteral("edit_approval_policy:")),
+                 qPrintable(commits.first().message));
+        QVERIFY(commits.first().message.contains(QStringLiteral("ask")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("workspace_session")));
 
         // /approvals quiet command path.
         const int token = client.runQuietCommand(QStringLiteral("/approvals manual"));

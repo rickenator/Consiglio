@@ -1,4 +1,5 @@
 #include "commandui.h"
+#include "providerstate.h"
 
 #include "commandhost.h"
 #include "commandlivehosts.h"
@@ -792,10 +793,11 @@ void CommandHostDialog::buildPickerBody() {
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
 
     if (m_plan.name == QLatin1String("model")) {
-        m_persist = new QCheckBox(tr("Also save as the default for new sessions"), body);
+        m_persist = new QCheckBox(tr("Also set as Hermes default (/global)"), body);
         m_persist->setObjectName(QStringLiteral("commandPersistDefault"));
-        ui::describe(m_persist, tr("Save as default"),
-                     tr("After applying to this session, also persist the choice with /model --global"));
+        ui::describe(m_persist, tr("Also set as Hermes default"),
+                     tr("Also persist the choice with /model --global so the Hermes default (config.yaml) and "
+                        "new sessions use it. Without this, only this tab's session model changes."));
         layout->addWidget(m_persist);
         connect(m_persist, &QCheckBox::toggled, this, [this](bool) { updateSaveEnabled(); });
     }
@@ -1271,6 +1273,14 @@ void CommandHostDialog::updateInfoPanel() {
     }
     QString provider, model, id;
     splitModelIdentity(shown, &provider, &model, &id);
+    if (m_plan.name == QLatin1String("model") && !shown.value.isEmpty()) {
+        const ModelRef ref = ProviderState::instance().parseChoice(shown.value, shown.name, shown.group);
+        if (ref.valid) {
+            provider = !ref.providerName.isEmpty() ? ref.providerName : ref.providerId;
+            model = !ref.friendlyModel.isEmpty() ? ref.friendlyModel : ref.modelId;
+            id = ref.rawId;
+        }
+    }
     if (m_infoHeadline) {
         if (emptyList)
             m_infoHeadline->setText(m_plan.name == QLatin1String("resume")
@@ -1284,6 +1294,14 @@ void CommandHostDialog::updateInfoPanel() {
         if (!provider.isEmpty()) lines << tr("Provider  %1").arg(provider);
         if (!model.isEmpty() && model != provider) lines << tr("Model     %1").arg(model);
         if (!id.isEmpty() && id != model && id != shown.name) lines << tr("Id        %1").arg(id);
+        if (m_plan.name == QLatin1String("model")) {
+            const ModelRef ref = ProviderState::instance().parseChoice(shown.value, shown.name, shown.group);
+            if (ref.valid && !ref.baseUrl.isEmpty()) lines << tr("Endpoint  %1").arg(ref.baseUrl);
+            if (ref.valid && !ref.alias.isEmpty())
+                lines << tr("Alias     %1 → %2").arg(ref.alias, ref.resolvedRaw);
+            lines << tr("Scope     Session — this tab's next turn only; config.yaml is not changed unless you "
+                        "tick “Also set as Hermes default (/global)”");
+        }
         if (!shown.description.isEmpty()) lines << shown.description;
         if (lines.isEmpty() && emptyList) {
             lines << (m_plan.name == QLatin1String("resume")

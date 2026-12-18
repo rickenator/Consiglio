@@ -6,6 +6,7 @@
 #include "hermescli.h"
 #include "hermesconfig.h"
 #include "localproviderpanel.h"
+#include "providerstate.h"
 #include "localprovider.h"
 #include "hostmanager.h"
 #include "hermesremote.h"
@@ -223,6 +224,20 @@ SettingsDialog::SettingsDialog(AcpClient *client, FontSettings *fonts, QWidget *
     }
     connect(&ConfigHistory::instance(), &ConfigHistory::changed, this, [this]() {
         if (m_chList) refreshConfigHistory();
+    });
+    connect(&ProviderState::instance(), &ProviderState::globalDefaultChanged, this, [this]() {
+        const QString line = ProviderState::instance().globalDisplayLine();
+        if (m_hermesDefault) {
+            m_hermesDefault->setText(line);
+            m_hermesDefault->setToolTip(ProviderState::instance().globalDefault().valid
+                                            ? ProviderState::instance().globalDefault().tooltip()
+                                            : tr("model.provider, model.base_url and model.default in "
+                                                 "Hermes's config.yaml; applies to new sessions"));
+        }
+        if (m_lmHermesDefault) m_lmHermesDefault->setText(line);
+        if (m_lmHermesDefault) m_lmHermesDefault->setToolTip(ProviderState::instance().globalDefault().valid
+                                                                ? ProviderState::instance().globalDefault().tooltip()
+                                                                : tr("Hermes default in config.yaml (new sessions)"));
     });
     m_nav->setCurrentRow(0);
     m_scaleAtLayout = th().scale();
@@ -1061,6 +1076,13 @@ QWidget *SettingsDialog::buildAgent() {
     auto *prov = card(w, &cl);
     m_authLabel = label(QString(), "muted", prov);
     cl->addWidget(m_authLabel);
+    m_hermesDefault = label(ProviderState::instance().globalDisplayLine(), "faint", prov);
+    m_hermesDefault->setObjectName(QStringLiteral("settingsHermesDefault"));
+    m_hermesDefault->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_hermesDefault->setToolTip(tr("Hermes default from config.yaml (model.provider, model.base_url, "
+                                   "model.default); applies to new sessions, not just the open tab's next turn"));
+    cl->addWidget(m_hermesDefault);
+    ProviderState::instance().refreshGlobal(this);
     auto *prowBox = new QWidget(prov);
     auto *prow = new ui::FlowLayout(prowBox, th().px(8), th().px(8));
     prow->setContentsMargins(0, 0, 0, 0);
@@ -1226,6 +1248,11 @@ void SettingsDialog::refreshAgent() {
                              ? tr("Hermes needs a model provider (an API key, a provider login, or a local "
                                   "OpenAI-compatible server). Setup runs in a terminal.")
                              : auth);
+    if (m_hermesDefault) {
+        m_hermesDefault->setText(ProviderState::instance().globalDisplayLine());
+        const ModelRef g = ProviderState::instance().globalDefault();
+        if (g.valid) m_hermesDefault->setToolTip(g.tooltip());
+    }
 }
 
 void SettingsDialog::confirmAndUpdateHermes() {
@@ -1362,9 +1389,11 @@ void SettingsDialog::openHermesWizard(const QStringList &args) {
 QWidget *SettingsDialog::buildProvider() {
     QWidget *w;
     QVBoxLayout *l;
-    QWidget *pageWidget = page(tr("Connect a Local Model"),
-                               tr("Point Hermes at a model running on this computer or your network: Ollama, "
-                                  "LM Studio, a llama.cpp server, or any OpenAI-compatible URL. No account, no key."),
+    QWidget *pageWidget = page(tr("Model Provider"),
+                               tr("Set the Hermes default model (config.yaml): point Hermes at a model running on "
+                                  "this computer or your network — Ollama, LM Studio, a llama.cpp server, or any "
+                                  "OpenAI-compatible URL. No account, no key. This changes new sessions, not the "
+                                  "open tab's next turn."),
                                &w, &l);
     QVBoxLayout *cl;
     auto *c = card(w, &cl);
@@ -1373,8 +1402,9 @@ QWidget *SettingsDialog::buildProvider() {
     l->addWidget(c);
     l->addWidget(label(tr("For a cloud provider (OpenRouter, Anthropic, OpenAI, Nous Portal…), use Configure "
                           "Provider… on the Hermes Agent page: keys stay in Hermes."), "faint", w));
-    l->addWidget(label(tr("“Use This Model” runs immediately after its confirmation; it is not queued by "
-                          "the dialog's Save."), "faint", w));
+    l->addWidget(label(tr("Scope: Hermes default — “Use This Model” sets config.yaml for new sessions and runs "
+                          "immediately after its confirmation; it is not queued by the dialog's Save. To change "
+                          "only this tab's next turn, use the Session model picker."), "faint", w));
     l->addStretch(1);
     connect(panel, &LocalProviderPanel::applied, this, &SettingsDialog::providerChanged);
     connect(panel, &LocalProviderPanel::restored, this, [this]() {
@@ -1608,6 +1638,10 @@ QWidget *SettingsDialog::buildLocalModel() {
         r->addWidget(*target, 1);
         cl->addLayout(r);
     };
+    row(tr("Hermes default"), &m_lmHermesDefault);
+    m_lmHermesDefault->setObjectName(QStringLiteral("localModelHermesDefault"));
+    m_lmHermesDefault->setText(ProviderState::instance().globalDisplayLine());
+    cl->addWidget(divider(status));
     row(tr("Server"), &m_lmServer);
     cl->addWidget(divider(status));
     row(tr("Model"), &m_lmModel);
@@ -1626,7 +1660,8 @@ QWidget *SettingsDialog::buildLocalModel() {
     m_lmStart = button(tr("Start"), "circle-play", tr("Start the model server"), buttons);
     m_lmStop = button(tr("Stop"), "circle-pause", tr("Stop the model server"), buttons);
     m_lmUse = button(tr("Use with Hermes"), "plug",
-                     tr("Point this machine's Hermes at the local endpoint (hermes config set)"), buttons, "primary");
+                     tr("Set the Hermes default (config.yaml) to the local endpoint — confirm + config backup, "
+                        "then new sessions use it (hermes config set)"), buttons, "primary");
     m_lmRemove = button(tr("Remove"), "trash-2", tr("Delete the model and the server"), buttons);
     for (auto *b : {m_lmInstall, m_lmStart, m_lmStop, m_lmUse, m_lmRemove}) flow->addWidget(b);
     al->addWidget(buttons);
@@ -1659,26 +1694,31 @@ QWidget *SettingsDialog::buildLocalModel() {
                 return;
             }
             self->m_lmProgress->setText(tr("Reading Hermes's current settings…"));
-            HermesConfig::apply(LocalModel::hermesSettings(), self, [self](const HermesConfig::Result &r) {
-            if (!self) return;
-            QString text;
-            switch (r.outcome) {
-            case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed."); break;
-            case HermesConfig::Outcome::Unchanged: text = tr("Hermes already uses %1.").arg(LocalModel::modelName()); break;
-            case HermesConfig::Outcome::Failed: text = tr("Failed: %1").arg(r.error); break;
-            case HermesConfig::Outcome::Applied: {
-                text = tr("Hermes now uses %1. Starting a new session with it.").arg(LocalModel::modelName());
-                if (!r.commitId.isEmpty())
-                    text += QLatin1Char(' ') + tr("Config version %1 recorded.").arg(r.commitId);
-                if (!r.historyWarning.isEmpty())
-                    text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
-                break;
-            }
-            }
-            self->refreshLocalModel();
-            self->m_lmProgress->setText(text);
-            if (r.outcome == HermesConfig::Outcome::Applied)
-                emit self->providerChanged(LocalModel::modelName(), LocalModel::baseUrl());
+            const ModelRef ref = ProviderState::instance().fromEndpoint(LocalModel::baseUrl(),
+                                                                         LocalModel::modelName(),
+                                                                         LocalModel::contextLength());
+            ProviderState::instance().applyHermesDefault(ref, QStringLiteral("local-model"), self,
+                [self](const HermesConfig::Result &r) {
+                if (!self) return;
+                QString text;
+                switch (r.outcome) {
+                case HermesConfig::Outcome::Cancelled: text = tr("Nothing was changed — the Hermes default is unchanged."); break;
+                case HermesConfig::Outcome::Unchanged:
+                    text = tr("Hermes default already uses %1.").arg(LocalModel::modelName()); break;
+                case HermesConfig::Outcome::Failed: text = tr("Failed: %1").arg(r.error); break;
+                case HermesConfig::Outcome::Applied: {
+                    text = tr("Hermes default now uses %1. New sessions use it.").arg(LocalModel::modelName());
+                    if (!r.commitId.isEmpty())
+                        text += QLatin1Char(' ') + tr("Config version %1 recorded.").arg(r.commitId);
+                    if (!r.historyWarning.isEmpty())
+                        text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
+                    break;
+                }
+                }
+                self->refreshLocalModel();
+                self->m_lmProgress->setText(text);
+                if (r.outcome == HermesConfig::Outcome::Applied || r.outcome == HermesConfig::Outcome::Unchanged)
+                    emit self->providerChanged(LocalModel::modelName(), LocalModel::baseUrl());
             });
         });
     });
@@ -1702,6 +1742,11 @@ QWidget *SettingsDialog::buildLocalModel() {
 void SettingsDialog::refreshLocalModel() {
     if (!m_lmServer) return;
     const LocalModelStatus s = LocalModel::status();
+    if (m_lmHermesDefault) {
+        m_lmHermesDefault->setText(ProviderState::instance().globalDisplayLine());
+        const ModelRef g = ProviderState::instance().globalDefault();
+        if (g.valid) m_lmHermesDefault->setToolTip(g.tooltip());
+    }
     // File names and sizes on the row; the absolute paths live in the tooltip.
     // Full paths here wrapped to three lines and pushed the page into a scroll.
     m_lmServer->setText(s.serverKnown ? tr("llama.cpp %1 — installed here").arg(LocalModel::serverTag())
@@ -1812,8 +1857,11 @@ QWidget *SettingsDialog::buildConfig() {
     sl->addWidget(label(tr("Change a setting"), "heading", setCard));
     sl->addWidget(label(tr("Uses “hermes config set”, after showing the current and new value for you to "
                            "confirm; config.yaml is backed up first. Set runs immediately and is not queued "
-                           "by the dialog's Save. Keys are dotted paths, e.g. model.default, display.personality, "
-                           "terminal.timeout."), "muted", setCard));
+                           "by the dialog's Save. Changing model.provider, model.base_url, model.default or "
+                           "model.context_length updates the Hermes default for new sessions everywhere "
+                           "(same consequence as Use This Model / Local Model / Config Versions restore). "
+                           "Keys are dotted paths, e.g. model.default, display.personality, terminal.timeout."),
+                       "muted", setCard));
     auto *row = new QHBoxLayout();
     row->setSpacing(th().px(8));
     m_setKey = new QLineEdit(setCard);
@@ -1851,6 +1899,8 @@ QWidget *SettingsDialog::buildConfig() {
         QPointer<SettingsDialog> self(this);
         HermesConfig::apply({{key, m_setValue->text()}}, this, [self, key](const HermesConfig::Result &r) {
             if (!self) return;
+            const bool modelKey = key == QLatin1String("model.provider") || key == QLatin1String("model.base_url")
+                || key == QLatin1String("model.default") || key == QLatin1String("model.context_length");
             switch (r.outcome) {
             case HermesConfig::Outcome::Cancelled:
                 self->m_setResult->setText(tr("Nothing was changed."));
@@ -1870,8 +1920,13 @@ QWidget *SettingsDialog::buildConfig() {
                     text += QLatin1Char(' ') + tr("Config version %1 recorded in Config Versions.").arg(r.commitId);
                 if (!r.historyWarning.isEmpty())
                     text += QLatin1Char('\n') + tr("Warning: %1").arg(r.historyWarning);
+                if (modelKey)
+                    text += QLatin1Char(' ') + tr("Scope: Hermes default — every provider panel and new sessions "
+                                                  "now use it.");
                 self->m_setResult->setText(text);
                 self->loadConfiguration();
+                if (modelKey)
+                    ProviderState::instance().reloadAndNotifyApplied(QStringLiteral("configuration-set"), self);
                 break;
             }
             }
@@ -2249,8 +2304,8 @@ bool SettingsDialog::restoreSelectedConfigHistory() {
     refreshConfigHistory();
     if (m_chStatus) {
         m_chStatus->setText(error.isEmpty()
-            ? tr("✓ Restored configuration version %1 (%2). New sessions use the restored Hermes settings; "
-                 "restart Consiglio if you restored Consiglio settings.").arg(commit.shortId, commit.message)
+            ? tr("✓ Restored configuration version %1 (%2). Hermes default and new sessions use the restored "
+                 "Hermes config; restart Consiglio if you restored Consiglio settings.").arg(commit.shortId, commit.message)
             : error);
         m_chStatus->setProperty("role", error.isEmpty() ? "muted" : "warning");
         m_chStatus->style()->unpolish(m_chStatus);

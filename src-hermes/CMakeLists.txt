@@ -74,6 +74,8 @@ add_library(HermesUi STATIC
     src/hermesconfig.h
     src/localprovider.cpp
     src/localprovider.h
+    src/providerstate.cpp
+    src/providerstate.h
     src/localproviderpanel.cpp
     src/localproviderpanel.h
     src/settingsdialog.cpp
@@ -195,6 +197,12 @@ target_link_libraries(test_localprovider PRIVATE Qt5::Test Qt5::Network HermesUi
 target_compile_definitions(test_localprovider PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
 add_test(NAME LocalProviderTests COMMAND test_localprovider)
 set_tests_properties(LocalProviderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_providerstate tests/test_providerstate.cpp)
+target_link_libraries(test_providerstate PRIVATE Qt5::Test Qt5::Network HermesUi)
+target_compile_definitions(test_providerstate PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+add_test(NAME ProviderStateTests COMMAND test_providerstate)
+set_tests_properties(ProviderStateTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_sessioncatalog tests/test_sessioncatalog.cpp)
 target_link_libraries(test_sessioncatalog PRIVATE Qt5::Test Qt5::Sql HermesAcp)

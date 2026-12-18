@@ -1431,6 +1431,114 @@ private slots:
         QCOMPARE(panel.url(), good.base());
         QVERIFY(panel.statusText().contains(QStringLiteral("Hermes now uses")) || panel.statusText().contains(QStringLiteral("already uses")));
     }
+
+    // Coherence: the panel labels its Hermes-default scope, fills a canonical
+    // ModelRef for the selection, refuses a <64K model before confirming, and
+    // live-syncs the current Hermes default across two open panels.
+    void panelScopeAndLiveSyncAndUnreachableCurrentEndpoint() {
+        FakeOpenAi server;
+        server.mode = QStringLiteral("vllm");
+        server.models = QStringList{QStringLiteral("qwen-test")};
+        server.maxModelLen = 65536;
+        write(cfg(), QStringLiteral("model.provider: custom\nmodel.base_url: %1\nmodel.default: old-model\n")
+                        .arg(server.base()).toUtf8());
+
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 100;
+        opts.lanTimeoutMs = 100;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{};
+        opts.lanCapMs = 600;
+
+        LocalProviderPanel other;
+        other.setDetectOptions(opts);
+        other.show();
+        QTRY_VERIFY_WITH_TIMEOUT(!other.busy(), 5000);
+        other.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(other.currentText().contains(QStringLiteral("old-model"))
+                                     && other.currentText().contains(server.base()), 10000);
+        QVERIFY(other.currentText().startsWith(QStringLiteral("Hermes default:")));
+        auto *scope = other.findChild<QLabel *>(QStringLiteral("providerScopeNote"));
+        QVERIFY(scope && scope->text().contains(QStringLiteral("Hermes default")));
+        QVERIFY(scope->text().contains(QStringLiteral("config.yaml")));
+
+        LocalProviderPanel panel;
+        panel.setUrl(server.base());
+        panel.check();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.models().contains(QStringLiteral("qwen-test")), 8000);
+        const ModelRef ref = panel.selectedModelRef();
+        QVERIFY(ref.valid);
+        QCOMPARE(ref.scope, QStringLiteral("hermes-default"));
+        QCOMPARE(ref.baseUrl, server.base());
+        QCOMPARE(ref.contextLength, qint64(65536));
+        QVERIFY(ref.label().contains(QStringLiteral("@ ") + server.base()));
+        QVERIFY(panel.findChild<QPushButton *>(QStringLiteral("providerApply"))->toolTip()
+                    .contains(QStringLiteral("Hermes default")));
+
+        // Applying in one panel updates every other open panel's Hermes-default line.
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        QSignalSpy applied(&panel, &LocalProviderPanel::applied);
+        panel.apply();
+        QTRY_COMPARE_WITH_TIMEOUT(applied.count(), 1, 15000);
+        HermesConfig::setConfirmHandler({});
+        QTRY_VERIFY_WITH_TIMEOUT(panel.statusText().contains(QStringLiteral("Hermes now uses qwen-test")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(other.currentText().contains(QStringLiteral("qwen-test"))
+                                     && other.currentText().contains(server.base()), 10000);
+        QVERIFY(other.rememberedUrls().contains(server.base()));
+        QVERIFY(bytes(cfg()).contains("model.context_length: 65536"));
+
+        // Recent/Check Current must include Hermes's default endpoint even when
+        // it is unreachable, and checking it reports the failure clearly.
+        QTcpServer closed;
+        closed.listen(QHostAddress::LocalHost, 0);
+        const quint16 deadPort = closed.serverPort();
+        closed.close();
+        const QString deadUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(deadPort);
+        write(cfg(), QStringLiteral("model.provider: custom\nmodel.base_url: %1\nmodel.default: dead-model\n")
+                        .arg(deadUrl).toUtf8());
+        other.refreshCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(other.currentText().contains(QStringLiteral("dead-model"))
+                                     && other.currentText().contains(deadUrl), 10000);
+        QVERIFY(other.rememberedUrls().contains(deadUrl));
+        auto *checkCurrent = other.findChild<QPushButton *>(QStringLiteral("providerCheckCurrent"));
+        QVERIFY(checkCurrent && !checkCurrent->isHidden() && checkCurrent->isEnabled());
+        other.setUrl(QStringLiteral("http://127.0.0.1:1/v1"));
+        checkCurrent->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!other.busy() && other.url() == deadUrl, 8000);
+        QVERIFY2(other.statusText().contains(QStringLiteral("Nothing is listening"))
+                     || other.statusText().contains(QStringLiteral("No answer")),
+                 qPrintable(other.statusText()));
+        QCOMPARE(other.selectedModelRef().baseUrl, deadUrl);
+        QVERIFY(other.findChild<QPushButton *>(QStringLiteral("providerApply"))->isEnabled() == false);
+
+        // A <64K model warns consistently and applying it is refused with no write.
+        FakeOpenAi small;
+        small.mode = QStringLiteral("vllm");
+        small.models = QStringList{QStringLiteral("tiny-model")};
+        small.maxModelLen = 32768;
+        write(cfg(), userConfig());
+        const auto before = snapshot();
+        LocalProviderPanel tiny;
+        tiny.setUrl(small.base());
+        tiny.check();
+        QTRY_VERIFY_WITH_TIMEOUT(tiny.models().contains(QStringLiteral("tiny-model")), 8000);
+        auto *warn = tiny.findChild<QLabel *>(QStringLiteral("providerContextWarning"));
+        QTRY_VERIFY_WITH_TIMEOUT(warn->isVisible(), 3000);
+        int confirms = 0;
+        HermesConfig::setConfirmHandler([&confirms](QWidget *, const QList<HermesConfig::Change> &, const QString &) {
+            ++confirms;
+            return true;
+        });
+        QSignalSpy tinyApplied(&tiny, &LocalProviderPanel::applied);
+        tiny.apply();
+        QTRY_VERIFY_WITH_TIMEOUT(tiny.statusText().contains(QStringLiteral("Nothing was changed")), 5000);
+        QVERIFY(tiny.statusText().contains(QStringLiteral("64,000")));
+        QCOMPARE(confirms, 0);
+        QCOMPARE(tinyApplied.count(), 0);
+        QCOMPARE(snapshot(), before);
+        HermesConfig::setConfirmHandler({});
+    }
 };
 
 QTEST_MAIN(LocalProviderTest)
