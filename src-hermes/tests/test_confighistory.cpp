@@ -988,7 +988,10 @@ private slots:
         QTest::qWait(60);
         QVERIFY(restore->isVisible());
         QRect buttonRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size());
-        QTRY_VERIFY_WITH_TIMEOUT(dlg.rect().contains(buttonRect), 5000);
+        QTest::qWaitFor([&]() {
+            buttonRect = QRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size());
+            return dlg.rect().contains(buttonRect);
+        }, 5000);
         QVERIFY2(dlg.rect().contains(buttonRect),
                  qPrintable(QStringLiteral("dlg=%1,%2 %3x%4 button=%5,%6 %7x%8")
                                 .arg(dlg.x()).arg(dlg.y()).arg(dlg.width()).arg(dlg.height())
