@@ -2090,6 +2090,7 @@ QWidget *SettingsDialog::buildConfigHistory() {
     m_chStatus = label(tr("Loading…"), "muted", statusCard);
     m_chStatus->setObjectName(QStringLiteral("configHistoryStatus"));
     m_chStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_chStatus->setWordWrap(true);
     m_chStatus->setToolTip(tr("Dedicated configuration-history repository (never inside ~/.hermes): %1\n"
                               "Tracked files: hermes/config.yaml, consiglio/Consiglio.ini")
                                .arg(ConfigHistory::repoDir()));
@@ -2099,6 +2100,7 @@ QWidget *SettingsDialog::buildConfigHistory() {
                          "faint", statusCard);
     m_chExcluded->setObjectName(QStringLiteral("configHistoryExcluded"));
     m_chExcluded->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_chExcluded->setWordWrap(true);
     m_chExcluded->setToolTip(tr("Tracked: hermes/config.yaml, consiglio/Consiglio.ini\n"
                                 "Never stored in history: %1")
                                  .arg(ConfigHistory::excludedLabels().join(QStringLiteral(", "))));
