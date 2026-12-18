@@ -2103,7 +2103,6 @@ QWidget *SettingsDialog::buildConfigHistory() {
                                 "Never stored in history: %1")
                                  .arg(ConfigHistory::excludedLabels().join(QStringLiteral(", "))));
     cl->addWidget(m_chExcluded);
-    l->addWidget(statusCard);
 
     auto *buttonsBox = new QWidget(w);
     auto *bar = new QGridLayout(buttonsBox);
@@ -2135,6 +2134,10 @@ QWidget *SettingsDialog::buildConfigHistory() {
     l->addWidget(label(tr("Refresh, Snapshot, Open Folder and Restore… are immediate actions (Restore asks first "
                           "and snapshots the current state so it can be undone); they are not staged by Save."),
                        "faint", w));
+    // Keep the status card below the action buttons so Restore… stays on screen
+    // at compact sizes even when the status text wraps to several lines (Windows
+    // font metrics made a topless layout push it below the fold, #191).
+    l->addWidget(statusCard);
 
     l->addWidget(label(tr("VERSIONS"), "section", w));
     m_chList = new QListWidget(w);
