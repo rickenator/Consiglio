@@ -2123,14 +2123,14 @@ QWidget *SettingsDialog::buildConfigHistory() {
                          buttonsBox, "primary");
     m_chRestore->setObjectName(QStringLiteral("configHistoryRestore"));
     m_chRestore->setEnabled(false);
-    // A grid (not a one-row flow) keeps Restore… visible and clickable at
-    // compact widths and high zoom instead of wrapping below the clipped box.
+    // One column of buttons: at narrow widths or with large system fonts
+    // (Windows offscreen metrics), two columns can exceed the page viewport and
+    // push Restore… past the right edge (observed in CI). Stacking keeps every
+    // action inside the dialog at 720x480 and high zoom.
     bar->addWidget(refresh, 0, 0);
-    bar->addWidget(m_chSnapshot, 0, 1);
-    bar->addWidget(openFolder, 1, 0);
-    bar->addWidget(m_chRestore, 1, 1);
-    bar->setColumnStretch(0, 1);
-    bar->setColumnStretch(1, 1);
+    bar->addWidget(m_chSnapshot, 1, 0);
+    bar->addWidget(openFolder, 2, 0);
+    bar->addWidget(m_chRestore, 3, 0);
     buttonsBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     l->addWidget(buttonsBox);
     l->addWidget(label(tr("Refresh, Snapshot, Open Folder and Restore… are immediate actions (Restore asks first "
