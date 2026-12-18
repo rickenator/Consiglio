@@ -135,6 +135,11 @@ private:
     LocalProvider::DetectOptions m_detectOptions;
     int m_detectGeneration = 0;
     bool m_busy = false;
+    // True while the Detect sweep is the thing keeping m_busy set. A running
+    // scan must not freeze the found/recent selectors, the model list or Use
+    // This Model: the user picks a host as soon as it shows up, and Check or
+    // Apply supersedes the scan (new m_detectGeneration).
+    bool m_scanning = false;
     bool m_available = true;
     bool m_hermesReady = true;
     bool m_currentLoaded = false;

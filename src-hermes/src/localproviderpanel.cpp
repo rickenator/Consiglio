@@ -412,10 +412,10 @@ QString LocalProviderPanel::rememberedUrl(int index) const {
 }
 void LocalProviderPanel::chooseRemembered(int index) {
     const QString target = rememberedUrl(index);
-    if (target.isEmpty() || !m_available || m_busy) return;
+    if (target.isEmpty() || !m_available || (m_busy && !m_scanning)) return;
     if (m_remembered) m_remembered->setCurrentIndex(index);
     setUrl(target);
-    check();
+    check();   // supersedes a scan still in flight
 }
 
 int LocalProviderPanel::foundServerCount() const {
@@ -436,7 +436,9 @@ int LocalProviderPanel::currentFoundServer() const {
     return m_found->currentIndex();
 }
 void LocalProviderPanel::chooseFoundServer(int index) {
-    if (!m_found || !m_available || m_busy) return;
+    // Allowed while Detect is still sweeping: the found list fills in as
+    // servers answer, and picking one must work the moment it is listed.
+    if (!m_found || !m_available || (m_busy && !m_scanning)) return;
     if (index < 0 || index >= m_foundResults.size() || index >= m_found->count()) return;
     m_foundUserChosen = true;
     m_found->setCurrentIndex(index);
@@ -500,27 +502,34 @@ void LocalProviderPanel::rebuildRemembered() {
 
 void LocalProviderPanel::updateButtons() {
     const bool on = m_available && !m_busy;
+    // A Detect sweep in flight keeps m_busy set, but it must not freeze the
+    // controls needed to pick a found host: the found/recent selectors, the
+    // model list and Use This Model stay live while results stream in. Check
+    // or Apply supersedes the still-running scan.
+    const bool pickable = m_available && (!m_busy || m_scanning);
     for (QWidget *w : {static_cast<QWidget *>(m_url), static_cast<QWidget *>(m_check),
-                       static_cast<QWidget *>(m_detect), static_cast<QWidget *>(m_model)})
+                       static_cast<QWidget *>(m_detect)})
         w->setEnabled(on);
     for (auto *b : m_presets->buttons()) b->setEnabled(on);
-    if (m_remembered) m_remembered->setEnabled(on && m_remembered->count() > 0);
-    if (m_found) m_found->setEnabled(on && m_found->count() > 0);
+    if (m_model) m_model->setEnabled(pickable);
+    if (m_remembered) m_remembered->setEnabled(pickable && m_remembered->count() > 0);
+    if (m_found) m_found->setEnabled(pickable && m_found->count() > 0);
     if (m_checkCurrent)
-        m_checkCurrent->setEnabled(on && m_hermesReady && !m_currentBaseUrl.isEmpty());
-    m_apply->setEnabled(on && m_hermesReady && !m_checkedUrl.isEmpty() && m_model->count() > 0);
+        m_checkCurrent->setEnabled(pickable && m_hermesReady && !m_currentBaseUrl.isEmpty());
+    m_apply->setEnabled(pickable && m_hermesReady && !m_checkedUrl.isEmpty() && m_model->count() > 0);
     m_backups->setEnabled(m_available && m_hermesReady);
 }
 
 void LocalProviderPanel::check() {
-    if (!m_available || m_busy) return;
-    ++m_detectGeneration;   // a new user action supersedes any in-flight Detect
+    if (!m_available || (m_busy && !m_scanning)) return;
     QString error;
     const QString base = LocalProvider::normalizeBaseUrl(url(), &error);
     if (base.isEmpty()) {
         setStatus(error, QStringLiteral("error"));
         return;
     }
+    ++m_detectGeneration;   // a new user action supersedes any in-flight Detect
+    m_scanning = false;     // ... and takes over the busy state from the scan
     m_url->setText(base);
     setBusy(true, tr("Checking"));
     setStatus(tr("Asking %1 for its models…").arg(base), QStringLiteral("faint"));
@@ -659,6 +668,7 @@ void LocalProviderPanel::detect() {
     if (!m_available || m_busy) return;
     const int generation = ++m_detectGeneration;
     m_foundUserChosen = false;
+    m_scanning = true;
     m_foundResults.clear();
     if (m_found) {
         m_found->blockSignals(true);
@@ -674,6 +684,7 @@ void LocalProviderPanel::detect() {
     // timed-out partial) delivery or the late complete sweep.
     auto applyOutcome = [self, generation](const LocalProvider::DetectOutcome &out) {
         if (!self || self->m_detectGeneration != generation) return;
+        self->m_scanning = false;
         if (self->m_busy) self->setBusy(false);
         const auto &results = out.results;
         if (results.isEmpty()) {
@@ -717,10 +728,17 @@ void LocalProviderPanel::detect() {
             QString note;
             if (!picked->runningModels.isEmpty())
                 note = tr(" Loaded now: %1.").arg(picked->runningModels.join(QStringLiteral(", ")));
-            self->setStatus(tr("✓ Found: %1.%2 Pick a server and a model, then click Use This Model.")
-                                .arg(names.join(QStringLiteral(", ")), note)
-                                + partialNote,
-                            QStringLiteral("faint"));
+            if (self->m_foundUserChosen)
+                // Keep the user's pick (and its per-server summary) intact
+                // when the scan the user picked during finally completes.
+                self->setStatus(tr("✓ %1 answered with %2 model(s).%3 Pick one and click Use This Model.")
+                                    .arg(picked->baseUrl).arg(picked->models.size()).arg(note) + partialNote,
+                                QStringLiteral("faint"));
+            else
+                self->setStatus(tr("✓ Found: %1.%2 Pick a server and a model, then click Use This Model.")
+                                    .arg(names.join(QStringLiteral(", ")), note)
+                                    + partialNote,
+                                QStringLiteral("faint"));
         } else {
             self->setStatus(tr("Found %1, but no model is loaded. Load or pull one, then Detect again.")
                                 .arg(names.join(QStringLiteral(", "))) + partialNote,
@@ -750,8 +768,10 @@ void LocalProviderPanel::detect() {
 }
 
 void LocalProviderPanel::apply() {
-    if (!m_available || !m_hermesReady || m_busy || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    if (!m_available || !m_hermesReady || m_checkedUrl.isEmpty() || m_model->currentText().isEmpty()) return;
+    if (m_busy && !m_scanning) return;   // a scan in flight may be superseded
     ++m_detectGeneration;   // applying supersedes any in-flight Detect late results
+    m_scanning = false;
     const QString base = m_checkedUrl, model = m_model->currentText();
     setBusy(true, tr("Applying"));
     setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));

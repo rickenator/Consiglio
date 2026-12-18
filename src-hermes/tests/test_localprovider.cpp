@@ -1330,6 +1330,107 @@ private slots:
         QCOMPARE(panel.url(), url);
         QVERIFY(panel.models().contains(QStringLiteral("qwen-test")));
     }
+
+    // A Detect sweep on a real network takes seconds while hosts answer one
+    // by one. The Found servers selector must be usable the moment entries
+    // appear: picking a found host mid-scan fills URL/model, enables Use This
+    // Model, and the pick must survive the scan finishing.
+    void panelFoundServerSelectableWhileDetectStillScanning() {
+        FakeOpenAi good;
+        good.mode = QStringLiteral("vllm");
+        good.models = QStringList{QStringLiteral("DeepSeek-V4.1-Flash-1214")};
+        good.maxModelLen = 1048576;
+        FakeOpenAi slow;
+        slow.mode = QStringLiteral("hang");   // accepts the connection, never answers
+        if (!good.listening() || !slow.listening()) QSKIP("could not start fake servers");
+
+        LocalProviderPanel panel;
+        panel.refreshCurrent();
+        QCoreApplication::processEvents();
+
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 2500;   // slow's probe holds the sweep open
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{good.port(), slow.port()};
+        opts.lanCapMs = 8000;
+        panel.setDetectOptions(opts);
+
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.foundServerCount() > 0, 3000);
+        QVERIFY2(panel.busy(), "the scan should still be in flight while the found list is populated");
+
+        auto *foundCombo = panel.findChild<QComboBox *>(QStringLiteral("providerFoundServers"));
+        auto *modelCombo = panel.findChild<QComboBox *>(QStringLiteral("providerModel"));
+        auto *apply = panel.findChild<QPushButton *>(QStringLiteral("providerApply"));
+        QVERIFY(foundCombo && modelCombo && apply);
+        QVERIFY2(foundCombo->isEnabled(), "Found servers selector is disabled while the scan is still running");
+        QVERIFY2(modelCombo->isEnabled(), "model selector is disabled while the scan is still running");
+
+        const int before = panel.foundServerUrls().indexOf(good.base());
+        QVERIFY(before >= 0);
+        panel.chooseFoundServer(before);   // what the enabled selector's activated signal calls
+        QCOMPARE(panel.currentFoundServer(), before);
+        QCOMPARE(panel.url(), good.base());
+        QCOMPARE(panel.models(), QStringList({QStringLiteral("DeepSeek-V4.1-Flash-1214")}));
+        QVERIFY2(apply->isEnabled(), "Use This Model stays disabled after picking a found host mid-scan");
+
+        QTRY_VERIFY_WITH_TIMEOUT(!panel.busy(), 12000);
+        const int after = panel.foundServerUrls().indexOf(good.base());
+        QVERIFY(after >= 0);
+        QCOMPARE(panel.currentFoundServer(), after);
+        QCOMPARE(panel.url(), good.base());
+        QVERIFY(apply->isEnabled());
+    }
+
+    // Use This Model must work for a found host picked while the scan is still
+    // running: Apply supersedes the sweep and the sweep's late outcome must not
+    // overwrite the applied config afterwards.
+    void panelApplyWorksAfterPickingFoundHostMidScan() {
+        write(cfg(), userConfig());
+        FakeOpenAi good;
+        good.mode = QStringLiteral("vllm");
+        good.models = QStringList{QStringLiteral("DeepSeek-V4.1-Flash-1214")};
+        good.maxModelLen = 1048576;
+        FakeOpenAi slow;
+        slow.mode = QStringLiteral("hang");
+        if (!good.listening() || !slow.listening()) QSKIP("could not start fake servers");
+
+        LocalProviderPanel panel;
+        panel.refreshCurrent();
+        QCoreApplication::processEvents();
+
+        LocalProvider::DetectOptions opts;
+        opts.includeLocal = false;
+        opts.localTimeoutMs = 300;
+        opts.lanTimeoutMs = 2500;
+        opts.lanHosts = QStringList{QStringLiteral("127.0.0.1")};
+        opts.lanPorts = QList<quint16>{good.port(), slow.port()};
+        opts.lanCapMs = 8000;
+        panel.setDetectOptions(opts);
+
+        panel.detect();
+        QTRY_VERIFY_WITH_TIMEOUT(panel.foundServerCount() > 0, 3000);
+        QVERIFY2(panel.busy(), "the scan should still be in flight while the found list is populated");
+
+        auto *apply = panel.findChild<QPushButton *>(QStringLiteral("providerApply"));
+        QVERIFY(apply && apply->isEnabled());
+        HermesConfig::setConfirmHandler([](QWidget *, const QList<HermesConfig::Change> &, const QString &) { return true; });
+        QSignalSpy applied(&panel, &LocalProviderPanel::applied);
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_COMPARE_WITH_TIMEOUT(applied.count(), 1, 15000);
+        QCOMPARE(applied.first().at(0).toString(), QStringLiteral("DeepSeek-V4.1-Flash-1214"));
+        QCOMPARE(applied.first().at(1).toString(), good.base());
+        QVERIFY(bytes(cfg()).contains("model.base_url: " + good.base().toUtf8()));
+        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes now uses")));
+
+        // The superseded sweep finishes later: it must not clobber the result.
+        QTest::qWait(3200);
+        QVERIFY(!panel.busy());
+        QCOMPARE(panel.url(), good.base());
+        QVERIFY(panel.statusText().contains(QStringLiteral("Hermes now uses")) || panel.statusText().contains(QStringLiteral("already uses")));
+    }
 };
 
 QTEST_MAIN(LocalProviderTest)
