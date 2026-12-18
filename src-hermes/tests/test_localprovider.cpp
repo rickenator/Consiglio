@@ -1524,7 +1524,7 @@ private slots:
         tiny.check();
         QTRY_VERIFY_WITH_TIMEOUT(tiny.models().contains(QStringLiteral("tiny-model")), 8000);
         auto *warn = tiny.findChild<QLabel *>(QStringLiteral("providerContextWarning"));
-        QTRY_VERIFY_WITH_TIMEOUT(warn->isVisible(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!warn->isHidden() && warn->text().contains(QStringLiteral("32,768")), 3000);
         int confirms = 0;
         HermesConfig::setConfirmHandler([&confirms](QWidget *, const QList<HermesConfig::Change> &, const QString &) {
             ++confirms;

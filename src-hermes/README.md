@@ -266,7 +266,7 @@ needs a configured model provider.
     in Config Versions history, update every panel's `Hermes default: <model> at <url>`
     display and Recent servers live, and start a new session with the new model when
     connected and idle. If a turn is busy, the default is saved but applies to the next
-    session; the current session keeps its model until it finishes. Caneling any confirm
+    session; the current session keeps its model until it finishes. Canceling any confirm
     (or a blocked backup) writes nothing and leaves the previous default and active
     session model in place. Configure Provider and Settings → Model Provider share the
     same panel/state and live-sync while both are open; Configure Provider and Settings

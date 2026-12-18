@@ -3713,6 +3713,7 @@ SettingsDialog *MainWindow::openSettings(const QString &page) {
             else showToast(tr("The new Hermes executable is used the next time the agent restarts."), 6000);
         });
         connect(dlg, &SettingsDialog::connectionChanged, this, [this]() {
+            ProviderState::instance().refreshHost();
             if (m_conn == Conn::Failed || !m_client->isConnected()) connectToHermes();
             else showToast(tr("The connection setting is used the next time the agent restarts."), 6000);
         });

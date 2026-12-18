@@ -2,6 +2,7 @@
 
 #include "commandui.h"
 #include "commandlivehosts.h"
+#include "providerstate.h"
 #include "theme.h"
 #include "uiutil.h"
 
@@ -9,6 +10,7 @@
 #include <QComboBox>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QSet>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -111,6 +113,24 @@ public:
         if (items.isEmpty()) {
             for (const QString &c : command().choices())
                 items.push_back({c, ui::displayChoice(c), QString(), QString()});
+        }
+        if (name() == QLatin1String("model")) {
+            // Canonical labels + de-dupe equivalent provider/model identities
+            // (for example an alias and its resolved target).
+            QList<CommandPickerItem> deduped;
+            QSet<QString> seen;
+            for (CommandPickerItem it : items) {
+                if (it.value.isEmpty()) continue;
+                const ModelRef ref = ProviderState::instance().parseChoice(it.value, it.name, it.group);
+                if (ref.valid) {
+                    const QString key = ref.key();
+                    if (seen.contains(key)) continue;
+                    seen.insert(key);
+                    it.name = ref.label();
+                }
+                deduped << it;
+            }
+            items = deduped;
         }
         m_shell->setPickerItems(items, opt.currentValue);
     }

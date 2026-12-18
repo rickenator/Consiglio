@@ -4765,16 +4765,16 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(applied.count() >= 1, 15000);
         HermesConfig::setConfirmHandler({});
         QCOMPARE(applied.first().at(0).toString(), QStringLiteral("session-picker"));
-        bool sawProvider = false, sawDefault = false;
+        bool sawDefault = false;
         for (const auto &ch : shown) {
-            if (ch.key == QLatin1String("model.provider") && ch.newValue == QLatin1String("custom")) sawProvider = true;
             if (ch.key == QLatin1String("model.default")
                 && ch.newValue == QLatin1String("DeepSeek-V4.1-Flash-1214")) sawDefault = true;
         }
-        QVERIFY(sawProvider && sawDefault);
+        QVERIFY2(sawDefault, "Hermes-default confirm did not show model.default");
         QFile out(cfg);
         QVERIFY(out.open(QIODevice::ReadOnly));
         const QByteArray cfgAfter = out.readAll();
+        QVERIFY(cfgAfter.contains("model.provider: custom"));
         QVERIFY(cfgAfter.contains("model.default: DeepSeek-V4.1-Flash-1214"));
         QVERIFY(!HermesConfig::backups().isEmpty());
     }

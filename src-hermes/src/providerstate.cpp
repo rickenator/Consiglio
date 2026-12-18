@@ -34,6 +34,22 @@ QString stripQuotes(QString s) {
     return s;
 }
 
+// First ':' outside single/double quotes (custom_providers names may contain
+// colons, e.g. "lefty:8000":).
+int keyColon(const QString &line) {
+    QChar quote;
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar c = line.at(i);
+        if (!quote.isNull()) {
+            if (c == quote) quote = QChar();
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == QLatin1Char(':')) return i;
+    }
+    return -1;
+}
+
 // Small, dependency-free reader for the two maps Consiglio needs from
 // config.yaml: custom_providers (name -> base_url) and model_aliases
 // (alias -> provider:model).  Handles nested block maps, flat dotted keys and
@@ -110,7 +126,7 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
                 block = Block::None;
                 continue;
             }
-            const int colon = trimmed.indexOf(QLatin1Char(':'));
+            const int colon = keyColon(trimmed);
             if (colon <= 0) continue;
             const QString key = stripQuotes(trimmed.left(colon));
             const QString val = stripQuotes(trimmed.mid(colon + 1));
@@ -132,7 +148,7 @@ void parseConfigMaps(const QString &path, QMap<QString, QString> *custom, QMap<Q
                 listEntry = true;
             }
             if (listEntry) currentProvider.clear();
-            const int colon = item.indexOf(QLatin1Char(':'));
+            const int colon = keyColon(item);
             if (colon <= 0) continue;
             const QString key = stripQuotes(item.left(colon));
             const QString val = stripQuotes(item.mid(colon + 1));
@@ -196,6 +212,8 @@ QString ModelRef::label() const {
 
 QString ModelRef::tooltip() const {
     QStringList lines;
+    const QString friendly = label();
+    if (!friendly.isEmpty()) lines << friendly;
     if (!providerId.isEmpty() || !providerName.isEmpty()) {
         QString p = !providerName.isEmpty() ? providerName : providerId;
         if (!providerId.isEmpty() && !providerName.isEmpty() && providerName != providerId)

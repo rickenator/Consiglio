@@ -48,14 +48,16 @@ class ProviderStateTest : public QObject {
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
         f.write(data);
     }
-    void writeWrapper(const QString &extraEnv = QString()) {
+    void writeWrapper(const QString &extraEnv = QString(), bool configFile = true) {
         m_wrapper = m_root + QStringLiteral("/hermes");
         QFile f(m_wrapper);
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_CONFIG_FILE=1 FAKE_ACP_VERSION=0.23.3 "
+        f.write(QStringLiteral("#!/bin/sh\nexport %3 FAKE_ACP_VERSION=0.23.3 "
                                "FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_UNIQUE_SESSIONS=1 %1\n"
                                "exec python3 '%2' \"$@\"\n")
-                    .arg(extraEnv, QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
+                    .arg(extraEnv, QStringLiteral(FAKE_ACP_SCRIPT),
+                         configFile ? QStringLiteral("FAKE_ACP_CONFIG_FILE=1") : QString())
+                    .toUtf8());
         f.close();
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         qputenv("HERMES_BIN", m_wrapper.toUtf8());
@@ -351,7 +353,7 @@ private slots:
     }
 
     void sessionSwitchIsSessionOnlyAndCreatesNoHistoryCommit() {
-        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1"));
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1"), false);
         write(cfgPath(), "model.provider: custom\n"
                          "model.base_url: http://127.0.0.1:9/v1\n"
                          "model.default: fake/model\n");

@@ -994,12 +994,19 @@ def main():
             model = configured_model()
             options = config_options()
             if CONFIG_FILE:
-                options = [o for o in options if o["id"] != "model"]
                 if model:
                     config["model"] = model
-                    options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
-                                       "type": "select", "currentValue": model,
-                                       "options": [{"value": model, "name": model}]})
+                if model and CUSTOM_CHOICES:
+                    # Keep the scripted multi-provider catalogue even in
+                    # config.yaml mode (coherence tests combine config writes
+                    # with custom-provider session switching).
+                    options = config_options()
+                else:
+                    options = [o for o in options if o["id"] != "model"]
+                    if model:
+                        options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
+                                           "type": "select", "currentValue": model,
+                                           "options": [{"value": model, "name": model}]})
             respond(rid, {"sessionId": sid,
                           "models": ({"availableModels": [{"modelId": model, "name": model}],
                                       "currentModelId": model} if model else None),
