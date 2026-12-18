@@ -3848,7 +3848,29 @@ void MainWindow::startSession(const QString &dir) {
     m_turnError = false;
     m_turnErrorText.clear();
     m_opening = true;
-    if (auto *t = activeTab()) { t->everOpened = true; t->title.clear(); t->cwd = dir; t->error = false; t->errorMessage.clear(); }
+    // A new session starts with fresh status metrics: do not carry the previous
+    // session's context bar, trend, duration, token counts or per-tab snapshot
+    // into the new conversation (simulated-user coherence finding).
+    clearContextDisplay();
+    m_turnStartMs = 0;
+    if (m_turnTimer) m_turnTimer->stop();
+    if (m_timerLabel) m_timerLabel->setText(QStringLiteral("0:00"));
+    if (m_tokensLabel) {
+        m_tokensLabel->clear();
+        m_tokensLabel->setToolTip(QString());
+    }
+    if (auto *t = activeTab()) {
+        t->everOpened = true;
+        t->title.clear();
+        t->cwd = dir;
+        t->error = false;
+        t->errorMessage.clear();
+        t->contextUsed = 0;
+        t->contextSize = 0;
+        t->tokensText.clear();
+        t->tokensTip.clear();
+        t->turnStartMs = 0;
+    }
     if (!m_client->newSession(dir)) {
         m_opening = false;
         showToast(tr("Couldn't start a session."));
@@ -3867,6 +3889,14 @@ void MainWindow::resumeSession(const QString &sessionId, const QString &dir, con
     m_turnError = false;
     m_turnErrorText.clear();
     m_opening = true;
+    clearContextDisplay();
+    m_turnStartMs = 0;
+    if (m_turnTimer) m_turnTimer->stop();
+    if (m_timerLabel) m_timerLabel->setText(QStringLiteral("0:00"));
+    if (m_tokensLabel) {
+        m_tokensLabel->clear();
+        m_tokensLabel->setToolTip(QString());
+    }
     if (auto *t = activeTab()) {
         t->everOpened = true;
         t->title = title;
@@ -3874,6 +3904,11 @@ void MainWindow::resumeSession(const QString &sessionId, const QString &dir, con
         t->cwd = m_cwd;
         t->error = false;
         t->errorMessage.clear();
+        t->contextUsed = 0;
+        t->contextSize = 0;
+        t->tokensText.clear();
+        t->tokensTip.clear();
+        t->turnStartMs = 0;
         updateTabChrome(t);
     }
     if (!m_client->resumeSession(sessionId, m_cwd)) {

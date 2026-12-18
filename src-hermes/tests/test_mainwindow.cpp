@@ -4753,6 +4753,20 @@ private slots:
 
         // The explicit action opens the same Hermes-default confirm/backup path
         // and propagates the new default (a new session starts when idle).
+        // Give the current session some metrics first; the automatic new session
+        // must clear them instead of carrying them into the fresh conversation.
+        auto *ctxLabel = w->findChild<QLabel *>(QStringLiteral("statusContext"));
+        auto *timerLabel = w->findChild<QLabel *>(QStringLiteral("statusTimer"));
+        auto *tokensLabel = w->findChild<QLabel *>(QStringLiteral("statusTokens"));
+        QVERIFY(ctxLabel && timerLabel && tokensLabel);
+        QMetaObject::invokeMethod(w->client(), "contextUsage", Qt::DirectConnection,
+                                  Q_ARG(int, 5000), Q_ARG(int, 10000));
+        QMetaObject::invokeMethod(w->client(), "turnCompleted", Qt::DirectConnection,
+                                  Q_ARG(QString, QStringLiteral("end_turn")),
+                                  Q_ARG(qint64, 100), Q_ARG(qint64, 50));
+        QTRY_VERIFY_WITH_TIMEOUT(ctxLabel->isVisible() && ctxLabel->text().contains(QStringLiteral("Context")), 5000);
+        QVERIFY(!tokensLabel->text().isEmpty());
+        timerLabel->setText(QStringLiteral("0:14"));
         combo = w->configCombo(QStringLiteral("model"));
         const int specialNow = combo->findData(QStringLiteral("__consiglio_set_as_hermes_default__"));
         QVERIFY(specialNow >= 0);
@@ -4779,6 +4793,13 @@ private slots:
         QVERIFY(cfgAfter.contains("model.provider: custom"));
         QVERIFY(cfgAfter.contains("model.default: DeepSeek-V4.1-Flash-1214"));
         QVERIFY(!HermesConfig::backups().isEmpty());
+        // Automatic new session started by the global apply: status metrics
+        // reset (no stale Context %, duration or token counts from the old chat).
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(ctxLabel->isHidden(), 5000);
+        QVERIFY(ctxLabel->text().isEmpty());
+        QCOMPARE(timerLabel->text(), QStringLiteral("0:00"));
+        QTRY_VERIFY_WITH_TIMEOUT(tokensLabel->text().isEmpty(), 5000);
     }
 
     // Coherence: each tab keeps its own session model; switching the active tab

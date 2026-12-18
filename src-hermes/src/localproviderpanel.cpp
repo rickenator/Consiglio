@@ -376,7 +376,11 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     applyHostState();
     connect(&ProviderState::instance(), &ProviderState::globalDefaultChanged, this, [this]() {
         updateMismatchWarning();
-        if (isVisible()) refreshCurrent();
+        // Refresh even while this page is hidden: a global change from another
+        // panel (Configuration Set, Local Model, config restore, front picker)
+        // must not leave "Hermes default for new sessions:" stale when the page
+        // is shown again (simulated-user coherence finding).
+        refreshCurrent();
     });
     connect(&ProviderState::instance(), &ProviderState::hostChanged, this, &LocalProviderPanel::refreshHostState);
 }

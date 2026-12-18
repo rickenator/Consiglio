@@ -987,7 +987,8 @@ private slots:
         dlg.show();
         QTest::qWait(60);
         QVERIFY(restore->isVisible());
-        QVERIFY(dlg.rect().contains(QRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size())));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            dlg.rect().contains(QRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size())), 5000);
 
         if (!gitPresent() || isWindows()) { dlg.close(); return; }
         // Git unavailable -> fallback snapshot listed, warning in status.

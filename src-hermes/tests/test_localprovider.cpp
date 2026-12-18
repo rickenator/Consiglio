@@ -27,6 +27,7 @@
 #include "hermescli.h"
 #include "localprovider.h"
 #include "localproviderpanel.h"
+#include "providerstate.h"
 
 #ifndef FAKE_ACP_SCRIPT
 #error "FAKE_ACP_SCRIPT must point at tests/fake_hermes_acp.py"
@@ -674,6 +675,24 @@ private slots:
         HermesConfig::setConfirmHandler({});
         QCOMPARE(applied.first().at(1).toString(), server.base());
         QVERIFY(bytes(cfg()).contains("model.base_url: " + server.base().toUtf8()));
+    }
+
+    // Coherence: a hidden Model Provider panel must still refresh its
+    // "Hermes default for new sessions:" line when another surface changes
+    // the global default (e.g. Configuration Set / front picker / restore).
+    void hiddenPanelRefreshesHermesDefaultOnGlobalChange() {
+        write(cfg(), "model.provider: custom\nmodel.base_url: http://127.0.0.1:1111/v1\n"
+                     "model.default: first-model\n");
+        LocalProviderPanel panel;
+        QVERIFY(!panel.isVisible());
+        ProviderState::instance().refreshGlobal(&panel);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(QStringLiteral("first-model"))
+                                     && panel.currentText().contains(QStringLiteral("127.0.0.1:1111")), 8000);
+        write(cfg(), "model.provider: custom\nmodel.base_url: http://127.0.0.1:2222/v1\n"
+                     "model.default: second-model\n");
+        ProviderState::instance().refreshGlobal(&panel);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.currentText().contains(QStringLiteral("second-model"))
+                                     && panel.currentText().contains(QStringLiteral("127.0.0.1:2222")), 8000);
     }
 
     // #178: Detect shows immediate busy/progress feedback and always re-enables.
