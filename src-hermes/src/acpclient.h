@@ -290,6 +290,11 @@ signals:
     void agentVersionChanged(const QString &oldVersion, const QString &newVersion);
     // After a relaunch, the previously active session was re-opened.
     void sessionRestored(const QString &sessionId);
+    // Resuming a non-ACP session (source != acp) cannot be restored by Hermes
+    // session/resume — it silently created an ephemeral session and returned
+    // no id. Consiglio opened a fresh ACP session instead; `oldId` is the row
+    // whose transcript could not be reloaded.
+    void sessionRecreated(const QString &oldId);
     // The agent is about to replay the session history for a reconnect restore
     // (emitted before session/resume or session/load is sent).
     void sessionRestoreStarted(const QString &sessionId);
@@ -407,6 +412,7 @@ private:
     int m_restartMaxAttempts = 6;
     int m_restartAttempt = 0;
     QString m_restoreSessionId;        // session to re-open once reconnected
+    QString m_recreatedFrom;           // old session id when resume falls back to session/new
     QString m_restoreCwd;
     QTimer *m_restartTimer = nullptr;
 

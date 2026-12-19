@@ -38,6 +38,12 @@ QList<Entry> parseListResult(const QJsonObject &result, QString *nextCursor = nu
 // missing — never creates or migrates anything.
 QList<Entry> readStore(const QString &hermesHome, QString *error = nullptr);
 
+// Value of sessions.source for one id (empty when the row has no source).
+// *found is set when the row exists at all. Read-only; used to tell ACP
+// sessions (restorable by Hermes) from CLI/oneshot rows that Hermes
+// session/resume cannot restore.
+QString sourceForId(const QString &id, const QString &hermesHome, bool *found = nullptr);
+
 // Default Hermes data dir: $HERMES_HOME, else %LOCALAPPDATA%/hermes (Windows),
 // else ~/.hermes.
 QString defaultHermesHome();

@@ -1110,6 +1110,9 @@ def main():
             if params.get("sessionId") in bad:
                 send({"jsonrpc": "2.0", "id": rid, "error": {
                     "code": -32602, "message": "unknown session: %s" % params.get("sessionId")}})
+            elif os.environ.get("FAKE_ACP_RESUME_NO_ID") == "1":
+                # Hermes on a non-ACP row: ephemeral session, no id/provenance.
+                respond(rid, {})
             else:
                 replay_updates(params.get("sessionId"))
                 respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})

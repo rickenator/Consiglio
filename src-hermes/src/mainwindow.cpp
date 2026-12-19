@@ -1877,6 +1877,13 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         if (active()) onSessionRestored(sessionId);
         else onTabSessionRestored(tab, sessionId);
     });
+    connect(c, &AcpClient::sessionRecreated, this, [this, tab, alive](const QString &oldId) {
+        if (!alive() || !tab->chat) return;
+        tab->chat->appendNotice(
+            tr("Hermes couldn't reopen session %1 (it was created outside ACP); started a fresh session.")
+                .arg(oldId.left(8)),
+            ChatBlock::Warning);
+    });
     connect(c, &AcpClient::sessionRestoreStarted, this, [this, tab, alive](const QString &) {
         if (!alive()) return;
         if (tab->chat) tab->chat->beginRestoreReplay();

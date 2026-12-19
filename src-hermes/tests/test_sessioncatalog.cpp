@@ -147,6 +147,30 @@ private slots:
         QCOMPARE(merged[1].title, QString("From ACP"));
     }
 
+    void sourceForIdReadsSourceColumn() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString path = tmp.filePath("state.db");
+        const QString name = QStringLiteral("test-source-%1").arg(quintptr(this), 0, 16);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", name);
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY(q.exec("CREATE TABLE sessions (id TEXT, source TEXT)"));
+            QVERIFY(q.exec("INSERT INTO sessions (id, source) VALUES ('a1','acp'),('s1','oneshot')"));
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(name);
+        QCOMPARE(SessionCatalog::sourceForId("a1", tmp.path()), QString("acp"));
+        QCOMPARE(SessionCatalog::sourceForId("s1", tmp.path()), QString("oneshot"));
+        bool found = true;
+        QCOMPARE(SessionCatalog::sourceForId("missing", tmp.path(), &found), QString());
+        QVERIFY(!found);
+        QCOMPARE(SessionCatalog::sourceForId("a1", tmp.filePath("nowhere"), &found), QString());
+        QVERIFY(!found);
+    }
+
     void missingOrCorruptStoreIsTolerated() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
