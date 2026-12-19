@@ -24,6 +24,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <climits>
+
 #ifdef CONSIGLIO_HAS_MULTIMEDIA
 #include <QMediaContent>
 #include <QMediaPlayer>
