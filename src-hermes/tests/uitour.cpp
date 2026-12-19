@@ -162,6 +162,12 @@ static void tourDialogs(MainWindow &w, bool real) {
     shot(&w, "palette-search");
     w.palette()->closeOverlay();
 
+    // Slash suggestion menu inside the composer: the composer keeps the text
+    // and focus; the menu floats above it without dimming the window.
+    w.chat()->setComposerText(QStringLiteral("/tit"));
+    shot(&w, "composer-slash-menu");
+    w.chat()->setComposerText(QString());
+
     // A command with one-click choices, and one with a required argument.
     QString withChoices, required;
     for (const auto &c : w.catalog()->commands()) {

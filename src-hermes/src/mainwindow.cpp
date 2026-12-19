@@ -663,6 +663,9 @@ void MainWindow::setupUI() {
         m_chat->setComposerText(query.trimmed());
         m_chat->focusComposer();
     });
+    connect(m_palette, &CommandPalette::composerMenuClosed, this, [this]() {
+        if (m_chat) m_chat->setCommandMenuActive(false);
+    });
 
     m_filePicker = new FilePicker(this);
     connect(m_filePicker, &FilePicker::pathSelected, this, &MainWindow::onPathSelected);
@@ -1635,6 +1638,7 @@ void MainWindow::activateTab(int index) {
     refreshSessionList();
     updateAllTabChromes();
     revealActiveTab();
+    updateComposerCommandMenu();
     emit activeTabChanged(index);
     persistTabs();
 }
@@ -1675,9 +1679,22 @@ void MainWindow::wireChat(const std::shared_ptr<Tab> &tab) {
     connect(ch, &ChatPane::slashCommandRequested, this, [this, tab]() {
         const int i = indexOfTab(tab.get());
         if (i >= 0) activateTab(i);
-        // Keep the leading "/" in the query so "/title Design review" typed on
-        // the keyboard stays a slash command with arguments (and Esc restores it).
-        openPalette(QStringLiteral("/"), true);
+        updateComposerCommandMenu();
+    });
+    connect(ch, &ChatPane::composerTextChanged, this, [this, tab](const QString &) {
+        if (isActiveTab(tab.get())) updateComposerCommandMenu();
+    });
+    connect(ch, &ChatPane::commandMenuNavigate, this, [this, tab](int delta) {
+        if (isActiveTab(tab.get()) && m_palette && m_palette->isOpen() && m_palette->composerMode())
+            m_palette->stepSelection(delta);
+    });
+    connect(ch, &ChatPane::commandMenuTrigger, this, [this, tab]() {
+        if (isActiveTab(tab.get()) && m_palette && m_palette->isOpen() && m_palette->composerMode())
+            m_palette->triggerCurrent();
+    });
+    connect(ch, &ChatPane::commandMenuDismissed, this, [this, tab]() {
+        if (isActiveTab(tab.get()) && m_palette && m_palette->isOpen() && m_palette->composerMode())
+            m_palette->closeOverlay();
     });
     connect(ch, &ChatPane::commandsButtonClicked, this, [this, tab]() {
         const int i = indexOfTab(tab.get());
@@ -2867,6 +2884,61 @@ void MainWindow::openPalette(const QString &query, bool fromComposer) {
     if (!m_palette) return;
     m_slashPaletteFromComposer = fromComposer;
     m_palette->open(query);
+}
+
+bool MainWindow::composerLineIsCommand(const QString &firstLine) const {
+    if (!firstLine.startsWith(QLatin1Char('/'))) return false;
+    static const QRegularExpression ws(QStringLiteral("\\s"));
+    const QString rest = firstLine.mid(1);
+    const bool hasSpace = rest.contains(ws);
+    const QString token = rest.section(ws, 0, 0).toLower();
+    if (token.contains(QLatin1Char('/'))) return false;   // "/home/rick/x" is a path
+    if (token.isEmpty()) return !hasSpace;                // "/" yes, "/ " no
+    bool exact = false, prefix = false;
+    auto consider = [&](const QString &raw) {
+        const QString n = raw.toLower();
+        if (n.isEmpty()) return;
+        if (n == token) exact = true;
+        if (n.startsWith(token)) prefix = true;
+    };
+    for (const auto &c : m_catalog.commands()) {
+        consider(c.name);
+        for (const QString &a : c.aliases) consider(a);
+    }
+    if (m_client) {
+        for (const auto &c : m_client->slashCommands()) consider(c.name);
+    }
+    if (m_palette) {
+        for (const auto &p : m_palette->actions()) {
+            if (p.id.startsWith(QLatin1Char('/'))) consider(p.id.mid(1));
+        }
+    }
+    // A space after the first word means the command name must be exact —
+    // "/hello world" is prose, "/title Design review" is the title command.
+    return hasSpace ? exact : prefix;
+}
+
+void MainWindow::closeComposerCommandMenu() {
+    if (m_palette && m_palette->isOpen() && m_palette->composerMode())
+        m_palette->closeOverlay();
+    if (m_chat) m_chat->setCommandMenuActive(false);
+}
+
+void MainWindow::updateComposerCommandMenu() {
+    if (!m_palette || !m_chat) return;
+    if (m_palette->isOpen() && !m_palette->composerMode()) return; // Ctrl+K palette is open
+    const QString text = m_chat->composerText();
+    const QString firstLine = text.section(QLatin1Char('\n'), 0, 0);
+    if (!composerLineIsCommand(firstLine)) {
+        closeComposerCommandMenu();
+        return;
+    }
+    const QRect anchor = m_chat->composerGeometryIn(this);
+    if (m_palette->isOpen() && m_palette->composerMode())
+        m_palette->updateComposer(text, anchor);
+    else
+        m_palette->openComposer(text, anchor);
+    m_chat->setCommandMenuActive(true);
 }
 
 void MainWindow::refreshCommands() { startDiscovery(true); }
@@ -4537,6 +4609,17 @@ void MainWindow::onSessionRestored(const QString &sessionId) {
 
 void MainWindow::onPaletteAction(const QString &id) {
     m_slashPaletteFromComposer = false;
+    if (m_palette) {
+        const bool fromComposer = m_palette->lastActionFromComposer();
+        m_palette->resetLastActionFromComposer();
+        if (fromComposer && m_chat) {
+            // The slash line lives in the composer now; the chosen command
+            // consumes it, so clear it and return focus to the composer.
+            m_chat->setComposerText(QString());
+            m_chat->setCommandMenuActive(false);
+            m_chat->focusComposer();
+        }
+    }
     if (id.startsWith(QLatin1String("run:"))) {
         const QString line = id.mid(4).trimmed();
         if (!line.isEmpty() && !openDialogForTypedCommand(line)) runCommand(line);
