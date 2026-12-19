@@ -294,6 +294,11 @@ private:
     void startSession(const QString &cwd);
     void resumeSession(const QString &sessionId, const QString &cwd, const QString &knownTitle = QString());
     void openPalette(const QString &query = QString(), bool fromComposer = false);
+    // Slash suggestion menu anchored above the composer (composer keeps focus
+    // and owns the text). Only shown while the composer holds a command line.
+    void updateComposerCommandMenu();
+    void closeComposerCommandMenu();
+    bool composerLineIsCommand(const QString &firstLine) const;
     void stopSession();
     void refreshSessionList();
     bool isPristine(const Tab *tab) const;

@@ -12,6 +12,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QStyledItemDelegate>
+#include <QStyle>
 #include <QVBoxLayout>
 #include <QRegularExpression>
 #include <algorithm>
@@ -196,19 +197,21 @@ void CommandPalette::setupUI() {
     sl->setContentsMargins(t.px(10), t.px(4), t.px(10), 0);
     sl->setSpacing(0);
 
-    auto *searchRow = new QHBoxLayout();
+    m_searchRow = new QWidget(m_sheet);
+    m_searchRow->setObjectName(QStringLiteral("paletteSearchRow"));
+    auto *searchRow = new QHBoxLayout(m_searchRow);
     searchRow->setContentsMargins(t.px(8), 0, t.px(4), 0);
     searchRow->setSpacing(t.px(6));
-    m_searchIcon = new QLabel(m_sheet);
+    m_searchIcon = new QLabel(m_searchRow);
     m_searchIcon->setPixmap(t.pixmap("search", t.px(18)));
     searchRow->addWidget(m_searchIcon);
-    m_filter = new QLineEdit(m_sheet);
+    m_filter = new QLineEdit(m_searchRow);
     m_filter->setObjectName("paletteSearch");
     m_filter->setPlaceholderText(tr("Search commands, settings and Hermes slash commands…"));
     m_filter->setAccessibleName(tr("Search commands"));
     m_filter->installEventFilter(this);
     searchRow->addWidget(m_filter, 1);
-    sl->addLayout(searchRow);
+    sl->addWidget(m_searchRow);
 
     m_model = new QStandardItemModel(this);
     m_list = new QListView(m_sheet);
@@ -386,12 +389,21 @@ void CommandPalette::triggerCurrent() {
     const QModelIndex idx = m_list->currentIndex();
     if (!idx.isValid() || idx.data(HeaderRole).toBool() || !idx.data(EnabledRole).toBool()) return;
     const QString id = idx.data(IdRole).toString();
+    m_lastActionFromComposer = m_composerMode;
     closeOverlay();
     emit actionSelected(id);
 }
 
 void CommandPalette::open(const QString &query) {
     if (!parentWidget()) return;
+    m_composerMode = false;
+    m_lastActionFromComposer = false;
+    m_anchor = QRect();
+    m_searchRow->setVisible(true);
+    m_footer->setText(tr("↑↓ navigate   ↵ run   Esc close    Dialog = UI    Chat = / command"));
+    setProperty("composerMode", false);
+    style()->unpolish(this);
+    style()->polish(this);
     setGeometry(parentWidget()->rect());
     m_filter->setText(query);
     rebuild();
@@ -402,13 +414,69 @@ void CommandPalette::open(const QString &query) {
     m_filter->end(false);
 }
 
+void CommandPalette::openComposer(const QString &query, const QRect &anchorInParent) {
+    if (!parentWidget()) return;
+    if (!m_composerMode) {
+        m_searchRow->setVisible(false);
+        m_footer->setText(tr("↑↓ choose   ↵ run   Esc close"));
+        setProperty("composerMode", true);
+        style()->unpolish(this);
+        style()->polish(this);
+    }
+    m_composerMode = true;
+    m_anchor = anchorInParent;
+    setGeometry(parentWidget()->rect());
+    m_filter->blockSignals(true);
+    m_filter->setText(query);
+    m_filter->blockSignals(false);
+    rebuild();
+    layoutSheet();
+    show();
+    raise();
+    // Deliberately no setFocus(): the composer keeps the keyboard so typing
+    // continues in the message, and its text drives this menu.
+}
+
+void CommandPalette::updateComposer(const QString &query, const QRect &anchorInParent) {
+    if (!m_composerMode || !isVisible()) {
+        openComposer(query, anchorInParent);
+        return;
+    }
+    m_anchor = anchorInParent;
+    m_filter->setText(query); // textChanged → rebuild()
+    layoutSheet();
+}
+
 void CommandPalette::closeOverlay() {
+    const bool wasComposer = m_composerMode;
     hide();
-    if (parentWidget()) parentWidget()->setFocus();
+    if (wasComposer) {
+        m_composerMode = false;
+        setProperty("composerMode", false);
+        style()->unpolish(this);
+        style()->polish(this);
+        emit composerMenuClosed();
+    } else if (parentWidget()) {
+        parentWidget()->setFocus();
+    }
 }
 
 void CommandPalette::layoutSheet() {
     auto &t = Theme::instance();
+    if (m_composerMode && m_anchor.isValid()) {
+        const int w = qBound(t.px(320), m_anchor.width(), qMin(t.px(660), width() - t.px(16)));
+        int x = m_anchor.center().x() - w / 2;
+        x = qBound(t.px(8), x, qMax(t.px(8), width() - w - t.px(8)));
+        const int availTop = m_anchor.top() - t.px(8);
+        int content = t.px(48);   // footer bar
+        for (int row = 0; row < m_model->rowCount(); ++row)
+            content += m_model->index(row, 0).data(HeaderRole).toBool() ? t.px(30) : t.px(40);
+        content += t.px(14);      // list padding
+        const int h = qMin(qMin(t.px(300), availTop), qMax(t.px(86), content));
+        const int top = qMax(t.px(8), m_anchor.top() - h - t.px(8));
+        m_sheet->setGeometry(x, top, w, h);
+        return;
+    }
     const int w = qMin(t.px(660), width() - t.px(48));
     const int top = qMax(t.px(64), height() / 9);
     const int h = qMin(t.px(500), height() - top - t.px(32));
@@ -423,9 +491,10 @@ void CommandPalette::resizeEvent(QResizeEvent *event) {
 void CommandPalette::mousePressEvent(QMouseEvent *event) {
     // Click on the dimmed area closes.
     if (!m_sheet->geometry().contains(event->pos())) {
+        const bool wasComposer = m_composerMode;
         const QString q = m_filter->text().trimmed();
         closeOverlay();
-        if (q.startsWith('/')) emit cancelled(q);
+        if (!wasComposer && q.startsWith('/')) emit cancelled(q);
     } else QWidget::mousePressEvent(event);
 }
 
@@ -447,8 +516,9 @@ bool CommandPalette::eventFilter(QObject *obj, QEvent *event) {
         auto *key = static_cast<QKeyEvent *>(event);
         switch (key->key()) {
             case Qt::Key_Escape: {
+                const bool wasComposer = m_composerMode;
                 const QString q = m_filter->text().trimmed();
-                if (q.startsWith('/')) {
+                if (!wasComposer && q.startsWith('/')) {
                     closeOverlay();
                     emit cancelled(q);
                     return true;

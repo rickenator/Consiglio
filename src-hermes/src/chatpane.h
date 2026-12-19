@@ -190,6 +190,14 @@ public:
     void focusComposer();
     QString composerText() const;
     void setComposerText(const QString &text);
+    // Composer rectangle mapped into an ancestor widget (for anchoring the
+    // slash-command suggestion menu just above the composer).
+    QRect composerGeometryIn(const QWidget *ancestor) const;
+    // While the slash-command suggestion menu is open, the composer keeps
+    // keyboard focus: Up/Down move the menu selection, Enter runs it, Esc
+    // closes the menu (the typed text stays in the composer unchanged).
+    void setCommandMenuActive(bool active);
+    bool commandMenuActive() const { return m_commandMenuActive; }
     bool hasConversation() const;
     int blockCount() const;
     QList<ChatBlock *> blocks() const;
@@ -219,9 +227,15 @@ public:
 
 signals:
     void promptSubmitted(const QString &text);
+    // Emitted whenever the composer text changes (drives the slash-command
+    // suggestion menu without taking focus away from the composer).
+    void composerTextChanged(const QString &text);
     // Emitted when the user types "/" as the FIRST character of an empty
-    // composer — opens the command palette.
+    // composer (kept for listeners; the slash itself is inserted as text).
     void slashCommandRequested();
+    void commandMenuNavigate(int delta);
+    void commandMenuTrigger();
+    void commandMenuDismissed();
     // Reserved for an explicit file-system picker trigger: carries the cursor
     // column and whether the path is relative to cwd ("./"). MainWindow wires
     // this to the remote-aware FilePicker; no composer gesture emits it yet
@@ -332,6 +346,7 @@ private:
 
     QFrame *m_composerCard = nullptr;
     QPlainTextEdit *m_input = nullptr;
+    bool m_commandMenuActive = false;
     ui::ElidedLabel *m_inputPlaceholder = nullptr;   // drawn ourselves: reliable across styles/platforms
     void updatePlaceholder();
 
