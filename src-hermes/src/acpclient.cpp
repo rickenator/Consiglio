@@ -25,9 +25,47 @@ QString textOfContentBlocks(const QJsonArray &blocks) {
         const auto co = c.toObject();
         if (co.value("type").toString() == QLatin1String("content")) {
             text += co.value("content").toObject().value("text").toString();
+        } else if (co.value("type").toString() == QLatin1String("text")) {
+            text += co.value("text").toString();
         }
     }
     return text;
+}
+
+// One ACP ContentBlock (or nested {"type":"content","content":{...}} block)
+// reduced to image payloads. Hermes uses {"type":"image","data":<base64>,
+// "mimeType":...} for image blocks in agent messages and tool results.
+struct AcpImageBlock {
+    QByteArray data;   // decoded raw image bytes
+    QString mimeType;
+};
+
+void appendImageBlocks(const QJsonObject &block, QList<AcpImageBlock> &out) {
+    const QString type = block.value("type").toString();
+    if (type == QLatin1String("content")) {
+        appendImageBlocks(block.value("content").toObject(), out);
+        return;
+    }
+    if (type != QLatin1String("image")) return;
+    const QString b64 = block.value("data").toString();
+    if (b64.isEmpty()) return;
+    const QByteArray bytes = QByteArray::fromBase64(b64.toLatin1());
+    if (bytes.isEmpty()) return;
+    QString mime = block.value("mimeType").toString();
+    if (mime.isEmpty()) mime = block.value("mime_type").toString();
+    out.append(AcpImageBlock{bytes, mime});
+}
+
+QList<AcpImageBlock> imageBlocksOfContent(const QJsonObject &content) {
+    QList<AcpImageBlock> out;
+    appendImageBlocks(content, out);
+    return out;
+}
+
+QList<AcpImageBlock> imageBlocksOfContent(const QJsonArray &blocks) {
+    QList<AcpImageBlock> out;
+    for (const auto &c : blocks) appendImageBlocks(c.toObject(), out);
+    return out;
 }
 
 qint64 toInt64(const QJsonValue &v) {
@@ -1392,9 +1430,14 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
     // streaming the main turn's text to the conversation.
     const bool quiet = m_quietReqId >= 0;
     if (kind == "agent_message_chunk") {
-        const QString text = update.value("content").toObject().value("text").toString();
+        const QJsonObject content = update.value("content").toObject();
+        const QString text = content.value("text").toString();
         if (quiet) m_quietOutput += text;
-        if (!quiet || m_promptReqId >= 0) emit messageChunk(text);
+        if (!text.isEmpty() && (!quiet || m_promptReqId >= 0)) emit messageChunk(text);
+        if (!quiet) {
+            for (const AcpImageBlock &img : imageBlocksOfContent(content))
+                emit messageImage(img.data, img.mimeType);
+        }
     } else if (kind == "agent_thought_chunk") {
         if (!quiet) emit thoughtChunk(update.value("content").toObject().value("text").toString());
     } else if (kind == "user_message_chunk") {
@@ -1421,10 +1464,13 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
         const QString toolKind = update.value("kind").toString();
         const QString status = update.value("status").toString();
         const QString text = textOfContentBlocks(update.value("content").toArray());
+        const QList<AcpImageBlock> images = imageBlocksOfContent(update.value("content").toArray());
         if (kind == "tool_call") {
             emit toolCallStarted(toolId, title, toolKind);
+            for (const AcpImageBlock &img : images) emit toolCallImage(toolId, img.data, img.mimeType);
         } else {
             emit toolCallUpdated(toolId, status, text);
+            for (const AcpImageBlock &img : images) emit toolCallImage(toolId, img.data, img.mimeType);
         }
     } else if (kind == "available_commands_update" || update.contains("availableCommands")) {
         // Hermes re-sends the full set.

@@ -1183,6 +1183,7 @@ void MainWindow::loadTabState(Tab *tab) {
     m_turnErrorText = tab->errorMessage;
     m_cwd = tab->cwd.isEmpty() ? QSettings().value(QStringLiteral("session/workspace")).toString() : tab->cwd;
     if (!m_cwd.isEmpty() && !QDir(m_cwd).exists()) m_cwd.clear();
+    if (m_chat) m_chat->setMediaBaseDir(m_cwd);
     m_sessionTitle = tab->title;
     m_lastCommand = tab->lastCommand;
     m_pendingPrompt = tab->pendingPrompt;
@@ -1215,6 +1216,7 @@ std::shared_ptr<MainWindow::Tab> MainWindow::createTab(const QString &dir) {
     tab->conn = Conn::Connecting;
     tab->chat = new ChatPane(m_stack->parentWidget());
     tab->chat->applyFontSizes(m_fonts.chatPx(), m_fonts.thinkingPx(), m_fonts.toolPx());
+    tab->chat->setMediaBaseDir(dir.isEmpty() ? QDir::currentPath() : dir);
     m_stack->addWidget(tab->chat);
     tab->client = new AcpClient(this);
     tab->client->setAutoRestart(QSettings().value(QStringLiteral("hermes/autoRestart"), true).toBool());
@@ -1753,6 +1755,16 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         }
         if (active()) onMessageChunk(text);
         else onTabMessageChunk(tab, text);
+    });
+    connect(c, &AcpClient::messageImage, this, [this, tab, alive](const QByteArray &data, const QString &mime) {
+        if (!alive() || !tab->chat) return;
+        if (tab->chat->isRestoringReplay()) tab->chat->appendRestoreReplayAgentImage(data, mime);
+        else tab->chat->appendAgentImage(data, mime);
+    });
+    connect(c, &AcpClient::toolCallImage, this, [this, tab, alive](const QString &id, const QByteArray &data, const QString &mime) {
+        if (!alive() || !tab->chat) return;
+        if (tab->chat->isRestoringReplay()) tab->chat->appendRestoreReplayToolImage(id, data, mime);
+        else tab->chat->appendToolImage(id, data, mime);
     });
     connect(c, &AcpClient::thoughtChunk, this, [this, tab, alive, active](const QString &text) {
         if (!alive()) return;
@@ -5359,6 +5371,7 @@ WorkspacePicker *MainWindow::createWorkspacePicker(QWidget *parent) {
 void MainWindow::applyWorkspace(const QString &dir, const HostProfile &host) {
     if (dir.trimmed().isEmpty()) return;
     m_cwd = QDir::cleanPath(dir);
+    if (m_chat) m_chat->setMediaBaseDir(m_cwd);
     if (m_rail) {
         m_rail->setWorkspace(m_cwd);
         m_rail->setHost(host.displayName(), !host.isLocal());

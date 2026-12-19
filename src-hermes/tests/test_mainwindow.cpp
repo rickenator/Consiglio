@@ -2177,6 +2177,28 @@ private slots:
         })(), 10000);
     }
 
+    // #199: ACP image content blocks from agent messages and tool results are
+    // rendered inline in the transcript.
+    void acpImageContentBlocksRenderInline() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        emit w->chat()->promptSubmitted(QStringLiteral("showimage"));
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (ChatBlock *b : w->chat()->blocks())
+                if (b->kind() == ChatBlock::Agent && b->mediaCount() >= 1) return true;
+            return false;
+        })(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 10000);
+
+        emit w->chat()->promptSubmitted(QStringLiteral("toolimage"));
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (ChatBlock *b : w->chat()->blocks())
+                if (b->kind() == ChatBlock::Tool && b->mediaCount() >= 1) return true;
+            return false;
+        })(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 10000);
+    }
+
     // #111: a failed turn marks the tab's status dot and status bar as an error.
     void failedTurnMarksActiveTabError() {
         writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
