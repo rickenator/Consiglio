@@ -120,9 +120,15 @@ QString resolveLocalPath(const QString &ref, const QString &baseDir) {
         if (!url.isValid() || !url.isLocalFile()) return QString();
         s = url.toLocalFile();
     } else {
-        const QUrl url(s);
-        if (url.isValid() && !url.scheme().isEmpty() && url.scheme().compare(QLatin1String("file"), Qt::CaseInsensitive) != 0)
-            return QString(); // http/https and other remote schemes are not fetched here
+        // A Windows drive path ("C:/..." or "C:\...") looks like a URL scheme
+        // to QUrl ("c"); it is still a local path, not a remote resource.
+        const bool drivePath = s.size() >= 3 && s.at(0).isLetter() && s.at(1) == QLatin1Char(':')
+                               && (s.at(2) == QLatin1Char('/') || s.at(2) == QLatin1Char('\\'));
+        if (!drivePath) {
+            const QUrl url(s);
+            if (url.isValid() && !url.scheme().isEmpty())
+                return QString(); // http/https and other remote schemes are not fetched here
+        }
     }
     if (s.startsWith(QLatin1String("~/"))) s = QDir::homePath() + s.mid(1);
     QString abs;
@@ -131,7 +137,7 @@ QString resolveLocalPath(const QString &ref, const QString &baseDir) {
     else abs = QDir::cleanPath(QDir::current().absoluteFilePath(s));
     const QFileInfo fi(abs);
     if (!fi.exists() || !fi.isFile()) return QString();
-    return fi.absoluteFilePath();
+    return QDir::cleanPath(fi.absoluteFilePath());
 }
 
 QStringList markdownImageSources(const QString &text) {
