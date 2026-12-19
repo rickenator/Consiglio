@@ -710,18 +710,25 @@ void ProviderState::updateMismatchWarning() {
 
     // 3. The default model name is listed by another provider whose endpoint
     //    differs from model.base_url (even without a models list on the active
-    //    provider entry).
+    //    provider entry). Never warn when the active provider's own list
+    //    already contains the default: the same model id can legitimately be
+    //    listed by several providers (e.g. two entries sharing a model name),
+    //    and a config coherent with the active provider must stay warning-free.
     if (m_mismatchWarning.isEmpty() && !base.isEmpty()) {
-        for (auto it = m_providerModels.cbegin(); it != m_providerModels.cend(); ++it) {
-            if (it.key() == activeProvider) continue;
-            if (!it.value().contains(model)) continue;
-            const QString url = normUrl(m_customProviders.value(it.key()));
-            if (!url.isEmpty() && url.toLower() != base) {
-                m_mismatchWarning = tr("Hermes config mismatch: model.default “%1” belongs to provider “%2” at %3, "
-                                       "but Hermes is configured with base_url %4. New sessions may fail until "
-                                       "config.yaml agrees; this is a warning only (nothing is blocked).")
-                    .arg(model, it.key(), url, base);
-                break;
+        const bool activeListsModel = !activeProvider.isEmpty()
+            && m_providerModels.value(activeProvider).contains(model);
+        if (!activeListsModel) {
+            for (auto it = m_providerModels.cbegin(); it != m_providerModels.cend(); ++it) {
+                if (it.key() == activeProvider) continue;
+                if (!it.value().contains(model)) continue;
+                const QString url = normUrl(m_customProviders.value(it.key()));
+                if (!url.isEmpty() && url.toLower() != base) {
+                    m_mismatchWarning = tr("Hermes config mismatch: model.default “%1” belongs to provider “%2” at %3, "
+                                           "but Hermes is configured with base_url %4. New sessions may fail until "
+                                           "config.yaml agrees; this is a warning only (nothing is blocked).")
+                        .arg(model, it.key(), url, base);
+                    break;
+                }
             }
         }
     }

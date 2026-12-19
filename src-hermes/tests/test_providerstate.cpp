@@ -601,6 +601,101 @@ private slots:
         HermesConfig::setConfirmHandler({});
     }
 
+    // #196: a coherent config must not warn just because another provider
+    // entry lists the same model id at a different endpoint (e.g.
+    // godzilla-stock 8083 vs godzilla-abliterated 8084 sharing
+    // Qwen4-35B-A3B-ablate2way, or 192.168.1.249:8888 vs lefty-nothink sharing
+    // DeepSeek-V4.1-Flash-1214). Warn only when the active provider does not
+    // list the default itself.
+    void sharedModelAcrossProvidersNoFalseMismatch() {
+        write(cfgPath(),
+              "custom_providers:\n"
+              "  - name: godzilla-stock\n"
+              "    base_url: http://192.168.1.243:8083/v1\n"
+              "    model: Qwen4-35B-A3B-stock\n"
+              "    models:\n"
+              "      Qwen4-35B-A3B-stock:\n"
+              "        context_length: 8192\n"
+              "      Qwen4-35B-A3B-ablate2way:\n"
+              "        context_length: 8192\n"
+              "  - name: godzilla-abliterated\n"
+              "    base_url: http://192.168.1.243:8084/v1\n"
+              "    model: Qwen4-35B-A3B-ablate2way\n"
+              "    models:\n"
+              "      Qwen4-35B-A3B-ablate2way:\n"
+              "        context_length: 262144\n"
+              "  - name: 192.168.1.249:8888\n"
+              "    base_url: http://192.168.1.249:8888/v1\n"
+              "    model: DeepSeek-V4.1-Flash-1214\n"
+              "    models:\n"
+              "      DeepSeek-V4.1-Flash-1214:\n"
+              "        context_length: 600000\n"
+              "  - name: lefty-nothink\n"
+              "    base_url: http://lefty:8888/v1\n"
+              "    model: DeepSeek-V4.1-Flash-1214\n"
+              "    models:\n"
+              "      DeepSeek-V4.1-Flash-1214:\n"
+              "        context_length: 600000\n"
+              "model.provider: custom\n"
+              "model.base_url: http://192.168.1.243:8084/v1\n"
+              "model.default: Qwen4-35B-A3B-ablate2way\n");
+        bool globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        QVERIFY2(ProviderState::instance().globalMismatchWarning().isEmpty(),
+                 qPrintable(ProviderState::instance().globalMismatchWarning()));
+
+        // Second coherent shared-model pair: lefty-nothink lists DeepSeek.
+        write(cfgPath(),
+              "custom_providers:\n"
+              "  - name: 192.168.1.249:8888\n"
+              "    base_url: http://192.168.1.249:8888/v1\n"
+              "    model: DeepSeek-V4.1-Flash-1214\n"
+              "    models:\n"
+              "      DeepSeek-V4.1-Flash-1214:\n"
+              "        context_length: 600000\n"
+              "  - name: lefty-nothink\n"
+              "    base_url: http://lefty:8888/v1\n"
+              "    model: DeepSeek-V4.1-Flash-1214\n"
+              "    models:\n"
+              "      DeepSeek-V4.1-Flash-1214:\n"
+              "        context_length: 600000\n"
+              "model.provider: custom\n"
+              "model.base_url: http://lefty:8888/v1\n"
+              "model.default: DeepSeek-V4.1-Flash-1214\n");
+        globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        QVERIFY2(ProviderState::instance().globalMismatchWarning().isEmpty(),
+                 qPrintable(ProviderState::instance().globalMismatchWarning()));
+
+        // Genuine mismatch: active provider does not list the default, another
+        // provider does -> warning still fires.
+        write(cfgPath(),
+              "custom_providers:\n"
+              "  - name: godzilla-stock\n"
+              "    base_url: http://192.168.1.243:8083/v1\n"
+              "    model: Qwen4-35B-A3B-stock\n"
+              "    models:\n"
+              "      Qwen4-35B-A3B-ablate2way:\n"
+              "        context_length: 8192\n"
+              "  - name: godzilla-abliterated\n"
+              "    base_url: http://192.168.1.243:8084/v1\n"
+              "    model: Qwen4-35B-A3B-stock\n"
+              "    models:\n"
+              "      Qwen4-35B-A3B-stock:\n"
+              "        context_length: 8192\n"
+              "model.provider: custom\n"
+              "model.base_url: http://192.168.1.243:8084/v1\n"
+              "model.default: Qwen4-35B-A3B-ablate2way\n");
+        globalDone = false;
+        ProviderState::instance().refreshGlobal(this, [&]() { globalDone = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(globalDone, 10000);
+        const QString warning = ProviderState::instance().globalMismatchWarning();
+        QVERIFY2(warning.contains(QStringLiteral("mismatch")), qPrintable(warning));
+        QVERIFY2(warning.contains(QStringLiteral("godzilla-stock")), qPrintable(warning));
+    }
+
     // #195: Configuration Set for model.* uses the same Hermes-default
     // confirm title/scope/current-session wording as every other global path.
     void configurationSetModelDefaultConfirmShowsScopeWording() {
