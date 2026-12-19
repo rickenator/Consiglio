@@ -203,6 +203,32 @@ QList<Entry> readStore(const QString &hermesHome, QString *error) {
     return out;
 }
 
+QString sourceForId(const QString &id, const QString &hermesHome, bool *found) {
+    if (found) *found = false;
+    if (id.isEmpty()) return {};
+    const QString path = QDir(hermesHome).filePath(QStringLiteral("state.db"));
+    if (!QFileInfo::exists(path)) return {};
+    QSqlDatabase db = openReadonly(path, nullptr);
+    if (!db.isValid()) return {};
+    const QSet<QString> cols = columns(db, QStringLiteral("sessions"));
+    if (!cols.contains(QStringLiteral("id")) || !cols.contains(QStringLiteral("source"))) {
+        closeAndRemove(db);
+        return {};
+    }
+    QSqlQuery q(db);
+    q.prepare(QStringLiteral("SELECT source FROM sessions WHERE id = ?"));
+    q.addBindValue(id);
+    QString source;
+    bool hasRow = false;
+    if (q.exec() && q.next()) {
+        hasRow = true;
+        source = q.value(0).toString();
+    }
+    closeAndRemove(db);
+    if (found) *found = hasRow;
+    return source;
+}
+
 void sortNewestFirst(QList<Entry> &sessions) {
     std::sort(sessions.begin(), sessions.end(), [](const Entry &a, const Entry &b) {
         if (a.updated.isValid() != b.updated.isValid()) return a.updated.isValid();

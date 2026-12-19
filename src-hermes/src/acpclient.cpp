@@ -1199,6 +1199,7 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             m_openingNew = false;
             m_openingRestore = false;
             m_sessionReady = false;
+            m_recreatedFrom.clear();
             emit sessionFailed(message);
             return;
         case ReqKind::Prompt:
@@ -1287,6 +1288,30 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
                                   .value("sessionProvenance").toObject();
             id = prov.value("acpSessionId").toString();
         }
+        if (id.isEmpty()
+            && (kind == ReqKind::ResumeSession || kind == ReqKind::LoadSession)
+            && !m_openingSessionId.isEmpty()) {
+            // Hermes only restores sessions with source=acp. For a CLI/tui/
+            // oneshot row session/resume builds an ephemeral session, then
+            // returns neither sessionId nor provenance (no DB row to describe),
+            // so the client used to keep the dead id and the agent answered
+            // every prompt with stopReason=refusal ("The model declined to
+            // answer."). Open a fresh ACP session instead.
+            const QString requested = m_openingSessionId;
+            bool found = false;
+            const QString source = SessionCatalog::sourceForId(
+                requested, SessionCatalog::defaultHermesHome(), &found);
+            if (found && source != QLatin1String("acp")) {
+                m_recreatedFrom = requested;
+                m_openingSessionId.clear();
+                m_openingNew = true;
+                QJsonObject params;
+                params["cwd"] = m_sessionCwd;
+                params["mcpServers"] = QJsonArray();
+                sendRequest(m_nextReqId++, "session/new", params, ReqKind::NewSession);
+                break;
+            }
+        }
         if (id.isEmpty()) id = m_openingSessionId;  // session/load returns no id
         const bool restoring = m_openingRestore;
         m_sessionId = id;
@@ -1317,6 +1342,11 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         m_restoreCwd.clear();
         emit ready();
         if (restoring) emit sessionRestored(m_sessionId);
+        if (!m_recreatedFrom.isEmpty()) {
+            const QString old = m_recreatedFrom;
+            m_recreatedFrom.clear();
+            emit sessionRecreated(old);
+        }
         break;
     }
 

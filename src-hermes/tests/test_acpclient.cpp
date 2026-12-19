@@ -6,6 +6,8 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include "acpclient.h"
 
 #ifndef FAKE_ACP_SCRIPT
@@ -43,6 +45,7 @@ private slots:
     void restartGivesUpAfterMaxAttempts();
     void protocolDriftIsTolerated();
     void resumeFallsBackToLoadSession();
+    void resumeNonAcpStartsFreshSession();
     void legacyAgentWithoutCapabilities();
     void listSessionsOmitsCwdAndFollowsPages();
     void staleUpdatesAfterStopAreDropped();
@@ -189,6 +192,7 @@ void AcpClientTest::cleanup() {
     if (m_savedHermesHome.isEmpty()) qunsetenv("HERMES_HOME");
     else qputenv("HERMES_HOME", m_savedHermesHome);
     qunsetenv("FAKE_ACP_SESSIONS");
+    qunsetenv("FAKE_ACP_RESUME_NO_ID");
     delete m_dir;
     m_dir = nullptr;
 }
@@ -640,6 +644,37 @@ void AcpClientTest::resumeFallsBackToLoadSession() {
     QVERIFY(logHasMethod("session/load"));
     QVERIFY(!logHasMethod("session/resume"));
     QCOMPARE(chunks.count(), 1);  // history replayed before the response
+}
+
+void AcpClientTest::resumeNonAcpStartsFreshSession() {
+    REQUIRE_PYTHON();
+    qputenv("FAKE_ACP_RESUME_NO_ID", "1");
+    QVERIFY(writeWrapper("1.0.0", "full"));
+    {
+        const QString dbName = QStringLiteral("nonacp-db-%1").arg(quintptr(this), 0, 16);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", dbName);
+            db.setDatabaseName(m_dir->filePath("state.db"));
+            QVERIFY(db.open());
+            {
+                QSqlQuery q(db);
+                QVERIFY(q.exec("CREATE TABLE sessions (id TEXT, source TEXT)"));
+                QVERIFY(q.exec("INSERT INTO sessions (id, source) VALUES ('S-store','oneshot')"));
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(dbName);
+    }
+    AcpClient client;
+    connectFresh(client, false);
+    QSignalSpy ready(&client, &AcpClient::ready);
+    QSignalSpy recreated(&client, &AcpClient::sessionRecreated);
+    QVERIFY(client.resumeSession("S-store", m_dir->path()));
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 5000);
+    QCOMPARE(client.sessionId(), QString("S-1"));
+    QVERIFY(logHasMethod("session/new"));
+    QCOMPARE(recreated.count(), 1);
+    QCOMPARE(recreated.first().at(0).toString(), QString("S-store"));
 }
 
 void AcpClientTest::legacyAgentWithoutCapabilities() {
