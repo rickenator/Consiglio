@@ -593,6 +593,7 @@ QFrame#banner[level="info"] { background: %accentSoft; border-color: %accent; }
 QWidget#sessionRail { background: %surface; border-right: 1px solid %border; }
 QWidget#sessionRail QListWidget::item { padding: %p8px %p10px; }
 QWidget#overlayDim { background: %overlay; }
+QWidget#overlayDim[composerMode="true"] { background: transparent; }
 QListWidget#settingsNav { background: %surface; border-right: 1px solid %border; padding: %p8px; }
 QListWidget#settingsNav::item { padding: %p8px %p12px; margin: 1px 0; }
 QWidget#settingsPage { background: %window; }

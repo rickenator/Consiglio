@@ -1183,7 +1183,10 @@ void ChatPane::setupUI() {
     m_inputPlaceholder->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_inputPlaceholder->move(0, 0);
     m_inputPlaceholder->setFullText(m_placeholder);
-    connect(m_input, &QPlainTextEdit::textChanged, this, &ChatPane::updatePlaceholder);
+    connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
+        updatePlaceholder();
+        emit composerTextChanged(m_input->toPlainText());
+    });
     m_input->viewport()->installEventFilter(this);
     m_input->setAccessibleName(tr("Message"));
     m_input->setAccessibleDescription(tr("Type a message. Enter sends, Shift+Enter adds a line, / opens commands. Right-click for spelling suggestions."));
@@ -1444,6 +1447,15 @@ QString ChatPane::composerText() const { return m_input->toPlainText(); }
 void ChatPane::setComposerText(const QString &text) {
     m_input->setPlainText(text);
     m_input->moveCursor(QTextCursor::End);
+}
+
+QRect ChatPane::composerGeometryIn(const QWidget *ancestor) const {
+    if (!m_composerCard || !ancestor) return QRect();
+    return QRect(m_composerCard->mapTo(ancestor, QPoint(0, 0)), m_composerCard->size());
+}
+
+void ChatPane::setCommandMenuActive(bool active) {
+    m_commandMenuActive = active;
 }
 
 QList<ChatBlock *> ChatPane::blocks() const {
@@ -1881,6 +1893,37 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
     if (obj == m_input && event->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(event);
         const bool shift = key->modifiers() & Qt::ShiftModifier;
+        if (m_commandMenuActive) {
+            // The slash suggestion menu is open but the composer owns the
+            // keyboard: arrows move the highlight, Enter picks it, Esc closes
+            // the menu and keeps the typed text exactly as it is.
+            switch (key->key()) {
+                case Qt::Key_Escape:
+                    emit commandMenuDismissed();
+                    return true;
+                case Qt::Key_Up:
+                    emit commandMenuNavigate(-1);
+                    return true;
+                case Qt::Key_Down:
+                    emit commandMenuNavigate(1);
+                    return true;
+                case Qt::Key_PageUp:
+                    emit commandMenuNavigate(-8);
+                    return true;
+                case Qt::Key_PageDown:
+                    emit commandMenuNavigate(8);
+                    return true;
+                case Qt::Key_Return:
+                case Qt::Key_Enter:
+                    if (!shift && !(key->modifiers() & Qt::AltModifier)) {
+                        emit commandMenuTrigger();
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && !shift
             && !(key->modifiers() & Qt::AltModifier)) {
             submit();
@@ -1912,17 +1955,12 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
             return true;
         }
         if (key->key() == Qt::Key_Slash && !m_input->isReadOnly()) {
-            // The command palette opens only for a slash that starts the
-            // composer (an empty box, or the caret at position 0). A slash
-            // anywhere inside prose or a path ("create /home/rick/x.txt",
-            // "see http:/", "and/or") is plain text: let the editor insert it
-            // verbatim so the message sends intact.
-            const QTextCursor cursor = m_input->textCursor();
-            const bool atStart = cursor.position() == 0 && cursor.anchor() == 0;
-            if (m_input->toPlainText().isEmpty() || atStart) {
-                emit slashCommandRequested();
-                return true; // don't insert the "/" character; the palette does.
-            }
+            // The slash suggestion menu opens only for a slash that starts the
+            // composer (an empty box, or the caret at position 0), driven by
+            // composerTextChanged. The "/" is always inserted as normal text so
+            // the user can keep typing in the composer — a slash-led message
+            // ("/home/rick/x", "/ hello") stays their own text unless they pick
+            // a command. A slash inside prose or a path is plain text (#117).
             return false;
         }
     }

@@ -2074,7 +2074,9 @@ private slots:
         QVERIFY(w->tabStatus(0) != QStringLiteral("warn"));
     }
 
-    // #110: typing a slash command with arguments in the composer runs it.
+    // #110 + #197: typing a slash command with arguments in the composer keeps
+    // the text in the composer and runs the chosen command; Esc closes the menu
+    // and keeps the typed line.
     void typedSlashCommandWithArgsRunsFromComposer() {
         writeWrapper(QStringLiteral("FAKE_ACP_UNIQUE_SESSIONS=1 "
                                     "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
@@ -2084,12 +2086,11 @@ private slots:
         QVERIFY(input);
         input->setFocus();
         QTest::keyClick(input, Qt::Key_Slash);
+        QCOMPARE(input->toPlainText(), QStringLiteral("/"));
         QVERIFY(w->palette()->isOpen());
-        auto *search = w->palette()->findChild<QLineEdit *>(QStringLiteral("paletteSearch"));
-        QVERIFY(search);
-        QCOMPARE(search->text(), QStringLiteral("/"));
-        QTest::keyClicks(search, QStringLiteral("title Design review"));
-        QCOMPARE(search->text(), QStringLiteral("/title Design review"));
+        QVERIFY(w->palette()->composerMode());
+        QTest::keyClicks(input, QStringLiteral("title Design review"));
+        QCOMPARE(input->toPlainText(), QStringLiteral("/title Design review"));
         QVERIFY(w->palette()->visibleIds().contains(QStringLiteral("/title")));
         QVERIFY2(w->palette()->visibleIds().first().startsWith(QStringLiteral("run:/title Design review")),
                  qPrintable(w->palette()->visibleIds().join(QLatin1Char('|'))));
@@ -2111,21 +2112,69 @@ private slots:
                 QTest::qWait(30);
             }
         });
-        QTest::keyClick(search, Qt::Key_Return);
+        QTest::keyClick(input, Qt::Key_Return);
         QTRY_VERIFY_WITH_TIMEOUT(answered, 10000);
         QCOMPARE(seenPrefill, QStringLiteral("Design review"));
         QTRY_COMPARE_WITH_TIMEOUT(w->tabTitle(0), QStringLiteral("Design review"), 8000);
 
-        // Esc in a composer slash line puts the typed text back in the composer.
+        // Esc closes the suggestion menu and keeps the typed text in the
+        // composer (the menu closes without stealing the composer's text).
         input->setFocus();
         QTest::keyClick(input, Qt::Key_Slash);
         QVERIFY(w->palette()->isOpen());
-        search = w->palette()->findChild<QLineEdit *>(QStringLiteral("paletteSearch"));
-        QVERIFY(search);
-        QTest::keyClicks(search, QStringLiteral("title Another name"));
-        QTest::keyClick(search, Qt::Key_Escape);
+        QTest::keyClicks(input, QStringLiteral("title Another name"));
+        QCOMPARE(input->toPlainText(), QStringLiteral("/title Another name"));
+        QTest::keyClick(input, Qt::Key_Escape);
         QVERIFY(!w->palette()->isOpen());
         QCOMPARE(input->toPlainText(), QStringLiteral("/title Another name"));
+    }
+
+    // #197: a message that starts with "/" is still the user's own text; the
+    // composer keeps focus and typing continues there.
+    void slashLedPlainTextContinuesInComposerAndSends() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        auto *input = w->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        input->setFocus();
+        QTest::keyClick(input, Qt::Key_Slash);
+        QCOMPARE(input->toPlainText(), QStringLiteral("/"));
+        QVERIFY(w->palette()->isOpen());
+        QTest::keyClicks(input, QStringLiteral("home/rick/notes.txt is missing"));
+        QCOMPARE(input->toPlainText(), QStringLiteral("/home/rick/notes.txt is missing"));
+        QVERIFY(!w->palette()->isOpen());
+        QVERIFY(!input->isReadOnly());
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+                for (const auto &b : o.value("params").toObject().value("prompt").toArray()) {
+                    if (b.toObject().value("text").toString().contains(
+                            QStringLiteral("/home/rick/notes.txt is missing")))
+                        return true;
+                }
+            }
+            return false;
+        })(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!w->client()->isBusy(), 10000);
+
+        // "/ " (slash then space) is plain text too.
+        input->setFocus();
+        input->clear();
+        QTest::keyClick(input, Qt::Key_Slash);
+        QTest::keyClick(input, Qt::Key_Space);
+        QTest::keyClicks(input, QStringLiteral("hello there"));
+        QCOMPARE(input->toPlainText(), QStringLiteral("/ hello there"));
+        QVERIFY(!w->palette()->isOpen());
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (const auto &o : logged(QStringLiteral("session/prompt"))) {
+                for (const auto &b : o.value("params").toObject().value("prompt").toArray()) {
+                    if (b.toObject().value("text").toString() == QStringLiteral("/ hello there"))
+                        return true;
+                }
+            }
+            return false;
+        })(), 10000);
     }
 
     // #111: a failed turn marks the tab's status dot and status bar as an error.
