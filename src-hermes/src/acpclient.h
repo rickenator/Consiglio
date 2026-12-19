@@ -260,6 +260,9 @@ signals:
     void sessionForked(const QString &childId, const QString &parentId);
     void forkFailed(const QString &message);
     void messageChunk(const QString &text);   // streamed final answer
+    // Embedded image content blocks carried in agent messages or tool results.
+    void messageImage(const QByteArray &data, const QString &mimeType);
+    void toolCallImage(const QString &id, const QByteArray &data, const QString &mimeType);
     void userMessageChunk(const QString &text); // replayed/echoed user message
     void thoughtChunk(const QString &text);   // streamed reasoning
     void toolCallStarted(const QString &id, const QString &title, const QString &kind);

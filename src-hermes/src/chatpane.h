@@ -4,6 +4,7 @@
 #include <QFrame>
 #include <QHash>
 #include <QLabel>
+#include <QSet>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -15,6 +16,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include "media.h"
 
 #include <functional>
 
@@ -75,6 +78,13 @@ public:
     // Grow the thinking/agent body to fit its content (used while streaming).
     void resizeToFit();
 
+    // Inline media: existing local files referenced by the text, plus images
+    // carried over ACP. baseDir resolves relative paths against the workspace.
+    void setMediaBaseDir(const QString &dir);
+    void addMediaItem(const media::Item &item);
+    int mediaCount() const;
+    QList<MediaView *> mediaViews() const;
+
     QString plainText() const;
     // For Tool blocks: the captured output text (empty for other kinds).
     QString toolOutput() const;
@@ -112,10 +122,19 @@ private:
     void reportSelection();
     void handleLinkHover(QMouseEvent *me);
     void clearLinkHover();
+    void refreshInlineImages(bool force = false);
+    void attachMediaReferences();
+    void refreshMediaVisibility();
 
     Kind m_kind;
     int m_chatPx, m_thinkingPx, m_toolPx;
     QWidget *m_body = nullptr;        // QLabel (user/notice) or QTextEdit (others)
+    QWidget *m_mediaStrip = nullptr;
+    QVBoxLayout *m_mediaLayout = nullptr;
+    QString m_mediaBaseDir;
+    QSet<QString> m_mediaPaths;
+    QSet<QString> m_inlineMediaPaths;
+    int m_lastMediaWidth = 0;
     QFrame *m_card = nullptr;
     QLabel *m_icon = nullptr;
     QToolButton *m_toggleBtn = nullptr;
@@ -257,6 +276,13 @@ public slots:
     // replaced (the whole "./" becomes the chosen path).
     void insertPathAt(int column, const QString &path, bool replaceDot = false);
     void appendAgentChunk(const QString &text);
+    // Inline ACP image content blocks: attach to the active agent block, or to
+    // the tool card with this id. Data is raw decoded image bytes.
+    void appendAgentImage(const QByteArray &data, const QString &mimeType);
+    void appendToolImage(const QString &id, const QByteArray &data, const QString &mimeType);
+    // Resolve relative media references against this workspace directory.
+    void setMediaBaseDir(const QString &dir);
+    QString mediaBaseDir() const { return m_mediaBaseDir; }
     // Append a complete agent reply as its own visible block (e.g. the result
     // of /retry), finalized immediately.
     void appendAgentReply(const QString &text);
@@ -277,6 +303,8 @@ public slots:
     void appendRestoreReplayToolCallStarted(const QString &id, const QString &title, const QString &kind);
     void appendRestoreReplayToolCallUpdated(const QString &id, const QString &status, const QString &output);
     void appendRestoreReplayUserChunk(const QString &text);
+    void appendRestoreReplayAgentImage(const QByteArray &data, const QString &mimeType);
+    void appendRestoreReplayToolImage(const QString &id, const QByteArray &data, const QString &mimeType);
     void finishRestoreReplay();
     void cancelRestoreReplay();
     // Remove the last `count` user/assistant exchanges from the transcript
@@ -403,11 +431,14 @@ private:
         QString toolKind;
         QString toolStatus;
         QString toolOutput;
+        QList<media::Item> images;
     };
     bool m_replayActive = false;
     QString m_replayAgent;
     QString m_replayThought;
+    QList<media::Item> m_replayAgentImages;
     QList<ReplayMessage> m_replayMessages;
+    QString m_mediaBaseDir;
     void flushReplayAgent();
     void flushReplayThought();
 

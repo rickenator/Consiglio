@@ -19,6 +19,7 @@ Slash commands mimic Hermes v0.23: the registry commands are answered as plain
 prompt text without a model turn, and `/commands [page]` returns the paged
 markdown catalogue the real agent prints.
 """
+import base64
 import json
 import os
 import sys
@@ -814,6 +815,12 @@ def agent_chunk_events(reply):
              "content": {"type": "text", "text": p}} for p in parts if p]
 
 
+def fixture_image_b64():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "red.png")
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
 def handle_prompt(rid, sid, text):
     global current_prompt
     if CONFIG_FILE and not configured_model():
@@ -945,6 +952,33 @@ def handle_prompt(rid, sid, text):
         update(sid, {"sessionUpdate": "agent_message_chunk",
                      "content": {"type": "text", "text": "ok", "annotations": {"z": 1}}, "extra": 1})
         end_turn(rid, "end_turn", newResultField={"a": 1})
+        current_prompt = None
+        return
+    if text.lower() == "showimage":
+        reply = "Here is the image."
+        events = [{"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "image", "data": fixture_image_b64(),
+                               "mimeType": "image/png"}}] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower() == "toolimage":
+        reply = "Tool made an image."
+        events = [
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-img", "title": "render image",
+             "kind": "execute", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-img", "status": "completed",
+             "content": [
+                 {"type": "content", "content": {"type": "text", "text": "rendered red.png"}},
+                 {"type": "content", "content": {"type": "image", "data": fixture_image_b64(),
+                                                 "mimeType": "image/png"}},
+             ]},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        end_turn(rid)
         current_prompt = None
         return
     reply = "echo:" + text + "@" + VERSION

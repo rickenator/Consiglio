@@ -24,6 +24,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextFragment>
 #include <QTextFrame>
 #include <QTextLayout>
 #include <QTextTable>
@@ -235,6 +236,13 @@ void ChatBlock::build() {
             bodyRow->addWidget(body);
             outer->addLayout(bodyRow);
             m_body = body;
+            m_mediaStrip = new QWidget(this);
+            m_mediaStrip->setObjectName(QStringLiteral("mediaStrip"));
+            m_mediaLayout = new QVBoxLayout(m_mediaStrip);
+            m_mediaLayout->setContentsMargins(t.px(30), 0, 0, 0);
+            m_mediaLayout->setSpacing(t.px(8));
+            m_mediaStrip->setVisible(false);
+            outer->addWidget(m_mediaStrip);
             break;
         }
 
@@ -302,6 +310,13 @@ void ChatBlock::build() {
             body->setMaximumHeight(t.px(280));
             body->setVisible(false);
             cl->addWidget(body);
+            m_mediaStrip = new QWidget(m_card);
+            m_mediaStrip->setObjectName(QStringLiteral("mediaStrip"));
+            m_mediaLayout = new QVBoxLayout(m_mediaStrip);
+            m_mediaLayout->setContentsMargins(t.px(8), 0, t.px(8), t.px(6));
+            m_mediaLayout->setSpacing(t.px(8));
+            m_mediaStrip->setVisible(false);
+            cl->addWidget(m_mediaStrip);
             cardRow->addWidget(m_card);
             outer->addLayout(cardRow);
             m_body = body;
@@ -590,7 +605,10 @@ void ChatBlock::setExpanded(bool expanded) {
     if (m_kind != Thinking && m_kind != Tool) return;
     m_collapsed = !expanded;
     if (m_kind == Thinking) m_card->setVisible(expanded);
-    else m_body->setVisible(expanded);
+    else {
+        m_body->setVisible(expanded);
+        refreshMediaVisibility();
+    }
     updateToggle();
     if (expanded && m_kind == Thinking) fitBody(false);
 }
@@ -635,10 +653,12 @@ void ChatBlock::restyle() {
         if (w->property("state").isValid() || w->property("level").isValid()) repolish(w);
     }
     if (m_kind == Tool) applyToolSyntax();
+    for (MediaView *mv : mediaViews()) mv->restyle();
     if (m_finalized && (m_kind == Agent || m_kind == Thinking)) {
         static_cast<QTextEdit *>(m_body)->document()->setMarkdown(preserveLineBreaks(m_accumulated),
                                                                   QTextDocument::MarkdownDialectGitHub);
         styleMarkdown();
+        if (m_kind == Agent) refreshInlineImages(true);
         fitBody(false);
     }
 }
@@ -730,7 +750,10 @@ void ChatBlock::resizeEvent(QResizeEvent *e) {
     if (m_kind == User && m_bubble) updateBubbleWidth();
     if (m_kind == Agent || m_kind == Thinking) {
         // A width change reflows the text: re-measure (a reflow may shrink).
-        QTimer::singleShot(0, this, [this]() { fitBody(false); });
+        QTimer::singleShot(0, this, [this]() {
+            if (m_kind == Agent && m_finalized) refreshInlineImages();
+            fitBody(false);
+        });
     }
 }
 
@@ -889,6 +912,10 @@ void ChatBlock::finalize() {
         auto *body = static_cast<QTextEdit *>(m_body);
         body->document()->setMarkdown(preserveLineBreaks(m_accumulated), QTextDocument::MarkdownDialectGitHub);
         styleMarkdown();
+        if (m_kind == Agent) {
+            refreshInlineImages(true);
+            attachMediaReferences();
+        }
         // Size the body to its content. This is a one-time settle at turn end, so
         // unlike the grow-only streaming path it may shrink to the true height.
         fitBody(false);
@@ -897,6 +924,108 @@ void ChatBlock::finalize() {
     }
     // NOTE: thinking is intentionally NOT collapsed here — it persists until the
     // next round so the user can read the reasoning. The toggle still works.
+}
+
+void ChatBlock::setMediaBaseDir(const QString &dir) {
+    m_mediaBaseDir = dir;
+}
+
+void ChatBlock::addMediaItem(const media::Item &item) {
+    if (!m_mediaStrip || !m_mediaLayout || item.kind == media::Kind::None) return;
+    if (m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly).size() >= 8) return;
+    if (item.source == media::Item::File) {
+        if (m_mediaPaths.contains(item.path)) return;
+        m_mediaPaths.insert(item.path);
+    }
+    auto *view = new MediaView(item, m_mediaStrip);
+    m_mediaLayout->addWidget(view);
+    refreshMediaVisibility();
+    if (m_kind != Tool) updateGeometry();
+}
+
+int ChatBlock::mediaCount() const {
+    if (!m_mediaStrip) return 0;
+    return m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly).size();
+}
+
+QList<MediaView *> ChatBlock::mediaViews() const {
+    if (!m_mediaStrip) return {};
+    return m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly);
+}
+
+void ChatBlock::refreshMediaVisibility() {
+    if (!m_mediaStrip) return;
+    const bool has = mediaCount() > 0;
+    const bool visible = has && (m_kind != Tool || !m_collapsed);
+    m_mediaStrip->setVisible(visible);
+    if (visible) updateGeometry();
+}
+
+void ChatBlock::refreshInlineImages(bool force) {
+    if (m_kind != Agent || !m_body) return;
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    if (!body) return;
+    QTextDocument *doc = body->document();
+    struct ImgFrag { int pos; int len; QString src; };
+    QList<ImgFrag> frags;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment f = it.fragment();
+            if (!f.isValid()) continue;
+            const QTextCharFormat cf = f.charFormat();
+            if (cf.isImageFormat()) frags.append({f.position(), f.length(), cf.toImageFormat().name()});
+        }
+    }
+    const int bodyW = body->viewport()->width() > 0 ? body->viewport()->width() : theme().px(640);
+    const int availW = qMax(theme().px(120), qMin(bodyW, theme().px(720)));
+    if (!force && availW == m_lastMediaWidth) return;
+    m_lastMediaWidth = availW;
+    if (frags.isEmpty()) return;
+    const int maxH = theme().px(420);
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const ImgFrag &f : frags) {
+        QString path;
+        QImage img;
+        if (!f.src.isEmpty()) {
+            path = media::resolveLocalPath(f.src, m_mediaBaseDir);
+            if (!path.isEmpty() && media::kindForPath(path) == media::Kind::Image)
+                img = media::loadImage(path, availW, maxH);
+        }
+        if (img.isNull()) {
+            img = media::placeholderImage(qMin(availW, theme().px(260)));
+        } else if (!path.isEmpty()) {
+            m_inlineMediaPaths.insert(path);
+        }
+        const QImage scaled = (img.width() > availW || img.height() > maxH)
+            ? img.scaled(availW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation) : img;
+        doc->addResource(QTextDocument::ImageResource, QUrl(f.src), scaled);
+        if (!path.isEmpty())
+            doc->addResource(QTextDocument::ImageResource, QUrl::fromLocalFile(path), scaled);
+        QTextImageFormat fmt;
+        // Locate the fragment's image format again and resize it to the scaled tile.
+        QTextCursor fc(doc);
+        fc.setPosition(f.pos);
+        fc.setPosition(f.pos + f.len, QTextCursor::KeepAnchor);
+        if (fc.charFormat().isImageFormat()) {
+            fmt = fc.charFormat().toImageFormat();
+            fmt.setWidth(scaled.width());
+            fmt.setHeight(scaled.height());
+            fc.setCharFormat(fmt);
+        }
+    }
+    edit.endEditBlock();
+}
+
+void ChatBlock::attachMediaReferences() {
+    if (!m_mediaStrip) return;
+    const QString text = (m_kind == Tool) ? toolOutput() : m_accumulated;
+    if (text.isEmpty()) return;
+    const QList<media::Item> items = media::references(text, m_mediaBaseDir, 8);
+    for (const media::Item &item : items) {
+        if (m_kind == Agent && m_inlineMediaPaths.contains(item.path)) continue;
+        addMediaItem(item);
+    }
 }
 
 void ChatBlock::setToolInfo(const QString &title, const QString &kind) {
@@ -913,6 +1042,7 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
     auto *body = static_cast<QTextEdit *>(m_body);
     if (!output.isEmpty()) body->setPlainText(output);
     applyToolSyntax();
+    attachMediaReferences();
     const QString label = statusLabel(status);
     m_badge->setText(label);
     m_badge->setVisible(!label.isEmpty());
@@ -1968,6 +2098,7 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
 }
 
 void ChatPane::addBlock(ChatBlock *block) {
+    if (block) block->setMediaBaseDir(m_mediaBaseDir);
     // Insert before the trailing stretch.
     m_layout->insertWidget(m_layout->count() - 1, block);
     updateEmptyVisibility();
@@ -2085,10 +2216,53 @@ void ChatPane::appendAgentChunk(const QString &text) {
 void ChatPane::appendAgentReply(const QString &text) {
     closeActiveBlocks();
     auto *block = new ChatBlock(ChatBlock::Agent, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+    block->setMediaBaseDir(m_mediaBaseDir);
     block->appendText(text);
     block->finalize();
     addBlock(block);
     m_followingBottom = true;
+    scrollToBottom();
+}
+
+void ChatPane::setMediaBaseDir(const QString &dir) {
+    if (m_mediaBaseDir == dir) return;
+    m_mediaBaseDir = dir;
+    for (ChatBlock *b : blocks()) b->setMediaBaseDir(dir);
+}
+
+void ChatPane::appendAgentImage(const QByteArray &data, const QString &mimeType) {
+    if (m_replayActive) {
+        appendRestoreReplayAgentImage(data, mimeType);
+        return;
+    }
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    ChatBlock *block = activeBlock(ChatBlock::Agent);
+    if (!block) return;
+    block->addMediaItem(item);
+    scrollToBottom();
+}
+
+void ChatPane::appendToolImage(const QString &id, const QByteArray &data, const QString &mimeType) {
+    if (m_replayActive) {
+        appendRestoreReplayToolImage(id, data, mimeType);
+        return;
+    }
+    auto it = m_toolBlocks.find(id);
+    if (it == m_toolBlocks.end()) return;
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    it.value()->addMediaItem(item);
     scrollToBottom();
 }
 
@@ -2186,16 +2360,19 @@ void ChatPane::beginRestoreReplay() {
     m_replayActive = true;
     m_replayAgent.clear();
     m_replayThought.clear();
+    m_replayAgentImages.clear();
     m_replayMessages.clear();
 }
 
 void ChatPane::flushReplayAgent() {
-    if (m_replayAgent.isEmpty()) return;
+    if (m_replayAgent.isEmpty() && m_replayAgentImages.isEmpty()) return;
     ReplayMessage m;
     m.kind = ReplayMessage::Agent;
     m.text = m_replayAgent;
+    m.images = m_replayAgentImages;
     m_replayMessages.append(m);
     m_replayAgent.clear();
+    m_replayAgentImages.clear();
 }
 
 void ChatPane::flushReplayThought() {
@@ -2271,10 +2448,49 @@ void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
     }
 }
 
+void ChatPane::appendRestoreReplayAgentImage(const QByteArray &data, const QString &mimeType) {
+    if (!m_replayActive) return;
+    flushReplayThought();
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    m_replayAgentImages.append(item);
+}
+
+void ChatPane::appendRestoreReplayToolImage(const QString &id, const QByteArray &data, const QString &mimeType) {
+    if (!m_replayActive) return;
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    for (int i = m_replayMessages.size() - 1; i >= 0; --i) {
+        ReplayMessage &m = m_replayMessages[i];
+        if (m.kind != ReplayMessage::Tool || m.toolId != id) continue;
+        m.images.append(item);
+        return;
+    }
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.toolId = id;
+    m.toolStatus = QStringLiteral("completed");
+    m.images.append(item);
+    m_replayMessages.append(m);
+}
+
 void ChatPane::cancelRestoreReplay() {
     m_replayActive = false;
     m_replayAgent.clear();
     m_replayThought.clear();
+    m_replayAgentImages.clear();
     m_replayMessages.clear();
 }
 
@@ -2299,6 +2515,7 @@ void ChatPane::finishRestoreReplay() {
         for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
             if (m.kind == ReplayMessage::Tool) {
                 auto *block = new ChatBlock(ChatBlock::Tool, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+                block->setMediaBaseDir(m_mediaBaseDir);
                 block->m_toolId = m.toolId;
                 block->setToolInfo(m.text, m.toolKind);
                 // The turn is over: a tool that never reported back finished
@@ -2308,6 +2525,7 @@ void ChatPane::finishRestoreReplay() {
                     || status == QLatin1String("pending"))
                     status = QStringLiteral("completed");
                 block->setToolStatus(status, m.toolOutput);
+                for (const media::Item &img : m.images) block->addMediaItem(img);
                 addBlock(block);
                 continue;
             }
@@ -2315,8 +2533,10 @@ void ChatPane::finishRestoreReplay() {
             if (m.kind == ReplayMessage::User) kind = ChatBlock::User;
             else if (m.kind == ReplayMessage::Thinking) kind = ChatBlock::Thinking;
             auto *block = new ChatBlock(kind, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+            block->setMediaBaseDir(m_mediaBaseDir);
             block->appendText(m.text);
             if (kind != ChatBlock::User) block->finalize();
+            for (const media::Item &img : m.images) block->addMediaItem(img);
             addBlock(block);
         }
         m_replayMessages.clear();
@@ -2346,6 +2566,11 @@ void ChatPane::finishRestoreReplay() {
             continue;
         }
         appendAgentReply(m.text);
+        if (!m.images.isEmpty()) {
+            const QList<ChatBlock *> all = blocks();
+            if (!all.isEmpty())
+                for (const media::Item &img : m.images) all.last()->addMediaItem(img);
+        }
     }
     m_replayMessages.clear();
 }

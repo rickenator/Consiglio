@@ -697,6 +697,12 @@ QLabel#busyLabel { color: %textMuted; background: transparent; }
 
 /* ── Palette ───────────────────────────────────────────── */
 QFrame#paletteSheet { background: %raised; border: 1px solid %borderStrong; border-radius: %p14px; }
+QFrame#mediaCard { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaImage { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaVideo { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaFallback { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QLabel#mediaVideoTitle { color: %textMuted; background: transparent; }
+QWidget#mediaVideoSurface { background: %code; border: none; }
 QLineEdit#paletteSearch {
     background: transparent; border: none; border-bottom: 1px solid %border; border-radius: 0;
     padding: %p12px %p6px; font-size: %p15px;

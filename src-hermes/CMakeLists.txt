@@ -53,6 +53,8 @@ add_library(HermesUi STATIC
     src/theme.h
     src/syntax.cpp
     src/syntax.h
+    src/media.cpp
+    src/media.h
     src/spellcheck.cpp
     src/spellcheck.h
     src/chatpane.cpp
@@ -107,6 +109,18 @@ add_library(HermesUi STATIC
 )
 target_include_directories(HermesUi PUBLIC src)
 target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg Qt5::Network HermesAcp)
+
+# Optional inline video playback. Present in the standard Qt 5 desktop builds;
+# when absent the app still builds and shows a poster/open-externally card.
+find_package(Qt5 QUIET COMPONENTS Multimedia MultimediaWidgets)
+if(TARGET Qt5::Multimedia AND TARGET Qt5::MultimediaWidgets)
+    set(CONSIGLIO_HAS_MULTIMEDIA 1)
+    target_compile_definitions(HermesUi PUBLIC CONSIGLIO_HAS_MULTIMEDIA=1)
+    target_link_libraries(HermesUi PUBLIC Qt5::Multimedia Qt5::MultimediaWidgets)
+    message(STATUS "Inline video playback: Qt5Multimedia enabled")
+else()
+    message(STATUS "Inline video playback: Qt5Multimedia not found — video shows a fallback card")
+endif()
 
 # ─── Main application ──────────────────────────────────────────────────────
 set(APP_PLATFORM_SOURCES)
@@ -271,6 +285,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spellcheck.cpp")
     target_link_libraries(test_spellcheck PRIVATE Qt5::Test HermesUi)
     add_test(NAME SpellCheckTests COMMAND test_spellcheck)
     set_tests_properties(SpellCheckTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media.cpp")
+    add_executable(test_media tests/test_media.cpp)
+    target_link_libraries(test_media PRIVATE Qt5::Test HermesUi)
+    target_compile_definitions(test_media PRIVATE FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME MediaTests COMMAND test_media)
+    set_tests_properties(MediaTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 # Offscreen screenshot tour (not a test; run manually / in CI artifacts).

@@ -21,8 +21,10 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QImage>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPainter>
@@ -42,6 +44,8 @@ static QString g_prefix;
 static int g_n = 0;
 static QSize g_size(1280, 820);
 static QTextStream g_log(stdout);
+static QString g_mediaPng;
+static QString g_mediaMp4;
 
 static bool waitFor(const std::function<bool()> &pred, int ms) {
     QElapsedTimer t;
@@ -353,7 +357,16 @@ int main(int argc, char **argv) {
     QDir().mkpath(hermesHome.path());
     if (!real) qputenv("HERMES_HOME", hermesHome.path().toUtf8());
     QTemporaryDir fakeDir;
+    QTemporaryDir mediaDir;
     if (!real) {
+        g_mediaPng = mediaDir.filePath(QStringLiteral("red.png"));
+        QImage red(160, 96, QImage::Format_ARGB32);
+        red.fill(QColor(208, 32, 32, 255));
+        red.save(g_mediaPng);
+        g_mediaMp4 = mediaDir.filePath(QStringLiteral("clip.mp4"));
+        const QString fixtureMp4 = QFileInfo(QStringLiteral(FAKE_ACP_SCRIPT)).dir()
+                                       .filePath(QStringLiteral("data/clip.mp4"));
+        if (QFileInfo::exists(fixtureMp4)) QFile::copy(fixtureMp4, g_mediaMp4);
         const QString wrapper = fakeDir.filePath(QStringLiteral("hermes"));
         QFile f(wrapper);
         f.open(QIODevice::WriteOnly);
@@ -539,6 +552,16 @@ int main(int argc, char **argv) {
             "```diff\n@@ -1,2 +1,2 @@\n-old line\n+new line\n```\n"));
         settle(300);
         shot(&w, "syntax-highlighting");
+        // #199: inline image + video from existing local media.
+        if (!g_mediaPng.isEmpty() && !g_mediaMp4.isEmpty()) {
+            w.chat()->appendAgentReply(QStringLiteral("Here is the screenshot:\n\n![Red tile](%1)")
+                                           .arg(g_mediaPng));
+            settle(450);
+            shot(&w, "chat-inline-image");
+            w.chat()->appendAgentReply(QStringLiteral("And the clip: %1").arg(g_mediaMp4));
+            settle(450);
+            shot(&w, "chat-inline-video");
+        }
         // #169: clickable links in rendered markdown + link context menu.
         const QString linkUrl = QStringLiteral("https://hermes-agent.nousresearch.com/docs");
         w.chat()->appendAgentReply(QStringLiteral(

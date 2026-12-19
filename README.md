@@ -75,7 +75,7 @@ Hermes is powerful, but serious work rarely fits into one terminal session. Cons
 
 | Surface | Behavior |
 | --- | --- |
-| **Conversation** | Streams answers, collapsible reasoning, tool calls and their output, with Markdown, tables and code. Every message can be copied. |
+| **Conversation** | Streams answers, collapsible reasoning, tool calls and their output, with Markdown, tables and code. Existing local images render inline in message and tool output, videos get an inline player (QtMultimedia) or an open-externally card, and image content blocks over ACP are shown inline. Every message can be copied. |
 | **Sessions** | The sidebar shows the workspace folder, the current session and recent Hermes sessions (filterable). They come from Hermes's own session store. |
 | **Commands** | Every Hermes slash command appears in the **Hermes** and **Session** menus, the palette and `/` completion. Commands with fixed choices get submenus; commands that take text open a small form that shows the exact command line. |
 | **Session settings** | Model, reasoning effort, approval mode and any other option Hermes reports become toolbar pickers and appear under Settings → Session. |
