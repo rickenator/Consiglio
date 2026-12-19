@@ -32,6 +32,7 @@ REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
 HAS_HISTORY = bool(os.environ.get("FAKE_ACP_HAS_HISTORY"))
 REPLAY_FILE = os.environ.get("FAKE_ACP_REPLAY_FILE")
 CUSTOM_CHOICES = os.environ.get("FAKE_ACP_CUSTOM_CHOICES") == "1"
+DUPLICATE_MODELS = os.environ.get("FAKE_ACP_DUPLICATE_MODELS") == "1"
 MODEL_GUARD = os.environ.get("FAKE_ACP_MODEL_GUARD") == "1"
 MODEL_GUARD_ALIAS_SID = os.environ.get("FAKE_ACP_MODEL_GUARD_ALIAS_SID") == "1"
 MODEL_SET_CONFIG_UNSUPPORTED = os.environ.get("FAKE_ACP_MODEL_SET_CONFIG_UNSUPPORTED") == "1"
@@ -779,7 +780,15 @@ def config_options():
     reasoning = [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]
     if os.environ.get("FAKE_ACP_REASONING_XHIGH") == "1":
         reasoning.append(("xhigh", "Xhigh"))
-    if CUSTOM_CHOICES:
+    if DUPLICATE_MODELS:
+        model_choices = [
+            ("custom:lefty:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:lefty-nothink:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:godzilla-stock:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("custom:godzilla-abliterated:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("fast", "DeepSeek-V4.1-Flash-1214"),
+        ]
+    elif CUSTOM_CHOICES:
         model_choices = [
             ("custom:lefty:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
             ("custom:godzilla:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
@@ -994,12 +1003,19 @@ def main():
             model = configured_model()
             options = config_options()
             if CONFIG_FILE:
-                options = [o for o in options if o["id"] != "model"]
                 if model:
                     config["model"] = model
-                    options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
-                                       "type": "select", "currentValue": model,
-                                       "options": [{"value": model, "name": model}]})
+                if model and (CUSTOM_CHOICES or DUPLICATE_MODELS):
+                    # Keep the scripted multi-provider catalogue even in
+                    # config.yaml mode (coherence tests combine config writes
+                    # with custom-provider session switching).
+                    options = config_options()
+                else:
+                    options = [o for o in options if o["id"] != "model"]
+                    if model:
+                        options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
+                                           "type": "select", "currentValue": model,
+                                           "options": [{"value": model, "name": model}]})
             respond(rid, {"sessionId": sid,
                           "models": ({"availableModels": [{"modelId": model, "name": model}],
                                       "currentModelId": model} if model else None),

@@ -6,6 +6,7 @@
 
 #include "hermesconfig.h"
 #include "localprovider.h"
+#include "providerstate.h"
 
 class QButtonGroup;
 class QComboBox;
@@ -48,6 +49,9 @@ public:
     void setUrl(const QString &url);
     void selectPreset(const QString &id);
     QString selectedModel() const;
+    // The canonical identity of the current URL + model selection (provider,
+    // model, normalized endpoint, context length) used for Hermes default apply.
+    ModelRef selectedModelRef() const;
     QStringList models() const;
     QString statusText() const;
     QString currentText() const;
@@ -79,6 +83,7 @@ public slots:
     void detect();         // probe every preset
     void apply();          // write via HermesConfig
     void refreshCurrent(); // what Hermes uses now
+    void refreshHostState(); // host switched local<->remote: refresh scope + availability
     void openBackups();
     void checkCurrent();   // check the endpoint Hermes is configured to use
 
@@ -115,6 +120,8 @@ private:
     QList<LocalProvider::ProbeResult> m_foundResults;
     bool m_foundUserChosen = false;
     bool m_applyingFoundResult = false;   // avoids manual-preset reset while filling a found server
+    bool m_manualServerChoice = false;    // user typed/picked a server; scan refreshes must not overwrite it
+    bool m_manualModelChoice = false;     // user picked a model; found-server refresh must not overwrite it
     QComboBox *m_model = nullptr;
     QPushButton *m_apply = nullptr;
     QPushButton *m_backups = nullptr;
@@ -124,6 +131,8 @@ private:
     int m_busyStep = 0;
     QString m_busyActivity;
     QLabel *m_contextWarning = nullptr;
+    QLabel *m_mismatchWarning = nullptr;
+    void updateMismatchWarning();
     QMap<QString, qint64> m_contexts;
     void updateContextWarning();
     QLabel *m_current = nullptr;
@@ -144,6 +153,7 @@ private:
     bool m_hermesReady = true;
     bool m_currentLoaded = false;
     bool m_autoDetected = false;
+    void applyHostState();
 };
 
 class LocalProviderDialog : public QDialog {

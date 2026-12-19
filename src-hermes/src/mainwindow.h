@@ -324,6 +324,10 @@ private:
     bool handleCommandAppLink(const CommandPlan &plan);
     void seedCommandHost(class CommandHostDialog *dialog);
     void applyCommandHost(class CommandHostDialog *dialog, const CommandApplyRequest &request);
+    // /model with “Make this the Hermes default for new sessions” ticked:
+    // persist through ProviderState::applyHermesDefault (confirm + backup +
+    // ConfigHistory + global propagation), not a Hermes slash command.
+    bool beginModelGlobalPersist(class CommandHostDialog *dialog, const QString &value);
     bool exportConversation(const QString &format, const QString &filename, bool redact,
                             QString *path, QString *error) const;
     void finishCommandHostQuiet(const QString &command, const QString &output, bool ok);
@@ -425,6 +429,7 @@ private:
     void setNoProvider(bool none);
     void providerApplied(const QString &model, const QString &baseUrl);
     void configRestored();
+    void onGlobalDefaultApplied(const QString &source);
     void openCloudProviderSetup();
     qint64 m_streamedChars = 0; // chars of answer text streamed this turn (for est. tok/s)
     QString m_cwd;
@@ -447,6 +452,8 @@ private:
     QString m_pendingConfigId;
     QString m_activeHostId;          // last host seen by connectToHermes (switch detection)
     QString m_pendingPersistLine;
+    bool m_pendingPersistAsHermesDefault = false;
+    QString m_pendingPersistValue;
     QStringList m_pendingQuietLines;
     QSet<int> m_commandUiQuietTokens;
     QSet<int> m_discoveryQuietTokens;
@@ -455,7 +462,7 @@ private:
     // A quiet apply saved before the new session was ready (e.g. /approvals
     // from a not-yet-started session); sent once session/new answers.
     bool m_waitingSessionForCommand = false;
-    enum class CommandUiWait { None, Seed, Apply, Persist } m_commandUiWait = CommandUiWait::None;
+    enum class CommandUiWait { None, Seed, Apply, Persist, ModelGlobal } m_commandUiWait = CommandUiWait::None;
 
     int m_restoreDropped = 0;
     bool m_restoreDone = false;

@@ -248,6 +248,72 @@ needs a configured model provider.
   effort, approval policy, plus anything a future Hermes adds) become toolbar pickers.
   They are also listed under Settings → Session. When the window is narrow, the
   secondary pickers step out of the toolbar first.
+- **Provider selection: Session vs Hermes default.** Every surface labels its scope:
+  - **Session** — the front toolbar model picker and the `/model` dialog default
+    change only the active tab's ACP session model (next turn). The surfaces use
+    explicit scope labels: **Model for this session (this tab)** vs **Hermes default
+    for new sessions**. The picker's accessible name/tooltip says `Model for this
+    session (this tab): …` and includes `this session only · Hermes default: …`;
+    plain selection never rewrites `config.yaml` or creates a Config Versions
+    commit. Each tab keeps its own session model; switching tabs updates the picker
+    and status bar without background tabs overwriting the active tab. The toolbar
+    dropdown has a separate **Set as Hermes default for new sessions…** action that
+    opens the same confirmation/backup path as other global writes. In `/model`,
+    tick **Make this the Hermes default for new sessions (updates config.yaml)** to
+    persist through Consiglio's confirm + config backup + Config Versions path (the
+    dialog switches this tab's session model and applies the global default; it no
+    longer relies on a Hermes `/model --global` slash command); leaving it unticked
+    is session-only.
+  - **Hermes default for new sessions** — `Use This Model` (Model Provider /
+    Configure Provider), Settings → Local Model → **Use with Hermes**, Settings →
+    Configuration → Set for `model.provider` / `model.base_url` / `model.default` /
+    `model.context_length`, and Config Versions restore all change the Hermes
+    default in `config.yaml`. They share one consequence: confirm (`Change Hermes
+    default model?`, with `Applies to: Hermes default for new sessions.` and
+    `Current session: stays on X / will switch to Y` matching whether Hermes is
+    busy or connected+idle), back up `config.yaml`, record the change in Config
+    Versions history, update every panel's `Hermes default for new sessions:
+    <model> at <url>` display and Recent servers live, and start a new session with
+    the new model when connected and idle. If a turn is busy, the default is saved
+    but applies to the next session; the current session keeps its model until it
+    finishes. Canceling any confirm (or a blocked backup) writes nothing and leaves
+    the previous default and active session model in place. Configure Provider and
+    Settings → Model Provider share the same panel/state and live-sync while both
+    are open; Configure Provider and Settings show the Hermes-default line in
+    Settings → Hermes Agent.
+  - **Config consistency warning** — if `config.yaml` has a `model.default` that
+    the configured provider/base_url does not offer — detected from a
+    `custom_providers` `models:`/`model:` list, from another provider's model list,
+    or from a `model_aliases` entry that resolves to a different endpoint — every
+    provider surface and Settings show a clear non-blocking `Hermes config
+    mismatch` warning (with `warning only (nothing is blocked)`); applying a
+    confirmed global default is still allowed.
+  - **Canonical identity** — choices are shown as `Provider · Model @ endpoint` with raw
+    `provider:model` / `custom:<name>:<model>` ids and alias resolution in the tooltip.
+    Parsing understands Hermes `custom_providers` names (including dotted or colon
+    names), `model_aliases`, grouped ACP choices and URL endpoints; equivalent
+    provider/model/endpoint entries are de-duplicated.
+  - **Discovery agrees with configuration** — Local Model / Model Provider scans list
+    live Found servers (labelled `Found by scan` with the scan scope: this computer +
+    local network), Recent/Check Current always includes Hermes's default endpoint
+    even when unreachable (badged `Hermes default for new sessions`), manual URL
+    Check works, and selecting any found/current server fills a canonical ModelRef
+    whose Apply uses the same confirm/backup/history path. A manual server URL or
+    model choice is preserved when a scan refreshes or finishes; picking a found
+    server explicitly still switches to it.
+  - **Remote Hermes host** — when Hermes runs on another host, the local config-writing
+    provider panels say the provider and configuration live on that host, disable local
+    writes, and do not touch this machine's `config.yaml`; the ACP session picker still
+    works against the remote model inventory. Switching hosts refreshes scope/state and
+    switching back restores the local behavior.
+  - **Failures are explicit** — unreachable/401/no-models/invalid URL/below-64K
+    context/permission denied or cancelled/blocked backup roll the optimistic UI back,
+    keep the previous model/default active, and show one clear message; disabled
+    actions explain why (including tooltips). Warnings for a model below Hermes's
+    64,000-token minimum are consistent across panels, and applying one is refused
+    without writing.
+  - API keys and other secrets stay in Hermes's own environment; they are never
+    displayed, written by these panels, or included in Config Versions history.
 - **Setup and configuration** are under Settings → Hermes Agent and Settings →
   Configuration:
   - executable resolution;
@@ -260,13 +326,32 @@ needs a configured model provider.
     keeps a short list of recent servers plus Hermes's currently configured endpoint so
     it stays selectable even when the scan can't reach it. After Detect, every found
     server is listed in the **Found servers** selector (URL + model count; servers that
-    answered with no models loaded say so). Picking one fills the URL, MODEL dropdown,
+    answered with no models loaded say so; `Found by scan` labels state the scan scope).
+    Picking one fills the URL, MODEL dropdown,
     context lengths/warning and enables **Use This Model** for that server's models;
     the default prefers Hermes's current endpoint when found, otherwise the first
-    server that listed models, and detected servers also join Recent servers;
+    server that listed models, and detected servers also join Recent servers. The page
+    is the **Hermes default for new sessions** surface: its current line reads
+    `Hermes default for new sessions: <model> at <url>`, and Use This Model confirms,
+    backs up and records the write in Config Versions before propagating the new default
+    everywhere; a config mismatch warning is shown when `model.default` and the
+    configured provider/base_url disagree;
+  - Local Model: **Use with Hermes** sets the Hermes default (`model.provider`,
+    `model.base_url`, `model.default`, `model.context_length`) through the same
+    confirm/backup/history/propagation path and shows the live Hermes-default line;
+  - Config Versions: Refresh, Snapshot, Open Folder and Restore… are immediate actions
+    (Restore asks first, names the commit/date/files, defaults to Cancel and snapshots
+    the current state so it can be undone); the action row stays visible/clickable at
+    compact sizes and high zoom. Restoring a version restores Hermes's config and
+    therefore the Hermes default for new sessions (with the same propagation), not just
+    the open tab's session model;
+  - Settings uses a staged draft with a **sticky Save/Cancel footer** and scrollable
+    pages: the dialog fits 720x480 and 640x480 screens (and high zoom) without clipping
+    the footer or overlapping content;
   - updates;
-  - `hermes config show` rendered as sections, and `hermes config set`.
-  API keys are never displayed.
+  - `hermes config show` rendered as sections, and `hermes config set` (changing a
+    `model.*` key updates the Hermes default for new sessions everywhere).
+  API keys are never displayed and never enter Config Versions.
 - Light, dark and system themes, Ctrl+= / Ctrl+- zoom, and a shortcut on every common
   action. Every control has a tooltip and an accessible name.
 

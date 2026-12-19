@@ -99,7 +99,8 @@ struct CommandApplyRequest {
     QString configId;
     QString value;
     QString quietLine;
-    QString persistLine;          // optional follow-up (e.g. /model id --global)
+    QString persistLine;          // optional follow-up quiet line for non-model global commands
+    bool persistAsHermesDefault = false;  // /model: also set the Hermes default for new sessions
     QStringList quietLines;       // when applying more than one quiet command (e.g. queue sync)
     bool keepOpen = false;        // live panels: apply, then refresh instead of closing
     bool reseedAfter = true;      // when keepOpen, ask Hermes for a fresh list

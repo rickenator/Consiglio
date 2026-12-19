@@ -4,6 +4,7 @@
 #include "chatpane.h"
 #include "localproviderpanel.h"
 #include "localprovider.h"
+#include "providerstate.h"
 #include "hermesconfig.h"
 #include "hermescli.h"
 #include "hermessetup.h"
@@ -4685,6 +4686,431 @@ private slots:
         QVERIFY(!ConfigHistory::repoDir().startsWith(QDir(QDir::homePath()).filePath(QStringLiteral(".hermes"))));
         QCOMPARE(QSettings().value(QStringLiteral("appearance/theme")).toString(), QStringLiteral("dark"));
         QCOMPARE(ConfigHistory::instance().history().size(), baseCount + 1);
+    }
+
+    // Coherence: the front picker is session-only by default, carries an
+    // explicit Session scope label, and its power action sets the Hermes
+    // default through the same confirm/backup/propagation path.
+    void frontPickerSessionOnlyAndSetAsHermesDefault() {
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString hh = m_dir.filePath(QStringLiteral("hh-provider-coherence"));
+        QDir().mkpath(hh);
+        struct Restore {
+            MainWindowTest *t;
+            QByteArray home, bin;
+            ~Restore() {
+                if (home.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", home);
+                if (bin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", bin);
+                HermesConfig::setConfirmHandler({});
+                ProviderState::instance().resetForTest();
+                t->writeWrapper();
+            }
+        } restore{this, savedHome, savedBin};
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1 FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        const QString cfg = hh + QStringLiteral("/config.yaml");
+        {
+            QFile f(cfg);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("model.provider: custom\nmodel.default: fake/model\n"
+                    "model.base_url: http://127.0.0.1:9/v1\n");
+        }
+
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QComboBox *combo = w->configCombo(QStringLiteral("model"));
+        QVERIFY2(combo->accessibleName().startsWith(QStringLiteral("Model for this session (this tab):")),
+                 qPrintable(combo->accessibleName()));
+        QVERIFY2(combo->toolTip().contains(QStringLiteral("this session only")), qPrintable(combo->toolTip()));
+        QVERIFY2(combo->toolTip().contains(QStringLiteral("Hermes default:")), qPrintable(combo->toolTip()));
+        QVERIFY(combo->toolTip().contains(QStringLiteral("Scope: Model for this session (this tab)")));
+        QVERIFY(combo->toolTip().contains(QStringLiteral("config.yaml")));
+        int special = -1;
+        for (int i = 0; i < combo->count(); ++i)
+            if (combo->itemData(i).toString() == QLatin1String("__consiglio_set_as_hermes_default__")) special = i;
+        QVERIFY(special >= 0);
+        QVERIFY(combo->itemText(special).contains(QStringLiteral("Set as Hermes default for new sessions")));
+        const int lefty = combo->findData(QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+        QVERIFY(lefty >= 0);
+
+        // Plain selection changes only this tab's ACP session model; config.yaml
+        // is not rewritten.
+        const QByteArray cfgBefore = [&]() { QFile f(cfg); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); }();
+        combo->setCurrentIndex(lefty);
+        emit combo->activated(lefty);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"), 5000);
+        {
+            QFile f(cfg);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll(), cfgBefore);
+        }
+        QVERIFY(ProviderState::instance().sessionModel(w->client()).label().contains(
+            QStringLiteral("lefty · DeepSeek-V4.1-Flash-1214")));
+
+        // The explicit action opens the same Hermes-default confirm/backup path
+        // and propagates the new default (a new session starts when idle).
+        // Give the current session some metrics first; the automatic new session
+        // must clear them instead of carrying them into the fresh conversation.
+        auto *ctxLabel = w->findChild<QLabel *>(QStringLiteral("statusContext"));
+        auto *timerLabel = w->findChild<QLabel *>(QStringLiteral("statusTimer"));
+        auto *tokensLabel = w->findChild<QLabel *>(QStringLiteral("statusTokens"));
+        QVERIFY(ctxLabel && timerLabel && tokensLabel);
+        QMetaObject::invokeMethod(w->client(), "contextUsage", Qt::DirectConnection,
+                                  Q_ARG(int, 5000), Q_ARG(int, 10000));
+        QMetaObject::invokeMethod(w->client(), "turnCompleted", Qt::DirectConnection,
+                                  Q_ARG(QString, QStringLiteral("end_turn")),
+                                  Q_ARG(qint64, 100), Q_ARG(qint64, 50));
+        QTRY_VERIFY_WITH_TIMEOUT(ctxLabel->isVisible() && ctxLabel->text().contains(QStringLiteral("Context")), 5000);
+        QVERIFY(!tokensLabel->text().isEmpty());
+        timerLabel->setText(QStringLiteral("0:14"));
+        combo = w->configCombo(QStringLiteral("model"));
+        const int specialNow = combo->findData(QStringLiteral("__consiglio_set_as_hermes_default__"));
+        QVERIFY(specialNow >= 0);
+        QList<HermesConfig::Change> shown;
+        HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c, const QString &) {
+            shown = c;
+            return true;
+        });
+        QSignalSpy applied(&ProviderState::instance(), &ProviderState::globalDefaultApplied);
+        combo->setCurrentIndex(specialNow);
+        emit combo->activated(specialNow);
+        QTRY_VERIFY_WITH_TIMEOUT(applied.count() >= 1, 15000);
+        HermesConfig::setConfirmHandler({});
+        QCOMPARE(applied.first().at(0).toString(), QStringLiteral("session-picker"));
+        bool sawDefault = false;
+        for (const auto &ch : shown) {
+            if (ch.key == QLatin1String("model.default")
+                && ch.newValue == QLatin1String("DeepSeek-V4.1-Flash-1214")) sawDefault = true;
+        }
+        QVERIFY2(sawDefault, "Hermes-default confirm did not show model.default");
+        QFile out(cfg);
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        const QByteArray cfgAfter = out.readAll();
+        QVERIFY(cfgAfter.contains("model.provider: custom"));
+        QVERIFY(cfgAfter.contains("model.default: DeepSeek-V4.1-Flash-1214"));
+        QVERIFY(!HermesConfig::backups().isEmpty());
+        // Automatic new session started by the global apply: status metrics
+        // reset (no stale Context %, duration or token counts from the old chat).
+        QTRY_VERIFY_WITH_TIMEOUT(w->client()->isReady(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(ctxLabel->isHidden(), 5000);
+        QVERIFY(ctxLabel->text().isEmpty());
+        QCOMPARE(timerLabel->text(), QStringLiteral("0:00"));
+        QTRY_VERIFY_WITH_TIMEOUT(tokensLabel->text().isEmpty(), 5000);
+    }
+
+    // Coherence: each tab keeps its own session model; switching the active tab
+    // updates the picker/label and background changes never overwrite it.
+    void providerTabsKeepIndependentSessionModels() {
+        writeWrapper(QStringLiteral("FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QVERIFY(w->newTab());
+        QCOMPARE(w->tabCount(), 2);
+        QVERIFY(waitTabReady(w.data(), 1));
+        QVERIFY(waitTabReady(w.data(), 0));
+
+        w->activateTab(0);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QComboBox *c0 = w->configCombo(QStringLiteral("model"));
+        const int lefty = c0->findData(QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+        QVERIFY(lefty >= 0);
+        c0->setCurrentIndex(lefty);
+        emit c0->activated(lefty);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(ProviderState::instance().sessionModel(w->tabClient(0)).providerName,
+                                  QStringLiteral("lefty"), 5000);
+
+        w->activateTab(1);
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 5000);
+        QComboBox *c1 = w->configCombo(QStringLiteral("model"));
+        const int godzilla = c1->findData(QStringLiteral("custom:godzilla:Qwen4-35B-A3B-ablate2way"));
+        QVERIFY(godzilla >= 0);
+        c1->setCurrentIndex(godzilla);
+        emit c1->activated(godzilla);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("custom:godzilla:Qwen4-35B-A3B-ablate2way"), 5000);
+        QCOMPARE(ProviderState::instance().sessionModel(w->tabClient(0)).providerName, QStringLiteral("lefty"));
+        QCOMPARE(ProviderState::instance().sessionModel(w->tabClient(1)).providerName, QStringLiteral("godzilla"));
+
+        // Background tab changes do not overwrite the active tab's picker.
+        const QString activeBefore = w->configCombo(QStringLiteral("model"))->currentData().toString();
+        const ModelRef target = ProviderState::instance().parseChoice(QStringLiteral("fake/large"),
+                                                                      QStringLiteral("Fake Large"));
+        QString error;
+        QVERIFY2(ProviderState::instance().switchSessionModel(w->tabClient(0), target, &error), qPrintable(error));
+        QTest::qWait(250);
+        QCOMPARE(w->configCombo(QStringLiteral("model"))->currentData().toString(), activeBefore);
+        QCOMPARE(ProviderState::instance().sessionModel(w->tabClient(1)).providerName, QStringLiteral("godzilla"));
+
+        w->activateTab(0);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("fake/large"), 5000);
+        w->activateTab(1);
+        QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                  QStringLiteral("custom:godzilla:Qwen4-35B-A3B-ablate2way"), 5000);
+    }
+
+    // #190: /model's "Make this the Hermes default for new sessions" checkbox
+    // persists through Consiglio's confirm/backup/ConfigHistory path (not a
+    // Hermes slash command), and unchecked stays session-only.
+    void modelDialogPersistDefaultUpdatesConfigAndNewSession() {
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString hh = m_dir.filePath(QStringLiteral("hh-model-global"));
+        QDir(hh).removeRecursively();
+        QDir().mkpath(hh);
+        struct Restore {
+            MainWindowTest *t;
+            QByteArray home, bin;
+            ~Restore() {
+                if (home.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", home);
+                if (bin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", bin);
+                HermesConfig::setConfirmHandler({});
+                ProviderState::instance().resetForTest();
+                t->writeWrapper();
+            }
+        } restore{this, savedHome, savedBin};
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1 FAKE_ACP_CUSTOM_CHOICES=1 FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        const QString cfg = hh + QStringLiteral("/config.yaml");
+        {
+            QFile f(cfg);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("model.provider: custom\n"
+                    "model.default: fake/model\n"
+                    "model.base_url: http://127.0.0.1:9/v1\n"
+                    "custom_providers:\n"
+                    "  godzilla:\n"
+                    "    base_url: http://127.0.0.1:9/v1\n"
+                    "  lefty:\n"
+                    "    base_url: http://192.168.1.249:8888/v1\n");
+        }
+        ConfigHistory::instance().ensureInitialized();
+        const int historyBefore = ConfigHistory::instance().history().size();
+        const QByteArray cfgBefore = readAllBytes(cfg);
+
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        // Unchecked: session-only, no config/backup/history writes, no confirm.
+        {
+            int confirms = 0;
+            HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &,
+                                                const QString &) { ++confirms; return true; });
+            QScopedPointer<QDialog> d(w->createCommandDialog("model"));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(host);
+            w->wireCommandDialog(host);
+            QVERIFY(host->pickerCount() >= 2);
+            host->setSelectedValue(QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+            QVERIFY(!host->persistAsDefault());
+            QVERIFY(host->saveButton()->isEnabled());
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_COMPARE_WITH_TIMEOUT(w->configCombo(QStringLiteral("model"))->currentData().toString(),
+                                      QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"), 10000);
+            QCOMPARE(confirms, 0);
+            QCOMPARE(readAllBytes(cfg), cfgBefore);
+            QCOMPARE(ConfigHistory::instance().history().size(), historyBefore);
+            QVERIFY(HermesConfig::backups().isEmpty());
+        }
+        // Checked (with the session already on that model): confirm names the
+        // three model.* keys, config.yaml updates, backup + history commit are
+        // recorded, and the next/new session inherits the new model.
+        {
+            QList<HermesConfig::Change> shown;
+            HermesConfig::setConfirmHandler([&](QWidget *, const QList<HermesConfig::Change> &c,
+                                                const QString &) { shown = c; return true; });
+            QSignalSpy applied(&ProviderState::instance(), &ProviderState::globalDefaultApplied);
+            QScopedPointer<QDialog> d(w->createCommandDialog("model"));
+            auto *host = qobject_cast<CommandHostDialog *>(d.data());
+            QVERIFY(host);
+            w->wireCommandDialog(host);
+            QTRY_VERIFY_WITH_TIMEOUT(host->pickerCount() >= 2, 5000);
+            host->setSelectedValue(QStringLiteral("custom:lefty:DeepSeek-V4.1-Flash-1214"));
+            auto *persist = host->findChild<QCheckBox *>(QStringLiteral("commandPersistDefault"));
+            QVERIFY(persist);
+            QVERIFY2(persist->text().contains(QStringLiteral("Make this the Hermes default for new sessions")),
+                     qPrintable(persist->text()));
+            persist->setChecked(true);
+            QVERIFY(host->persistAsDefault());
+            QVERIFY(host->saveButton()->isEnabled());
+            QTest::mouseClick(host->saveButton(), Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(applied.count() >= 1, 15000);
+            HermesConfig::setConfirmHandler({});
+            QCOMPARE(applied.first().at(0).toString(), QStringLiteral("model-dialog"));
+            bool sawProvider = false, sawBase = false, sawDefault = false;
+            for (const auto &ch : shown) {
+                if (ch.key == QLatin1String("model.provider") && ch.newValue == QLatin1String("custom"))
+                    sawProvider = true;
+                if (ch.key == QLatin1String("model.base_url")
+                    && ch.newValue == QLatin1String("http://192.168.1.249:8888/v1")) sawBase = true;
+                if (ch.key == QLatin1String("model.default")
+                    && ch.newValue == QLatin1String("DeepSeek-V4.1-Flash-1214")) sawDefault = true;
+            }
+            QVERIFY2(sawBase && sawDefault, "Hermes-default confirm did not show model.default/model.base_url");
+            const QByteArray cfgAfter = readAllBytes(cfg);
+            QVERIFY2(cfgAfter.contains("model.provider: custom"), cfgAfter.constData());
+            QVERIFY2(cfgAfter.contains("model.base_url: http://192.168.1.249:8888/v1"), cfgAfter.constData());
+            QVERIFY2(cfgAfter.contains("model.default: DeepSeek-V4.1-Flash-1214"), cfgAfter.constData());
+            QVERIFY(!HermesConfig::backups().isEmpty());
+            QVERIFY2(ConfigHistory::instance().history().size() >= historyBefore + 1,
+                     "Config Versions did not record the global model change");
+            QVERIFY2(ConfigHistory::instance().history().first().message.contains(QStringLiteral("model.default")),
+                     qPrintable(ConfigHistory::instance().history().first().message));
+            // No /model --global slash command was sent to Hermes.
+            bool sentGlobal = false;
+            for (const auto &o : logged(QStringLiteral("session/prompt")))
+                if (promptText(o).contains(QStringLiteral("--global"))) sentGlobal = true;
+            QVERIFY2(!sentGlobal, "the dialog must not rely on Hermes /model --global");
+            // The new session inherits the persisted default.
+            QTRY_VERIFY_WITH_TIMEOUT(ProviderState::instance().globalDefault().modelId
+                                         == QLatin1String("DeepSeek-V4.1-Flash-1214"), 10000);
+            QTRY_VERIFY2_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr
+                                          && w->configCombo(QStringLiteral("model"))->currentText().contains(
+                                              QStringLiteral("DeepSeek-V4.1-Flash-1214")),
+                                      qPrintable(w->configCombo(QStringLiteral("model"))
+                                                     ? w->configCombo(QStringLiteral("model"))->currentText()
+                                                     : QString()),
+                                      15000);
+        }
+    }
+
+    // #193: duplicate model names across custom providers + an alias resolve
+    // to unique provider/endpoint-scoped rows with scope/provider tooltips.
+    void frontPickerDisambiguatesDuplicateModelsAcrossProvidersAndAliases() {
+        const QByteArray savedHome = qgetenv("HERMES_HOME"), savedBin = qgetenv("HERMES_BIN");
+        const QString hh = m_dir.filePath(QStringLiteral("hh-duplicate-models"));
+        QDir(hh).removeRecursively();
+        QDir().mkpath(hh);
+        struct Restore {
+            MainWindowTest *t;
+            QByteArray home, bin;
+            ~Restore() {
+                if (home.isEmpty()) qunsetenv("HERMES_HOME"); else qputenv("HERMES_HOME", home);
+                if (bin.isEmpty()) qunsetenv("HERMES_BIN"); else qputenv("HERMES_BIN", bin);
+                ProviderState::instance().resetForTest();
+                t->writeWrapper();
+            }
+        } restore{this, savedHome, savedBin};
+        qputenv("HERMES_HOME", hh.toUtf8());
+        writeWrapper(QStringLiteral("FAKE_ACP_CONFIG_FILE=1 FAKE_ACP_DUPLICATE_MODELS=1 FAKE_ACP_UNIQUE_SESSIONS=1 "
+                                    "FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'"));
+        qputenv("HERMES_BIN", m_wrapper.toUtf8());
+        const QString cfg = hh + QStringLiteral("/config.yaml");
+        {
+            QFile f(cfg);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("model.provider: custom\n"
+                    "model.default: custom:godzilla-abliterated:Qwen4-35B-A3B-ablate2way\n"
+                    "model.base_url: http://192.168.1.243:8084/v1\n"
+                    "custom_providers:\n"
+                    "  lefty:\n"
+                    "    base_url: http://192.168.1.249:8888/v1\n"
+                    "  lefty-nothink:\n"
+                    "    base_url: http://192.168.1.249:8888/v1\n"
+                    "  godzilla-stock:\n"
+                    "    base_url: http://192.168.1.243:8083/v1\n"
+                    "  godzilla-abliterated:\n"
+                    "    base_url: http://192.168.1.243:8084/v1\n"
+                    "model_aliases:\n"
+                    "  fast: custom:lefty:DeepSeek-V4.1-Flash-1214\n");
+        }
+
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTRY_VERIFY_WITH_TIMEOUT(w->configCombo(QStringLiteral("model")) != nullptr, 10000);
+        QComboBox *combo = w->configCombo(QStringLiteral("model"));
+        QVERIFY(combo);
+        QVERIFY2(combo->accessibleName().startsWith(QStringLiteral("Model for this session (this tab):")),
+                 qPrintable(combo->accessibleName()));
+        QVERIFY2(combo->toolTip().contains(QStringLiteral("this session only")), qPrintable(combo->toolTip()));
+        QVERIFY2(combo->toolTip().contains(QStringLiteral("Hermes default:")), qPrintable(combo->toolTip()));
+
+        QSet<QString> seenKeys;
+        QStringList labels;
+        for (int i = 0; i < combo->count(); ++i) {
+            const QString data = combo->itemData(i).toString();
+            if (data.isEmpty() || data == QLatin1String("__consiglio_set_as_hermes_default__")) continue;
+            QVERIFY2(!seenKeys.contains(data), qPrintable(QStringLiteral("duplicate row for %1").arg(data)));
+            seenKeys.insert(data);
+            const QString label = combo->itemText(i);
+            labels << label;
+            const QString tip = combo->itemData(i, Qt::ToolTipRole).toString();
+            QVERIFY2(tip.contains(QStringLiteral("Scope: Model for this session (this tab)")), qPrintable(tip));
+            QVERIFY2(tip.contains(QStringLiteral("Endpoint:")), qPrintable(tip));
+            QVERIFY2(tip.contains(QStringLiteral("Provider:")), qPrintable(tip));
+        }
+        // Alias `fast` resolves to lefty's DeepSeek and dedupes away.
+        QCOMPARE(combo->findData(QStringLiteral("fast")), -1);
+        QCOMPARE(seenKeys.size(), 4);
+        bool sawLefty = false, sawLeftyNothink = false, sawStock = false, sawAbliterated = false;
+        for (const QString &l : labels) {
+            if (l.contains(QStringLiteral("lefty · DeepSeek-V4.1-Flash-1214"))
+                && l.contains(QStringLiteral("192.168.1.249:8888"))) sawLefty = true;
+            if (l.contains(QStringLiteral("lefty-nothink · DeepSeek-V4.1-Flash-1214"))
+                && l.contains(QStringLiteral("192.168.1.249:8888"))) sawLeftyNothink = true;
+            if (l.contains(QStringLiteral("godzilla-stock · Qwen4-35B-A3B-ablate2way"))
+                && l.contains(QStringLiteral("192.168.1.243:8083"))) sawStock = true;
+            if (l.contains(QStringLiteral("godzilla-abliterated · Qwen4-35B-A3B-ablate2way"))
+                && l.contains(QStringLiteral("192.168.1.243:8084"))) sawAbliterated = true;
+        }
+        QVERIFY2(sawLefty && sawLeftyNothink && sawStock && sawAbliterated,
+                 qPrintable(labels.join(QStringLiteral(" | "))));
+    }
+
+    // #192: Settings fits 720x480 and 640x480 screens (and high zoom) with the
+    // scrollable body and a sticky Save/Cancel footer fully inside the dialog.
+    void settingsDialogFitsSmallScreensWithStickyFooter() {
+        const double oldScale = Theme::instance().scale();
+        FontSettings fonts;
+        auto checkSize = [&](const QSize &size, double scale) {
+            Theme::instance().setScale(scale);
+            SettingsDialog dlg(nullptr, &fonts);
+            dlg.resize(size);
+            dlg.show();
+            dlg.showPage(QStringLiteral("appearance"));
+            QTest::qWait(100);
+            QCoreApplication::processEvents();
+            QVERIFY2(dlg.width() <= size.width(), qPrintable(QStringLiteral("dialog width %1 > %2")
+                                                                 .arg(dlg.width()).arg(size.width())));
+            QVERIFY2(dlg.height() <= size.height(), qPrintable(QStringLiteral("dialog height %1 > %2")
+                                                                   .arg(dlg.height()).arg(size.height())));
+            auto *footer = dlg.findChild<QWidget *>(QStringLiteral("settingsFooter"));
+            auto *save = dlg.findChild<QPushButton *>(QStringLiteral("settingsSave"));
+            auto *cancel = dlg.findChild<QPushButton *>(QStringLiteral("settingsCancel"));
+            QVERIFY(footer && save && cancel);
+            QVERIFY(footer->isVisible());
+            QVERIFY(save->isVisible());
+            QVERIFY(cancel->isVisible());
+            for (QWidget *w : {static_cast<QWidget *>(save), static_cast<QWidget *>(cancel)}) {
+                const QPoint topLeft = w->mapTo(&dlg, QPoint(0, 0));
+                const QRect r(topLeft, w->size());
+                QVERIFY2(r.left() >= 0 && r.right() < dlg.width(), "footer button clipped horizontally");
+                QVERIFY2(r.top() >= 0 && r.bottom() < dlg.height(), "footer button clipped vertically");
+            }
+            const QPoint ftl = footer->mapTo(&dlg, QPoint(0, 0));
+            QVERIFY(ftl.y() + footer->height() <= dlg.height());
+            // The body pages are scrollable and do not overlap the footer.
+            QList<QScrollArea *> scrolls = dlg.findChildren<QScrollArea *>();
+            QVERIFY(!scrolls.isEmpty());
+            for (QScrollArea *s : scrolls) {
+                if (!s->isVisible()) continue;
+                const QPoint stl = s->mapTo(&dlg, QPoint(0, 0));
+                QVERIFY2(stl.y() + s->height() <= ftl.y() + 1, "page content overlaps the sticky footer");
+            }
+            dlg.close();
+            QTest::qWait(30);
+        };
+        checkSize(QSize(720, 480), 1.0);
+        checkSize(QSize(640, 480), 1.0);
+        checkSize(QSize(720, 480), 1.5);
+        Theme::instance().setScale(oldScale);
     }
 };
 

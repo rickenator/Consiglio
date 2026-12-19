@@ -21,6 +21,7 @@
 #include "localprovider.h"
 #include "hermesremote.h"
 #include "hostmanager.h"
+#include "providerstate.h"
 #include "locations.h"
 #include "remotemount.h"
 #include "sessionmetrics.h"
@@ -331,6 +332,23 @@ void MainWindow::init(const Options &options) {
     // shown once the window is up.
     connect(&ConfigHistory::instance(), &ConfigHistory::notice, this,
             [this](const QString &text, bool warning) { showToast(text, warning ? 9000 : 6000); });
+    // One propagation path for every Hermes-default change (Use This Model,
+    // Configure Provider, Local Model, Configuration Set, Config Versions
+    // restore, /model --global): panels observe ProviderState displays and
+    // MainWindow starts a new session when connected+idle.
+    ProviderState::instance().refreshHost();
+    connect(&ProviderState::instance(), &ProviderState::globalDefaultApplied,
+            this, &MainWindow::onGlobalDefaultApplied);
+    connect(&ProviderState::instance(), &ProviderState::sessionModelChanged,
+            this, [this](const QString &key) {
+                if (m_client && ProviderState::sessionKey(m_client) == key) {
+                    updateModelLabel();
+                }
+            });
+    connect(&ProviderState::instance(), &ProviderState::hostChanged, this, [this]() {
+        updateUiState();
+        updateModelLabel();
+    });
     const QString startupNotice = ConfigHistory::instance().takeStartupNotice();
     if (!startupNotice.isEmpty()) {
         QTimer::singleShot(0, this, [this, startupNotice]() {
@@ -415,6 +433,7 @@ void MainWindow::connectToHermes() {
     // time. The lookup runs asynchronously so an unreachable host is an error
     // banner, not a frozen window.
     HostProfile host = HostManager::active();
+    ProviderState::instance().refreshHost();
     const bool firstConnect = m_activeHostId.isEmpty();
     const bool hostSwitched = !firstConnect && host.id != m_activeHostId;
 
@@ -1576,6 +1595,8 @@ void MainWindow::activateTab(int index) {
     m_pendingQuietLines.clear();
     m_pendingConfigId.clear();
     m_pendingPersistLine.clear();
+    m_pendingPersistAsHermesDefault = false;
+    m_pendingPersistValue.clear();
     m_pendingKeepOpen = false;
     if (m_forkDialog) {
         m_forkDialog.clear();
@@ -1871,6 +1892,7 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
     connect(c, &AcpClient::configOptionsChanged, this, [this, alive, active, c]() {
         if (!alive()) return;
         rememberClientConfig(c);
+        ProviderState::instance().syncSession(c, QStringLiteral("config-options"));
         if (active()) rebuildConfigCombos();
     });
     connect(c, &AcpClient::modesChanged, this, [this, alive, active, c]() {
@@ -1878,10 +1900,22 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         rememberClientConfig(c);
         if (active()) rebuildConfigCombos();
     });
-    connect(c, &AcpClient::configChangeSucceeded, this, [this, alive, active](const QString &id) {
-        if (!alive() || !active()) return;
+    connect(c, &AcpClient::configChangeSucceeded, this, [this, alive, active, c](const QString &id) {
+        if (!alive()) return;
+        ProviderState::instance().syncSession(c, QStringLiteral("config-succeeded"));
+        if (!active()) return;
         if (!m_commandUi || m_commandUiWait != CommandUiWait::Apply || m_pendingConfigId != id)
             return;
+        if (m_pendingPersistAsHermesDefault && !m_pendingPersistValue.isEmpty()) {
+            const QString v = m_pendingPersistValue;
+            m_commandUiWait = CommandUiWait::None;
+            m_pendingConfigId.clear();
+            m_pendingPersistLine.clear();
+            m_pendingPersistAsHermesDefault = false;
+            m_pendingPersistValue.clear();
+            beginModelGlobalPersist(m_commandUi, v);
+            return;
+        }
         if (!m_pendingPersistLine.isEmpty()) {
             if (const int token = m_client->runQuietCommand(m_pendingPersistLine)) {
                 m_commandUiQuietTokens.insert(token);
@@ -1892,15 +1926,21 @@ void MainWindow::wireClient(const std::shared_ptr<Tab> &tab) {
         m_commandUiWait = CommandUiWait::None;
         m_pendingConfigId.clear();
         m_pendingPersistLine.clear();
+        m_pendingPersistAsHermesDefault = false;
+        m_pendingPersistValue.clear();
         m_commandUi->endApply(true);
     });
-    connect(c, &AcpClient::configChangeFailed, this, [this, alive, active](const QString &id, const QString &message) {
-        if (!alive() || !active()) return;
+    connect(c, &AcpClient::configChangeFailed, this, [this, alive, active, c](const QString &id, const QString &message) {
+        if (!alive()) return;
+        ProviderState::instance().syncSession(c, QStringLiteral("config-failed"));
+        if (!active()) return;
         rebuildConfigCombos();
         if (m_commandUi && m_commandUiWait == CommandUiWait::Apply && m_pendingConfigId == id) {
             m_commandUiWait = CommandUiWait::None;
             m_pendingConfigId.clear();
             m_pendingPersistLine.clear();
+            m_pendingPersistAsHermesDefault = false;
+            m_pendingPersistValue.clear();
             m_commandUi->endApply(false, message);
             return;
         }
@@ -1978,6 +2018,7 @@ void MainWindow::onTabReady(const std::shared_ptr<Tab> &tab) {
         tab->noProvider = false;
     }
     applyRememberedConfig(tab);
+    ProviderState::instance().syncSession(tab->client, QStringLiteral("tab-ready"));
     checkProviderForTab(tab);
     if (!tab->pendingTitle.isEmpty()) {
         const QString title = tab->pendingTitle;
@@ -2177,6 +2218,7 @@ void MainWindow::onTabSessionRestored(const std::shared_ptr<Tab> &tab, const QSt
         && (!tab->client->configOptions().isEmpty() || !tab->client->availableModels().isEmpty()))
         tab->noProvider = false;
     applyRememberedConfig(tab);
+    ProviderState::instance().syncSession(tab->client, QStringLiteral("tab-ready"));
     checkProviderForTab(tab);
     updateTabChrome(tab.get());
     persistTabs();
@@ -2531,21 +2573,24 @@ void MainWindow::applyRememberedConfig(const std::shared_ptr<Tab> &tab) {
 
 void MainWindow::rebuildConfigCombos() {
     if (!m_toolbar) return;
+    if (m_client) ProviderState::instance().setActiveClient(m_client);
     for (QAction *a : qAsConst(m_configActions)) { m_toolbar->removeAction(a); }
     for (QComboBox *c : qAsConst(m_configCombos)) c->deleteLater();
     m_configActions.clear();
     m_configCombos.clear();
     if (!m_client->isReady()) { updateModelLabel(); return; }
 
+    static const QString kSetDefault = QStringLiteral("__consiglio_set_as_hermes_default__");
     Theme &t = theme();
     auto addCombo = [&](const QString &key, const QString &category, const QString &name, const QString &description,
                         const QList<AcpClient::ConfigChoice> &choices, const QString &current,
-                        std::function<void(const QString &)> apply) {
+                        std::function<void(QComboBox *, int)> apply) {
         if (choices.isEmpty()) return;
         auto *combo = new ui::ElidedCombo(m_toolbar);
         combo->setObjectName(QStringLiteral("toolbarCombo"));
         combo->setProperty("configId", key);
         combo->setProperty("configCategory", category);
+        combo->setProperty("sessionValue", current);
         combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
         combo->setMaximumWidth(t.px(category == QLatin1String("model") ? 360 : 200));
         if (category == QLatin1String("model")) combo->setMinimumWidth(t.px(220));
@@ -2558,8 +2603,27 @@ void MainWindow::rebuildConfigCombos() {
         const QIcon itemIcon = t.icon(iconName);
         combo->setIconSize(QSize(t.px(14), t.px(14)));
         combo->setProperty("themeIcon", iconName);
+        const bool isModel = category == QLatin1String("model");
         QString lastGroup;
+        QSet<QString> seenModelKeys;
         for (const auto &c : choices) {
+            if (isModel) {
+                ModelRef ref = ProviderState::instance().parseChoice(c.value, c.name, c.group);
+                if (!ref.valid) continue;
+                const QString identity = ref.key();
+                if (seenModelKeys.contains(identity)) continue;
+                seenModelKeys.insert(identity);
+                if (!c.group.isEmpty() && c.group != lastGroup) {
+                    if (combo->count() > 0) combo->insertSeparator(combo->count());
+                    lastGroup = c.group;
+                }
+                combo->addItem(itemIcon, ref.label(), c.value);
+                const int i = combo->count() - 1;
+                combo->setItemData(i, c.group, Qt::UserRole + 1);
+                combo->setItemData(i, QVariant::fromValue(ref), Qt::UserRole + 2);
+                combo->setItemData(i, ref.tooltip(), Qt::ToolTipRole);
+                continue;
+            }
             if (!c.group.isEmpty() && c.group != lastGroup) {
                 if (combo->count() > 0) combo->insertSeparator(combo->count());
                 lastGroup = c.group;
@@ -2571,14 +2635,46 @@ void MainWindow::rebuildConfigCombos() {
             if (!c.group.isEmpty()) itemTip = c.group + (itemTip.isEmpty() ? QString() : QStringLiteral(" — ") + itemTip);
             if (!itemTip.isEmpty()) combo->setItemData(i, itemTip, Qt::ToolTipRole);
         }
-        const int idx = combo->findData(current);
+        int idx = combo->findData(current);
         if (idx >= 0) combo->setCurrentIndex(idx);
-        else if (!current.isEmpty()) { combo->insertItem(0, itemIcon, current, current); combo->setCurrentIndex(0); }
-        // The toolbar button elides long model labels; keep the full model and
-        // provider in the tooltip and accessible name, and update it whenever
-        // the selection changes.
-        auto describeCurrent = [combo, name, description]() {
+        else if (!current.isEmpty()) {
+            combo->insertItem(0, itemIcon, isModel ? ProviderState::instance().parseChoice(current).label() : current, current);
+            if (isModel) combo->setItemData(0, QVariant::fromValue(ProviderState::instance().parseChoice(current)), Qt::UserRole + 2);
+            combo->setCurrentIndex(0);
+            idx = 0;
+        }
+        if (isModel) {
+            // A clear power action beside session-only selection. Selecting a
+            // normal item only switches this tab's ACP session model; this
+            // item opens the same Hermes-default apply confirmation.
+            if (combo->count() > 0) combo->insertSeparator(combo->count());
+            combo->addItem(itemIcon, tr("Set as Hermes default for new sessions…"), kSetDefault);
+            const int special = combo->count() - 1;
+            combo->setItemData(special, tr("Make this session's model the Hermes default for new sessions "
+                                           "(confirm + config backup; config.yaml changes). Plain selection "
+                                           "only changes this tab's session model."), Qt::ToolTipRole);
+            if (idx < 0) combo->setCurrentIndex(0);
+        }
+        auto describeCurrent = [combo, name, description, isModel]() {
+            if (!combo) return;
             const int i = combo->currentIndex();
+            if (isModel) {
+                const ModelRef ref = i >= 0 ? combo->itemData(i, Qt::UserRole + 2).value<ModelRef>() : ModelRef();
+                if (!ref.valid) return;
+                const ModelRef g = ProviderState::instance().globalDefault();
+                const QString gText = g.valid ? g.label()
+                                    : ProviderState::instance().globalDisplayLine();
+                QString tip = tr("Model for this session (this tab) · this session only · Hermes default: %1")
+                                  .arg(gText);
+                tip += QLatin1Char('\n') + ref.tooltip();
+                if (!description.isEmpty()) tip = description + QLatin1Char('\n') + tip;
+                tip += QLatin1Char('\n') + tr("Scope: Model for this session (this tab) — changes only this tab's "
+                                              "next turn; Hermes default for new sessions and config.yaml are "
+                                              "unchanged. Choose “Set as Hermes default for new sessions…” to "
+                                              "persist it.");
+                ui::describe(combo, tr("Model for this session (this tab): %1").arg(ref.label()), tip);
+                return;
+            }
             const QString itemText = combo->currentText();
             const QString value = combo->currentData().toString();
             const QString group = i >= 0 ? combo->itemData(i, Qt::UserRole + 1).toString() : QString();
@@ -2593,9 +2689,15 @@ void MainWindow::rebuildConfigCombos() {
         };
         describeCurrent();
         connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                [describeCurrent](int) { describeCurrent(); });
+                [combo, describeCurrent, isModel](int) {
+                    if (isModel) {
+                        const QString v = combo->currentData().toString();
+                        if (!v.isEmpty() && v != kSetDefault) combo->setProperty("sessionValue", v);
+                    }
+                    describeCurrent();
+                });
         connect(combo, QOverload<int>::of(&QComboBox::activated), this, [combo, apply](int i) {
-            apply(combo->itemData(i).toString());
+            apply(combo, i);
         });
         m_configActions << m_toolbar->insertWidget(m_configAnchor, combo);
         m_configCombos.insert(key, combo);
@@ -2616,9 +2718,61 @@ void MainWindow::rebuildConfigCombos() {
         if (m_noProvider && (o.category == QLatin1String("model") || o.id == QLatin1String("model"))) continue;
         if (o.category == QLatin1String("mode")) haveMode = true;
         const QString id = o.id;
+        const QString category = o.category;
+        const bool isModel = category == QLatin1String("model") || id == QLatin1String("model");
         addCombo(id, o.category, o.name.isEmpty() ? id : o.name, o.description, o.choices, o.currentValue,
-                 [this, id](const QString &v) {
-                     if (!m_client->setConfigOption(id, v)) showToast(tr("Couldn't change that setting right now."));
+                 [this, id, isModel](QComboBox *combo, int i) {
+                     const QVariant data = combo->itemData(i);
+                     const QString value = data.toString();
+                     if (isModel) {
+                         ModelRef ref = combo->itemData(i, Qt::UserRole + 2).value<ModelRef>();
+                         if (value == kSetDefault) {
+                             const int restore = combo->findData(combo->property("sessionValue").toString());
+                             if (restore >= 0) {
+                                 ref = combo->itemData(restore, Qt::UserRole + 2).value<ModelRef>();
+                                 QSignalBlocker block(combo);
+                                 combo->setCurrentIndex(restore);
+                             }
+                             if (!ref.valid) return;
+                             if (m_client->isRemote() || !HostManager::active().isLocal()) {
+                                 showToast(tr("Hermes runs on %1 — set its default there. No local config was "
+                                              "changed; this session's model is unchanged.")
+                                               .arg(HostManager::active().displayName()), 9000);
+                                 return;
+                             }
+                             ProviderState::instance().applyHermesDefault(ref, QStringLiteral("session-picker"), this,
+                                 [this](const HermesConfig::Result &r) {
+                                     if (r.outcome == HermesConfig::Outcome::Cancelled)
+                                         showToast(tr("Nothing was changed — the Hermes default for new sessions is "
+                                                      "unchanged."));
+                                     else if (r.outcome == HermesConfig::Outcome::Failed)
+                                         showToast(tr("Couldn't set the Hermes default: %1").arg(r.error), 8000);
+                                 });
+                             return;
+                         }
+                         QString previous;
+                         for (const auto &opt : m_client->configOptions()) {
+                             if (opt.id == id || opt.category == QLatin1String("model")) {
+                                 previous = opt.currentValue;
+                                 break;
+                             }
+                         }
+                         QString error;
+                         if (!ProviderState::instance().switchSessionModel(m_client, ref, &error)) {
+                             showToast(error.isEmpty() ? tr("Couldn't change the session model right now.") : error, 7000);
+                             const int restore = combo->findData(previous);
+                             if (restore >= 0) {
+                                 QSignalBlocker block(combo);
+                                 combo->setCurrentIndex(restore);
+                             }
+                             updateModelLabel();
+                             return;
+                         }
+                         updateModelLabel();
+                         return;
+                     }
+                     if (!m_client->setConfigOption(id, value))
+                         showToast(tr("Couldn't change that setting right now."));
                      updateModelLabel();
                  });
     }
@@ -2626,7 +2780,15 @@ void MainWindow::rebuildConfigCombos() {
         QList<AcpClient::ConfigChoice> modes;
         for (const auto &m : m_client->sessionModes()) modes << AcpClient::ConfigChoice{m.id, m.name, m.description, QString()};
         addCombo(QStringLiteral("__mode"), QStringLiteral("mode"), tr("Mode"), tr("How Hermes works in this session"), modes,
-                 m_client->currentModeId(), [this](const QString &v) { m_client->setMode(v); });
+                 m_client->currentModeId(), [this](QComboBox *, int i) {
+                     Q_UNUSED(i);
+                 });
+        // Legacy mode combo needs its own activated wiring (addCombo callback is per item).
+        if (QComboBox *mc = m_configCombos.value(QStringLiteral("__mode"))) {
+            connect(mc, QOverload<int>::of(&QComboBox::activated), this, [this, mc](int i) {
+                m_client->setMode(mc->itemData(i).toString());
+            });
+        }
     }
     if (!m_configActions.isEmpty()) {
         auto *sep = new QAction(this);
@@ -2908,6 +3070,8 @@ void MainWindow::wireCommandDialog(CommandHostDialog *host) {
         m_pendingQuietLines.clear();
         m_pendingConfigId.clear();
         m_pendingPersistLine.clear();
+        m_pendingPersistAsHermesDefault = false;
+        m_pendingPersistValue.clear();
         m_pendingKeepOpen = false;
         m_waitingSessionForCommand = false;
     });
@@ -3054,6 +3218,10 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
             if (o.id == id) previous = o.currentValue;
         if (have && !id.isEmpty()) {
             if (previous == request.value) {
+                if (request.persistAsHermesDefault) {
+                    beginModelGlobalPersist(dialog, request.value);
+                    return;
+                }
                 if (!request.persistLine.isEmpty()) {
                     if (const int token = m_client->runQuietCommand(request.persistLine)) {
                         m_commandUiQuietTokens.insert(token);
@@ -3067,6 +3235,8 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
             if (m_client->setConfigOption(id, request.value)) {
                 m_pendingConfigId = id;
                 m_pendingPersistLine = request.persistLine;
+                m_pendingPersistAsHermesDefault = request.persistAsHermesDefault;
+                m_pendingPersistValue = request.value;
                 m_commandUiWait = CommandUiWait::Apply;
                 return;
             }
@@ -3120,7 +3290,43 @@ void MainWindow::applyCommandHost(CommandHostDialog *dialog, const CommandApplyR
     m_pendingKeepOpen = request.keepOpen;
     m_pendingReseedAfter = request.reseedAfter;
     m_pendingPersistLine = request.persistLine;
+    m_pendingPersistAsHermesDefault = request.persistAsHermesDefault;
+    m_pendingPersistValue = request.value;
     m_commandUiWait = CommandUiWait::Apply;
+}
+
+bool MainWindow::beginModelGlobalPersist(CommandHostDialog *dialog, const QString &value) {
+    if (!dialog) return false;
+    if (m_client->isRemote() || !HostManager::active().isLocal()) {
+        dialog->endApply(false, tr("Hermes runs on %1 — set its default there. No local config was changed; "
+                                   "this session's model switch is unchanged.")
+                                   .arg(HostManager::active().displayName()));
+        return false;
+    }
+    const ModelRef ref = ProviderState::instance().parseChoice(value);
+    if (!ref.valid) {
+        dialog->endApply(false, tr("Pick a valid model before saving the Hermes default for new sessions."));
+        return false;
+    }
+    m_commandUi = dialog;
+    m_commandUiWait = CommandUiWait::ModelGlobal;
+    QPointer<CommandHostDialog> guard(dialog);
+    ProviderState::instance().applyHermesDefault(ref, QStringLiteral("model-dialog"), dialog,
+        [this, guard, ref](const HermesConfig::Result &r) {
+            if (!guard) return;
+            if (m_commandUiWait == CommandUiWait::ModelGlobal) m_commandUiWait = CommandUiWait::None;
+            if (r.outcome == HermesConfig::Outcome::Cancelled) {
+                showToast(tr("Nothing was changed — the Hermes default for new sessions is unchanged."));
+                guard->endApply(true);
+            } else if (r.outcome == HermesConfig::Outcome::Failed) {
+                guard->endApply(false, r.error);
+            } else {
+                if (r.outcome == HermesConfig::Outcome::Unchanged)
+                    showToast(tr("Hermes default for new sessions already uses %1.").arg(ref.modelId));
+                guard->endApply(true);
+            }
+        });
+    return true;
 }
 
 bool MainWindow::exportConversation(const QString &format, const QString &filename, bool redact,
@@ -3364,9 +3570,15 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         m_pendingPersistLine.clear();
         if (!ok) {
             showToast(failure.isEmpty()
-                ? tr("The session was updated, but saving it as the default didn't work.")
-                : tr("The session was updated, but saving it as the default didn't work: %1").arg(failure),
+                ? tr("The session model was updated, but saving the Hermes default for new sessions didn't work.")
+                : tr("The session model was updated, but saving the Hermes default for new sessions didn't work: %1")
+                      .arg(failure),
                 8000);
+        } else if (command.trimmed().startsWith(QLatin1String("/model"))
+                   && command.contains(QLatin1String("--global"))) {
+            // /model --global made a Hermes-default change: same propagation
+            // as every other global apply (panels refresh, new session if idle).
+            ProviderState::instance().reloadAndNotifyApplied(QStringLiteral("model-global"), this);
         }
         if (m_pendingKeepOpen) {
             m_pendingKeepOpen = false;
@@ -3389,6 +3601,8 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
         m_pendingQuietLines.clear();
         m_pendingKeepOpen = false;
         m_commandUiWait = CommandUiWait::None;
+        m_pendingPersistAsHermesDefault = false;
+        m_pendingPersistValue.clear();
         dialog->endApply(false, failure.isEmpty() ? tr("Hermes couldn't run that command.") : failure);
         return;
     }
@@ -3415,6 +3629,16 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     }
     ingest(command, output);
     if (runNextQuiet(CommandUiWait::Apply)) return;
+    if (m_pendingPersistAsHermesDefault && !m_pendingPersistValue.isEmpty()) {
+        const QString v = m_pendingPersistValue;
+        m_commandUiWait = CommandUiWait::None;
+        m_pendingPersistLine.clear();
+        m_pendingPersistAsHermesDefault = false;
+        m_pendingPersistValue.clear();
+        m_pendingKeepOpen = false;
+        beginModelGlobalPersist(dialog, v);
+        return;
+    }
     if (!m_pendingPersistLine.isEmpty()) {
         if (const int token = m_client->runQuietCommand(m_pendingPersistLine)) {
             m_commandUiQuietTokens.insert(token);
@@ -3424,6 +3648,8 @@ void MainWindow::finishCommandHostQuiet(const QString &command, const QString &o
     }
     m_commandUiWait = CommandUiWait::None;
     m_pendingPersistLine.clear();
+    m_pendingPersistAsHermesDefault = false;
+    m_pendingPersistValue.clear();
     if (m_pendingKeepOpen) {
         const bool reseed = m_pendingReseedAfter;
         m_pendingKeepOpen = false;
@@ -3570,6 +3796,7 @@ SettingsDialog *MainWindow::openSettings(const QString &page) {
             else showToast(tr("The new Hermes executable is used the next time the agent restarts."), 6000);
         });
         connect(dlg, &SettingsDialog::connectionChanged, this, [this]() {
+            ProviderState::instance().refreshHost();
             if (m_conn == Conn::Failed || !m_client->isConnected()) connectToHermes();
             else showToast(tr("The connection setting is used the next time the agent restarts."), 6000);
         });
@@ -3621,7 +3848,29 @@ void MainWindow::startSession(const QString &dir) {
     m_turnError = false;
     m_turnErrorText.clear();
     m_opening = true;
-    if (auto *t = activeTab()) { t->everOpened = true; t->title.clear(); t->cwd = dir; t->error = false; t->errorMessage.clear(); }
+    // A new session starts with fresh status metrics: do not carry the previous
+    // session's context bar, trend, duration, token counts or per-tab snapshot
+    // into the new conversation (simulated-user coherence finding).
+    clearContextDisplay();
+    m_turnStartMs = 0;
+    if (m_turnTimer) m_turnTimer->stop();
+    if (m_timerLabel) m_timerLabel->setText(QStringLiteral("0:00"));
+    if (m_tokensLabel) {
+        m_tokensLabel->clear();
+        m_tokensLabel->setToolTip(QString());
+    }
+    if (auto *t = activeTab()) {
+        t->everOpened = true;
+        t->title.clear();
+        t->cwd = dir;
+        t->error = false;
+        t->errorMessage.clear();
+        t->contextUsed = 0;
+        t->contextSize = 0;
+        t->tokensText.clear();
+        t->tokensTip.clear();
+        t->turnStartMs = 0;
+    }
     if (!m_client->newSession(dir)) {
         m_opening = false;
         showToast(tr("Couldn't start a session."));
@@ -3640,6 +3889,14 @@ void MainWindow::resumeSession(const QString &sessionId, const QString &dir, con
     m_turnError = false;
     m_turnErrorText.clear();
     m_opening = true;
+    clearContextDisplay();
+    m_turnStartMs = 0;
+    if (m_turnTimer) m_turnTimer->stop();
+    if (m_timerLabel) m_timerLabel->setText(QStringLiteral("0:00"));
+    if (m_tokensLabel) {
+        m_tokensLabel->clear();
+        m_tokensLabel->setToolTip(QString());
+    }
     if (auto *t = activeTab()) {
         t->everOpened = true;
         t->title = title;
@@ -3647,6 +3904,11 @@ void MainWindow::resumeSession(const QString &sessionId, const QString &dir, con
         t->cwd = m_cwd;
         t->error = false;
         t->errorMessage.clear();
+        t->contextUsed = 0;
+        t->contextSize = 0;
+        t->tokensText.clear();
+        t->tokensTip.clear();
+        t->turnStartMs = 0;
         updateTabChrome(t);
     }
     if (!m_client->resumeSession(sessionId, m_cwd)) {
@@ -3810,7 +4072,10 @@ void MainWindow::onReady() {
     setActive(true);
     SessionMetrics::instance().beginSession(m_client->sessionId());
     updateContextTrend();
-    if (auto t = activeTabShared()) applyRememberedConfig(t);
+    if (auto t = activeTabShared()) {
+        applyRememberedConfig(t);
+        ProviderState::instance().syncSession(t->client, QStringLiteral("session-ready"));
+    }
     if (m_waitingSessionForCommand) {
         m_waitingSessionForCommand = false;
         if (m_commandUi && m_commandUiWait == CommandUiWait::Apply && !m_pendingQuietLines.isEmpty()) {
@@ -4550,25 +4815,42 @@ void MainWindow::setNoProvider(bool none) {
 }
 
 void MainWindow::providerApplied(const QString &model, const QString &baseUrl) {
-    setNoProvider(false);
-    m_offerProviderSetup = false;
-    if (m_conn == Conn::Connected && !m_busy) {
-        startSession(cwd());   // a new session reads the new config; the model list refreshes
-        showToast(tr("Using %1 @ %2 — started a new session.").arg(model, baseUrl), 6000);
-    } else {
-        showToast(tr("Using %1 @ %2 — new sessions use it.").arg(model, baseUrl), 6000);
-    }
-    updateUiState();
+    // Legacy dialog signal: funnel it through the same one-consequence path.
+    // When the change already came through ProviderState::applyHermesDefault,
+    // noteGlobalApplied dedupes the identical ref within this action.
+    ModelRef ref = ProviderState::instance().fromConfig(QString(), baseUrl, model);
+    ref.scope = QStringLiteral("hermes-default");
+    ProviderState::instance().noteGlobalApplied(ref, QStringLiteral("dialog-applied"));
 }
 
 void MainWindow::configRestored() {
     checkProvider();
+    ProviderState::instance().reloadConfigCatalog();
+    ProviderState::instance().reloadAndNotifyApplied(QStringLiteral("config-restore"), this);
+}
+
+void MainWindow::onGlobalDefaultApplied(const QString &source) {
+    setNoProvider(false);
+    m_offerProviderSetup = false;
+    const ModelRef g = ProviderState::instance().globalDefault();
+    const QString display = g.valid ? g.label() : ProviderState::instance().globalDisplayLine();
     if (m_conn == Conn::Connected && !m_busy) {
-        startSession(cwd());
-        showToast(tr("Restored Hermes's config — started a new session with it."), 6000);
+        startSession(cwd());   // a new session reads the new config; the model list refreshes
+        if (source == QLatin1String("config-restore"))
+            showToast(tr("Restored Hermes's config — started a new session with it."), 6000);
+        else
+            showToast(tr("Hermes default for new sessions: %1 — started a new session.").arg(display), 6000);
+    } else if (m_busy || (m_client && m_client->isBusy())) {
+        showToast(tr("Hermes default for new sessions set — it applies to the next session. Current session stays "
+                     "on its model until its turn finishes."), 8000);
     } else {
-        showToast(tr("Restored Hermes's config — new sessions use it."), 6000);
+        if (source == QLatin1String("config-restore"))
+            showToast(tr("Restored Hermes's config — new sessions use it."), 6000);
+        else
+            showToast(tr("Hermes default for new sessions: %1 — new sessions use it.").arg(display), 6000);
     }
+    updateUiState();
+    updateModelLabel();
 }
 
 // ─── UI state ─────────────────────────────────────────────────────────────
@@ -4725,23 +5007,43 @@ void MainWindow::updateEmptyState() {
 }
 
 void MainWindow::updateModelLabel() {
+    if (!m_modelLabel || !m_client) return;
     if (m_noProvider && m_client->isReady()) {
         m_modelLabel->setFullText(tr("No model"));
-        m_modelLabel->setToolTip(tr("Hermes isn't connected to an AI provider yet. Configure Provider… gives it one."));
+        m_modelLabel->setToolTip(tr("Model for this session (this tab): none — Hermes isn't connected to an AI "
+                                    "provider yet. Configure Provider… gives it a Hermes default for new sessions."));
+        ui::describe(m_modelLabel, tr("Model for this session (this tab): none"),
+                     tr("This tab has no session model; Hermes has no Hermes default for new sessions configured"));
         m_modelLabel->setVisible(true);
         return;
     }
-    QString model;
-    for (const auto &o : m_client->configOptions()) {
-        if (o.category != QLatin1String("model") && o.id != QLatin1String("model")) continue;
-        model = o.currentValue;
-        for (const auto &c : o.choices) if (c.value == o.currentValue && !c.name.isEmpty()) { model = c.name; break; }
-        break;
+    ModelRef ref = ProviderState::instance().sessionModel(m_client);
+    if (!ref.valid) {
+        for (const auto &o : m_client->configOptions()) {
+            if (o.category != QLatin1String("model") && o.id != QLatin1String("model")) continue;
+            ref = ProviderState::instance().parseChoice(o.currentValue);
+            ref.scope = QStringLiteral("session");
+            break;
+        }
     }
-    if (model.isEmpty() && m_client->isReady() && !m_client->availableModels().isEmpty()) model = m_client->availableModels().first();
-    m_modelLabel->setFullText(model);
-    m_modelLabel->setToolTip(model.isEmpty() ? QString() : tr("Model: %1").arg(model));
-    m_modelLabel->setVisible(!model.isEmpty());
+    if (!ref.valid) {
+        m_modelLabel->setFullText(QString());
+        m_modelLabel->setToolTip(QString());
+        ui::describe(m_modelLabel, tr("Model for this session (this tab): none"));
+        m_modelLabel->setVisible(false);
+        return;
+    }
+    const QString txt = tr("Session: %1").arg(ref.label());
+    const ModelRef g = ProviderState::instance().globalDefault();
+    QString tip = tr("Model for this session (this tab) · this session only · Hermes default: %1")
+                      .arg(g.valid ? g.label() : ProviderState::instance().globalDisplayLine());
+    const QString detail = ref.tooltip();
+    if (!detail.isEmpty()) tip += QLatin1Char('\n') + detail;
+    tip += QLatin1Char('\n') + tr("Scope: Model for this session (this tab) — this tab's next turn only; the Hermes "
+                                  "default for new sessions is separate.");
+    m_modelLabel->setFullText(txt);
+    ui::describe(m_modelLabel, tr("Model for this session (this tab): %1").arg(ref.label()), tip);
+    m_modelLabel->setVisible(true);
 }
 
 void MainWindow::updateActionStates() {

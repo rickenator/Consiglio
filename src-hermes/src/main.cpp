@@ -111,8 +111,8 @@ int main(int argc, char *argv[]) {
             });
         switch (result.outcome) {
         case HermesConfig::Outcome::Applied:
-            say(result.backupPath.isEmpty() ? QStringLiteral("Hermes now uses the local model.")
-                                            : QStringLiteral("Hermes now uses the local model (backup: %1).").arg(result.backupPath));
+            say(result.backupPath.isEmpty() ? QStringLiteral("Hermes default for new sessions now uses the local model.")
+                                            : QStringLiteral("Hermes default for new sessions now uses the local model (backup: %1).").arg(result.backupPath));
             return 0;
         case HermesConfig::Outcome::Unchanged:
             say(QStringLiteral("Hermes already uses the local model."));

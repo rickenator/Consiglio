@@ -166,7 +166,7 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
 
     auto *currentRow = new QHBoxLayout();
     currentRow->setSpacing(th().px(8));
-    m_current = mkLabel(tr("Reading Hermes's current model…"), "muted", this);
+    m_current = mkLabel(tr("Hermes default for new sessions: reading Hermes's current model…"), "muted", this);
     m_current->setObjectName(QStringLiteral("providerCurrent"));
     m_current->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_checkCurrent = mkButton(tr("Check Current"), "search-check",
@@ -176,6 +176,18 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     currentRow->addWidget(m_current, 1);
     currentRow->addWidget(m_checkCurrent, 0, Qt::AlignVCenter);
     l->addLayout(currentRow);
+    auto *scopeNote = mkLabel(tr("Scope: Hermes default for new sessions (config.yaml — model.provider, "
+                                 "model.base_url, model.default, model.context_length). Changes new sessions, not "
+                                 "the Model for this session (this tab) or its next turn."),
+                              "faint", this);
+    scopeNote->setObjectName(QStringLiteral("providerScopeNote"));
+    l->addWidget(scopeNote);
+    m_mismatchWarning = mkLabel(QString(), "warning", this);
+    m_mismatchWarning->setObjectName(QStringLiteral("providerMismatchWarning"));
+    m_mismatchWarning->setWordWrap(true);
+    m_mismatchWarning->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_mismatchWarning->hide();
+    l->addWidget(m_mismatchWarning);
 
     l->addWidget(mkLabel(tr("SERVER"), "section", this));
     m_presets = new QButtonGroup(this);
@@ -234,18 +246,23 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     auto *foundLayout = new QHBoxLayout(m_foundRow);
     foundLayout->setContentsMargins(0, 0, 0, 0);
     foundLayout->setSpacing(th().px(8));
-    foundLayout->addWidget(mkLabel(tr("Found servers"), "faint", m_foundRow));
+    foundLayout->addWidget(mkLabel(tr("Found servers (scan results — this computer + local network)"), "faint",
+                                   m_foundRow));
     m_found = new QComboBox(m_foundRow);
     m_found->setObjectName(QStringLiteral("providerFoundServers"));
     m_found->setMinimumWidth(th().px(220));
     m_found->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    ui::describe(m_found, tr("Found servers"),
-                 tr("Pick which detected server to use; its address, models and context lengths fill in below"));
+    ui::describe(m_found, tr("Found servers (scan results)"),
+                 tr("Servers found by the scan on this computer and the local network; picking one fills the "
+                    "server address, model list and context lengths below. Your manual URL/model choice is kept "
+                    "if you made one."));
     foundLayout->addWidget(m_found, 1);
     m_foundRow->setVisible(false);
     l->addWidget(m_foundRow);
     connect(m_found, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
         m_foundUserChosen = true;
+        m_manualServerChoice = false;
+        m_manualModelChoice = false;
         chooseFoundServer(index);
     });
 
@@ -257,7 +274,9 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     m_model->setMinimumWidth(th().px(220));
     ui::describe(m_model, tr("Model"));
     m_apply = mkButton(tr("Use This Model…"), "plug",
-                       tr("Point Hermes at this server and model (shows the changes first)"), this, "primary");
+                       tr("Set the Hermes default for new sessions: point Hermes's config.yaml at this server and "
+                          "model (confirm + config backup first; updates config.yaml and new sessions, not this "
+                          "tab's session model)"), this, "primary");
     m_apply->setObjectName(QStringLiteral("providerApply"));
     modelRow->addWidget(m_model, 1);
     modelRow->addWidget(m_apply);
@@ -288,10 +307,15 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     m_contextWarning->hide();
     l->addWidget(m_contextWarning);
     connect(m_model, &QComboBox::currentTextChanged, this, [this]() { updateContextWarning(); });
+    connect(m_model, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        m_manualModelChoice = true;
+    });
 
     auto *foot = new QHBoxLayout();
-    foot->addWidget(mkLabel(tr("Writes model.provider, model.base_url and model.default with “hermes config set”, "
-                               "after you confirm. No API key is stored. config.yaml is backed up first."),
+    foot->addWidget(mkLabel(tr("Sets the Hermes default for new sessions (writes model.provider, model.base_url, "
+                               "model.default and model.context_length with “hermes config set”), after you confirm. "
+                               "No API key is stored. config.yaml is backed up first and the change is recorded in "
+                               "Config Versions."),
                             "faint", this), 1);
     m_backups = mkButton(tr("Backups…"), "history", tr("List config backups and roll one back"), this);
     m_backups->setObjectName(QStringLiteral("providerBackups"));
@@ -299,6 +323,10 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     l->addLayout(foot);
 
     connect(m_presets, QOverload<QAbstractButton *>::of(&QButtonGroup::buttonClicked), this, [this](QAbstractButton *b) {
+        if (!m_applyingFoundResult) {
+            m_manualServerChoice = true;
+            m_manualModelChoice = false;
+        }
         const QString base = b->property("baseUrl").toString();
         m_hint->setText(b->property("hint").toString());
         if (!base.isEmpty()) m_url->setText(base);
@@ -317,6 +345,8 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
         updateButtons();
     });
     connect(m_url, &QLineEdit::textEdited, this, [this]() {
+        m_manualServerChoice = true;
+        m_manualModelChoice = false;
         if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
         m_model->clear(); m_contexts.clear(); updateContextWarning();
         m_checkedUrl.clear();
@@ -336,24 +366,61 @@ LocalProviderPanel::LocalProviderPanel(QWidget *parent) : QWidget(parent) {
     connect(m_backups, &QPushButton::clicked, this, &LocalProviderPanel::openBackups);
     rebuildRemembered();
     selectPreset(QStringLiteral("ollama"));
+    m_manualServerChoice = false;
+    m_manualModelChoice = false;
+    updateMismatchWarning();
 
     // Where Hermes runs decides whether this applies at all. Finding a local
     // model server needs no Hermes install, so probing stays available; only
     // writing the setting does.
+    applyHostState();
+    connect(&ProviderState::instance(), &ProviderState::globalDefaultChanged, this, [this]() {
+        updateMismatchWarning();
+        // Refresh even while this page is hidden: a global change from another
+        // panel (Configuration Set, Local Model, config restore, front picker)
+        // must not leave "Hermes default for new sessions:" stale when the page
+        // is shown again (simulated-user coherence finding).
+        refreshCurrent();
+    });
+    connect(&ProviderState::instance(), &ProviderState::hostChanged, this, &LocalProviderPanel::refreshHostState);
+}
+
+void LocalProviderPanel::applyHostState() {
+    // Where Hermes runs decides whether this applies at all. The provider and
+    // its config live on the Hermes host; Consiglio never writes local config
+    // for a remote host.
     const HostProfile host = HostManager::active();
+    m_setup->setVisible(false);
     if (!host.isLocal()) {
         m_available = false;
         m_hermesReady = false;
-        m_unavailable->setText(tr("Hermes runs on %1. Set its model there (hermes model), or switch the connection "
-                                  "back to This Machine.").arg(host.displayName()));
-    } else if (!HermesSetup::executableResolves(HermesSetup::Environment::current())) {
-        m_hermesReady = false;
-        m_unavailable->setText(tr("Hermes isn't installed on this machine yet. You can still find a model server on this "
-                                  "computer or your network below; set up Hermes to use it."));
-        m_setup->setVisible(true);
+        m_unavailable->setText(tr("Hermes runs on %1 — its provider and configuration live on that host. "
+                                  "Consiglio will not write this machine's config. Change the model there "
+                                  "(hermes model on %1) or switch the connection back to This Machine. The "
+                                  "session model picker still uses %1's own model inventory.")
+                                   .arg(host.displayName()));
+    } else {
+        m_available = true;
+        if (!HermesSetup::executableResolves(HermesSetup::Environment::current())) {
+            m_hermesReady = false;
+            m_unavailable->setText(tr("Hermes isn't installed on this machine yet. You can still find a model server on this "
+                                      "computer or your network below; set up Hermes to use it."));
+            m_setup->setVisible(true);
+        } else {
+            m_hermesReady = true;
+            m_unavailable->clear();
+        }
     }
     m_unavailable->setVisible(!m_available || !m_hermesReady);
     m_current->setVisible(m_available && m_hermesReady);
+    if (m_unavailable->isVisible()) m_current->setText(QString());
+    if (m_available && m_hermesReady && (isVisible() || m_currentLoaded)) refreshCurrent();
+    updateButtons();
+}
+
+void LocalProviderPanel::refreshHostState() {
+    m_currentLoaded = false;
+    applyHostState();
     updateButtons();
 }
 
@@ -370,6 +437,8 @@ void LocalProviderPanel::showEvent(QShowEvent *e) {
 
 QString LocalProviderPanel::url() const { return m_url->text().trimmed(); }
 void LocalProviderPanel::setUrl(const QString &url) {
+    m_manualServerChoice = true;
+    m_manualModelChoice = false;
     m_url->setText(url);
     if (auto *custom = findChild<QRadioButton *>(QStringLiteral("preset_custom"))) custom->setChecked(true);
     m_model->clear(); m_contexts.clear(); updateContextWarning();
@@ -392,6 +461,14 @@ void LocalProviderPanel::selectPreset(const QString &id) {
     }
 }
 QString LocalProviderPanel::selectedModel() const { return m_model->currentText(); }
+ModelRef LocalProviderPanel::selectedModelRef() const {
+    const QString base = m_checkedUrl.isEmpty() ? url() : m_checkedUrl;
+    const QString model = m_model ? m_model->currentText() : QString();
+    const qint64 ctx = m_model ? m_contexts.value(model, 0) : 0;
+    ModelRef ref = ProviderState::instance().fromEndpoint(base, model, ctx);
+    ref.scope = QStringLiteral("hermes-default");
+    return ref;
+}
 QStringList LocalProviderPanel::models() const {
     QStringList out;
     for (int i = 0; i < m_model->count(); ++i) out << m_model->itemText(i);
@@ -441,6 +518,8 @@ void LocalProviderPanel::chooseFoundServer(int index) {
     if (!m_found || !m_available || (m_busy && !m_scanning)) return;
     if (index < 0 || index >= m_foundResults.size() || index >= m_found->count()) return;
     m_foundUserChosen = true;
+    m_manualServerChoice = false;
+    m_manualModelChoice = false;
     m_found->setCurrentIndex(index);
     const LocalProvider::ProbeResult &r = m_foundResults.at(index);
     applyFoundResult(r);
@@ -488,16 +567,26 @@ void LocalProviderPanel::setBusy(bool busy, const QString &activity) {
 
 void LocalProviderPanel::rebuildRemembered() {
     if (!m_remembered || !m_rememberedRow) return;
-    const QStringList urls = LocalProvider::rememberedEndpoints();
+    QStringList urls = LocalProvider::rememberedEndpoints();
+    // Recent/Check Current must always include Hermes's default endpoint even
+    // when it is unreachable or was never discovered by a scan.
+    if (!m_currentBaseUrl.isEmpty() && !urls.contains(m_currentBaseUrl)) urls.prepend(m_currentBaseUrl);
     m_remembered->clear();
     for (const QString &url : urls) {
         const QString label = url == m_currentBaseUrl
-            ? tr("%1  (Hermes now uses)").arg(url)
+            ? tr("%1  — Hermes default for new sessions").arg(url)
             : url;
         m_remembered->addItem(label, url);
     }
     m_rememberedRow->setVisible(!urls.isEmpty());
     m_remembered->setEnabled(m_available && !m_busy && !urls.isEmpty());
+}
+
+void LocalProviderPanel::updateMismatchWarning() {
+    if (!m_mismatchWarning) return;
+    const QString warning = ProviderState::instance().globalMismatchWarning();
+    m_mismatchWarning->setText(warning);
+    m_mismatchWarning->setVisible(!warning.isEmpty());
 }
 
 void LocalProviderPanel::updateButtons() {
@@ -570,8 +659,8 @@ void LocalProviderPanel::check() {
 
 QString LocalProviderPanel::foundLabel(const LocalProvider::ProbeResult &r) {
     if (r.ok())
-        return tr("%1  ·  %2 model(s)").arg(r.baseUrl).arg(r.models.size());
-    return tr("%1  ·  no models loaded").arg(r.baseUrl);
+        return tr("Found by scan: %1  ·  %2 model(s)").arg(r.baseUrl).arg(r.models.size());
+    return tr("Found by scan: %1  ·  no models loaded").arg(r.baseUrl);
 }
 
 int LocalProviderPanel::foundIndexForUrl(const QString &url) const {
@@ -602,6 +691,18 @@ void LocalProviderPanel::setFoundResults(const QList<LocalProvider::ProbeResult>
     m_found->clear();
     for (const auto &r : m_foundResults)
         m_found->addItem(foundLabel(r), r.baseUrl);
+
+    const bool manual = !m_foundUserChosen && (m_manualServerChoice || m_manualModelChoice);
+    if (manual) {
+        // Keep the user's manual server/model choice while the scan refreshes;
+        // only move the found selector to a matching row (without applying it).
+        const int match = m_foundResults.isEmpty() ? -1 : foundIndexForUrl(url().isEmpty() ? m_checkedUrl : url());
+        m_found->setCurrentIndex(match);
+        m_found->blockSignals(false);
+        m_foundRow->setVisible(!m_foundResults.isEmpty());
+        updateButtons();
+        return;
+    }
 
     int chosen = -1;
     if (m_foundUserChosen && !previous.isEmpty())
@@ -677,7 +778,7 @@ void LocalProviderPanel::detect() {
     }
     if (m_foundRow) m_foundRow->setVisible(false);
     setBusy(true, tr("Scanning"));
-    setStatus(tr("Scanning this computer and your local network for model servers…"), QStringLiteral("faint"));
+    setStatus(tr("Scanning this computer and the local network for model servers…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
 
     // One place to render a scan outcome, whether it is the first (possibly
@@ -720,6 +821,14 @@ void LocalProviderPanel::detect() {
         const QStringList names = resultNames(results);
         const QString partialNote = out.lanComplete ? QString()
                                                     : QLatin1Char(' ') + tr("Still scanning the local network…");
+        if (!self->m_foundUserChosen && (self->m_manualServerChoice || self->m_manualModelChoice)) {
+            self->setStatus(tr("Scan finished on this computer and the local network — kept your manual server/model "
+                               "choice (%1). %2 server(s) listed under Found servers.").arg(self->url()).arg(names.size())
+                                + partialNote,
+                            QStringLiteral("faint"));
+            self->updateButtons();
+            return;
+        }
         const int selected = self->currentFoundServer();
         const LocalProvider::ProbeResult *picked = nullptr;
         if (selected >= 0 && selected < self->m_foundResults.size())
@@ -735,7 +844,8 @@ void LocalProviderPanel::detect() {
                                     .arg(picked->baseUrl).arg(picked->models.size()).arg(note) + partialNote,
                                 QStringLiteral("faint"));
             else
-                self->setStatus(tr("✓ Found: %1.%2 Pick a server and a model, then click Use This Model.")
+                self->setStatus(tr("✓ Found by scan on this computer / local network: %1.%2 Pick a server and a "
+                                   "model, then click Use This Model.")
                                     .arg(names.join(QStringLiteral(", ")), note)
                                     + partialNote,
                                 QStringLiteral("faint"));
@@ -773,21 +883,37 @@ void LocalProviderPanel::apply() {
     ++m_detectGeneration;   // applying supersedes any in-flight Detect late results
     m_scanning = false;
     const QString base = m_checkedUrl, model = m_model->currentText();
+    const qint64 ctx = m_contexts.value(model, 0);
+    if (ctx > 0 && ctx < LocalProvider::kHermesMinContext) {
+        updateContextWarning();
+        // Same refusal/semantics as ProviderState::applyHermesDefault, without
+        // writing anything or asking to confirm.
+        setStatus(tr("Nothing was changed — %1 at %2 is served with a %3-token context window; Hermes needs "
+                     "at least %4 tokens and will refuse to answer. Restart the server with a bigger window, "
+                     "then try again.")
+                      .arg(model, base, QLocale(QLocale::English).toString(ctx),
+                           QLocale(QLocale::English).toString(LocalProvider::kHermesMinContext)),
+                  QStringLiteral("error"));
+        return;
+    }
+    const ModelRef ref = selectedModelRef();
     setBusy(true, tr("Applying"));
     setStatus(tr("Reading Hermes's current settings…"), QStringLiteral("faint"));
     QPointer<LocalProviderPanel> self(this);
-    HermesConfig::apply(LocalProvider::hermesSettings(base, model), this,
+    ProviderState::instance().applyHermesDefault(ref, QStringLiteral("local-provider"), this,
         [self, base, model](const HermesConfig::Result &r) {
             if (!self) return;
             self->setBusy(false);
             switch (r.outcome) {
             case HermesConfig::Outcome::Cancelled:
-                self->setStatus(tr("Nothing was changed."), QStringLiteral("faint"));
+                self->setStatus(tr("Nothing was changed — the Hermes default for new sessions is unchanged."),
+                                QStringLiteral("faint"));
                 return;
             case HermesConfig::Outcome::Unchanged:
                 LocalProvider::rememberEndpoint(base);
                 self->rebuildRemembered();
-                self->setStatus(tr("Hermes already uses %1 at %2.").arg(model, base), QStringLiteral("faint"));
+                self->setStatus(tr("Hermes default for new sessions already uses %1 at %2.").arg(model, base),
+                                QStringLiteral("faint"));
                 emit self->applied(model, base);
                 return;
             case HermesConfig::Outcome::Failed:
@@ -801,9 +927,8 @@ void LocalProviderPanel::apply() {
                 LocalProvider::rememberEndpoint(base);
                 self->rebuildRemembered();
                 QString text = r.backupPath.isEmpty()
-                    ? tr("✓ Hermes now uses %1 at %2.")
-                          .arg(model, base)
-                    : tr("✓ Hermes now uses %1 at %2. Previous config saved as %3.")
+                    ? tr("✓ Hermes default for new sessions: %1 at %2.").arg(model, base)
+                    : tr("✓ Hermes default for new sessions: %1 at %2. Previous config saved as %3.")
                           .arg(model, base, QFileInfo(r.backupPath).fileName());
                 if (!r.commitId.isEmpty())
                     text += QLatin1Char(' ') + tr("Config version %1 saved in Config Versions history.").arg(r.commitId);
@@ -826,41 +951,58 @@ void LocalProviderPanel::refreshCurrent() {
         this, [self](const QList<HermesConfig::Change> &v, const QString &error) {
             if (!self) return;
             if (!error.isEmpty() || v.size() != 3) {
-                self->m_current->setText(tr("Couldn't read Hermes's current model: %1").arg(error));
+                self->m_current->setText(tr("Hermes default for new sessions: couldn't read Hermes's current model: %1")
+                                             .arg(error));
+                self->updateMismatchWarning();
                 return;
             }
             const auto provider = v[0], base = v[1], model = v[2];
-            if (!provider.wasSet && !model.wasSet) {
-                self->m_current->setText(tr("Hermes has no model provider yet."));
-            } else if (provider.oldValue == QLatin1String("custom") && base.wasSet) {
-                self->m_current->setText(tr("Hermes now uses: %1 at %2").arg(model.wasSet ? model.oldValue : tr("(no model)"),
-                                                                          base.oldValue));
-                self->m_currentBaseUrl = LocalProvider::normalizeBaseUrl(base.oldValue);
-                if (!self->m_currentBaseUrl.isEmpty()) {
-                    LocalProvider::rememberEndpoint(self->m_currentBaseUrl);
-                    self->rebuildRemembered();
-                }
-                self->m_checkCurrent->setVisible(!self->m_currentBaseUrl.isEmpty());
-                // If Detect finished before Hermes's current endpoint was read
-                // (the fresh-open race, #187), re-apply the default preference
-                // now that we know which found server Hermes is using. Never
-                // override an explicit user choice (found selector, typed URL,
-                // or preset click).
-                if (!self->m_currentBaseUrl.isEmpty() && self->m_found
-                    && !self->m_foundUserChosen && self->m_found->currentIndex() >= 0) {
-                    const int fi = self->foundIndexForUrl(self->m_currentBaseUrl);
-                    if (fi >= 0 && fi < self->m_foundResults.size()
-                        && self->m_foundResults.at(fi).ok()) {
-                        self->m_found->blockSignals(true);
-                        self->m_found->setCurrentIndex(fi);
-                        self->m_found->blockSignals(false);
-                        self->applyFoundResult(self->m_foundResults.at(fi));
-                    }
-                }
+            const QString modelName = model.wasSet ? model.oldValue : tr("(no model)");
+            const QString providerName = provider.wasSet ? provider.oldValue : tr("auto");
+            if (!provider.wasSet && !model.wasSet && !(base.wasSet && !base.oldValue.trimmed().isEmpty())) {
+                self->m_current->setText(tr("Hermes default for new sessions: not set (Hermes has no model provider yet)"));
+                self->m_currentBaseUrl.clear();
+                self->m_checkCurrent->setVisible(false);
+                self->updateMismatchWarning();
+                self->rebuildRemembered();
                 self->updateButtons();
-            } else {
-                self->m_current->setText(tr("Hermes now uses: %1 (%2)").arg(model.wasSet ? model.oldValue : tr("(no model)"),
-                                                                         provider.wasSet ? provider.oldValue : tr("auto")));
+                return;
+            }
+            const QString rawBase = base.wasSet ? base.oldValue.trimmed() : QString();
+            const QString normBase = LocalProvider::normalizeBaseUrl(rawBase);
+            if (!normBase.isEmpty()) {
+                self->m_currentBaseUrl = normBase;
+                LocalProvider::rememberEndpoint(normBase);
+                self->rebuildRemembered();
+                self->m_checkCurrent->setVisible(true);
+            }
+            const bool custom = providerName == QLatin1String("custom") || !normBase.isEmpty();
+            if (custom && !normBase.isEmpty())
+                self->m_current->setText(tr("Hermes default for new sessions: %1 at %2").arg(modelName, normBase));
+            else
+                self->m_current->setText(tr("Hermes default for new sessions: %1 (%2)").arg(modelName, providerName));
+            // Re-read the config catalogue for custom_providers/aliases and
+            // refresh the panel's mismatch warning without re-triggering the
+            // globalDefaultChanged refresh loop.
+            ProviderState::instance().reloadConfigCatalog();
+            self->updateMismatchWarning();
+            self->updateButtons();
+            // If Detect finished before Hermes's current endpoint was read
+            // (the fresh-open race, #187), re-apply the default preference
+            // now that we know which found server Hermes is using. Never
+            // override an explicit user choice (found selector, typed URL,
+            // preset click, or manual model selection).
+            if (!self->m_currentBaseUrl.isEmpty() && self->m_found
+                && !self->m_foundUserChosen && !self->m_manualServerChoice && !self->m_manualModelChoice
+                && self->m_found->currentIndex() >= 0) {
+                const int fi = self->foundIndexForUrl(self->m_currentBaseUrl);
+                if (fi >= 0 && fi < self->m_foundResults.size()
+                    && self->m_foundResults.at(fi).ok()) {
+                    self->m_found->blockSignals(true);
+                    self->m_found->setCurrentIndex(fi);
+                    self->m_found->blockSignals(false);
+                    self->applyFoundResult(self->m_foundResults.at(fi));
+                }
             }
         });
 }
@@ -922,6 +1064,9 @@ void LocalProviderPanel::updateContextWarning() {
     if (ctx <= 0 || ctx >= LocalProvider::kHermesMinContext) {
         m_contextWarning->hide();
         m_contextWarning->clear();
+        if (m_apply) ui::describe(m_apply, tr("Use This Model…"),
+            tr("Set the Hermes default for new sessions: point Hermes's config.yaml at this server and model "
+               "(confirm + config backup first; new sessions use it)"));
         return;
     }
     const QLocale en(QLocale::English);
@@ -931,4 +1076,9 @@ void LocalProviderPanel::updateContextWarning() {
                                  "OLLAMA_CONTEXT_LENGTH=65536), then check again.")
                                   .arg(m_model->currentText(), en.toString(ctx), en.toString(LocalProvider::kHermesMinContext)));
     m_contextWarning->show();
+    if (m_apply) ui::describe(m_apply, tr("Use This Model…"),
+        tr("Hermes needs at least %1 tokens of context; this model is served with %2 — applying will be "
+           "refused until the server uses a bigger window").arg(
+               QLocale(QLocale::English).toString(LocalProvider::kHermesMinContext),
+               QLocale(QLocale::English).toString(ctx)));
 }

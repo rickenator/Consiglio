@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSignalSpy>
 #include <QSlider>
@@ -343,14 +344,23 @@ private slots:
         QVERIFY(client.newSession(m_root));
         QTRY_VERIFY_WITH_TIMEOUT(ready.count() >= 1, 15000);
 
-        // ACP config option change (e.g. model/reasoning/edits).
+        // A session-only model switch must not create a bogus ConfigHistory
+        // commit (config.yaml is never rewritten by a session model switch).
+        const int commitsBeforeModel = ConfigHistory::instance().history().size();
         QVERIFY(client.setConfigOption(QStringLiteral("model"), QStringLiteral("fake/large")));
         QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() >= 1, 10000);
         auto commits = ConfigHistory::instance().history();
+        QCOMPARE(commits.size(), commitsBeforeModel);
+
+        // A non-model ACP config option path still records a commit.
+        QVERIFY(client.setConfigOption(QStringLiteral("edit_approval_policy"), QStringLiteral("workspace_session")));
+        QTRY_VERIFY_WITH_TIMEOUT(succeeded.count() >= 2, 10000);
+        commits = ConfigHistory::instance().history();
         QVERIFY(!commits.isEmpty());
-        QVERIFY2(commits.first().message.contains(QStringLiteral("model:")), qPrintable(commits.first().message));
-        QVERIFY(commits.first().message.contains(QStringLiteral("fake/model")));
-        QVERIFY(commits.first().message.contains(QStringLiteral("fake/large")));
+        QVERIFY2(commits.first().message.contains(QStringLiteral("edit_approval_policy:")),
+                 qPrintable(commits.first().message));
+        QVERIFY(commits.first().message.contains(QStringLiteral("ask")));
+        QVERIFY(commits.first().message.contains(QStringLiteral("workspace_session")));
 
         // /approvals quiet command path.
         const int token = client.runQuietCommand(QStringLiteral("/approvals manual"));
@@ -973,6 +983,20 @@ private slots:
         QVERIFY(dlg.configHistoryStatus().contains(QStringLiteral("No configuration versions yet")));
         auto *restore = dlg.findChild<QPushButton *>(QStringLiteral("configHistoryRestore"));
         QVERIFY(!restore->isEnabled());
+        dlg.resize(720, 480);
+        dlg.show();
+        QTest::qWait(60);
+        QVERIFY(restore->isVisible());
+        QRect buttonRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size());
+        QTest::qWaitFor([&]() {
+            buttonRect = QRect(restore->mapTo(&dlg, QPoint(0, 0)), restore->size());
+            return dlg.rect().contains(buttonRect);
+        }, 5000);
+        QVERIFY2(dlg.rect().contains(buttonRect),
+                 qPrintable(QStringLiteral("dlg=%1,%2 %3x%4 button=%5,%6 %7x%8")
+                                .arg(dlg.x()).arg(dlg.y()).arg(dlg.width()).arg(dlg.height())
+                                .arg(buttonRect.x()).arg(buttonRect.y())
+                                .arg(buttonRect.width()).arg(buttonRect.height())));
 
         if (!gitPresent() || isWindows()) { dlg.close(); return; }
         // Git unavailable -> fallback snapshot listed, warning in status.
@@ -1038,6 +1062,61 @@ private slots:
         QVERIFY(list->isVisible());
         Theme::instance().setScale(oldScale);
         dlg.close();
+    }
+
+    // #191: Restore… is visible and clickable (not wrapped/clipped) on the
+    // Config Versions page at compact sizes, and invokes the failsafe confirm.
+    void configVersionsRestoreActionVisibleAndClickableAtSmallSizes() {
+        if (!gitPresent()) QSKIP("git required");
+        QVERIFY(writeAll(hermesCfg(), sampleConfig(QStringLiteral("v1"))));
+        QVERIFY(ConfigHistory::instance().ensureInitialized().committed());
+        QVERIFY(writeAll(hermesCfg(), sampleConfig(QStringLiteral("v2"))));
+        QVERIFY(ConfigHistory::instance().snapshot(QStringLiteral("model.default: v1 -> v2")).committed());
+
+        FontSettings fonts;
+        for (const QSize &size : {QSize(720, 480), QSize(960, 680)}) {
+            SettingsDialog dlg(nullptr, &fonts);
+            dlg.resize(size);
+            dlg.show();
+            dlg.showPage(QStringLiteral("confighistory"));
+            dlg.refreshConfigHistory();
+            QTest::qWait(80);
+            QCoreApplication::processEvents();
+            auto *restore = dlg.findChild<QPushButton *>(QStringLiteral("configHistoryRestore"));
+            QVERIFY(restore);
+            QVERIFY2(restore->isEnabled(), "Restore… should be enabled with history entries");
+            QVERIFY2(restore->isVisible(), "Restore… button is hidden");
+            QVERIFY(restore->width() > 0 && restore->height() > 0);
+            QScrollArea *scroll = nullptr;
+            for (QScrollArea *s : dlg.findChildren<QScrollArea *>()) {
+                if (s->widget() && s->widget()->isAncestorOf(restore)) { scroll = s; break; }
+            }
+            QVERIFY2(scroll, "Config Versions page scroll area not found");
+            scroll->ensureWidgetVisible(restore);
+            QCoreApplication::processEvents();
+            const QRect inViewport(restore->mapTo(scroll->viewport(), QPoint(0, 0)), restore->size());
+            QVERIFY2(scroll->viewport()->rect().intersects(inViewport),
+                     "Restore… button is outside the visible page viewport");
+            const QRect inDialog(restore->mapTo(&dlg, QPoint(0, 0)), restore->size());
+            QVERIFY2(dlg.rect().contains(inDialog), "Restore… button clipped outside the dialog");
+            QRect visibleInViewport = inViewport.intersected(scroll->viewport()->rect());
+            QVERIFY2(visibleInViewport.width() >= restore->width() / 2
+                         && visibleInViewport.height() >= restore->height() / 2,
+                     "Restore… button is mostly clipped");
+
+            // Clicking it runs the restore confirmation path (cancel writes nothing).
+            int asked = 0;
+            ConfigHistory::setRestoreConfirmHandler([&](QWidget *, const ConfigHistory::Commit &) {
+                ++asked;
+                return false;
+            });
+            QTest::mouseClick(restore, Qt::LeftButton);
+            QTRY_VERIFY_WITH_TIMEOUT(asked == 1, 3000);
+            QVERIFY(dlg.configHistoryStatus().contains(QStringLiteral("Nothing was restored")));
+            ConfigHistory::setRestoreConfirmHandler({});
+            dlg.close();
+            QTest::qWait(30);
+        }
     }
 
     // Visual check harness (run manually with CONSIGLIO_CONFHIST_SHOTS_DIR set):
