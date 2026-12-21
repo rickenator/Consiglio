@@ -269,3 +269,74 @@ pages never land in a command dialog.
 
 Dynamic, natural-language generation of command references and descriptions
 is a future note, not part of this pass.
+
+
+## What ships now (updated December 2026, after the Hermes 0.23.3 command QA)
+
+This section supersedes older rows above where they disagree. It describes the
+desktop client as merged in #94, #96 and #97. Nothing here pins a Hermes
+version: subcommand spellings come from the live `/commands` args hint when
+Hermes sends one, and the 0.23.3 spelling is only the fallback.
+
+### What Hermes serves over ACP
+
+Over ACP, Hermes 0.23.3 (and 1.0.x) answers many registry commands with a
+normal reply that is really a refusal: `/x is not available on the shared
+gateway yet. Parity table: …`. This applies to `/save`, `/export`, `/import`,
+`/skills …`, `/cron`, `/snapshot`, `/rollback`, `/agents`, `/plugins`,
+`/subscription`, `/reload*`, `/memory write-approval`, and the gateway
+commands. Other refusals look like `(._.) No user message found to undo.`,
+`/fast is only available for …`, `/branch: use your editor's fork session
+action`, `Usage: /…` and `Unknown personality: …`.
+
+Consiglio detects these replies (`CommandUi::refusalOf`). The dialog then
+shows Hermes's sentence in its error banner and stays open instead of closing
+as if the command had worked.
+
+### Where the behaviour differs from the rows above
+
+| Command | Behaviour now |
+| --- | --- |
+| `queue` | Over ACP, `/queue …` submits its argument as the next prompt. There is no list or clear. Consiglio keeps its **own** prompt queue: the Queue dialog edits it, and Save sends the prompts one at a time, each as a visible turn after the previous one finishes. A cancelled turn holds the queue. Opening the dialog sends nothing. |
+| `steer` | With an argument, `/steer <text>` is sent as before. |
+| `goal`, `subgoal` | Set uses `/goal -- <text>`. That spelling comes from the catalog hint, and set/draft run as **visible** turns because Hermes starts working on the goal. Subgoals use `/subgoal <text>` to add and `/subgoal remove N` to remove. |
+| `heartbeat` | `/heartbeat every <interval> <prompt>`. Save needs both an interval and a prompt, and shows a review step (key, current value, new value) before sending. |
+| `branch` | Uses ACP `session/fork` when the agent advertises it. By default Consiglio switches to the new branch and names it with `/title`. "Stay on this session" leaves the branch in the session list. On an agent without fork support, the quiet `/branch` is sent instead. |
+| `debug` | The seed is `/debug local`, which renders the report. Upload sends `/debug upload`. |
+| `usage` | Shows the `/usage` report. |
+| `subscription`, `topup` | **Open portal** is enabled only for a real billing URL, never for a refusal's documentation link. |
+| `model` "also save as default" | The session switch is always `--session`. The follow-up `/model <id> --global` is rejected by Hermes over ACP (`unsupported_model_options`), and that reason is now shown. Persisting the default through `hermes config set model.default`, with confirm and a timestamped backup, is still to come (see below). |
+| `skills` | Search, inspect and install run the local hermes CLI: `hermes skills search <q> --json --limit 25` (results become the list), `hermes skills inspect <id>`, and `hermes skills install <id> --yes`. Approve/reject of pending writes still go over ACP. The write-approval gate (`approval on/off`) is refused over ACP and is still to come. |
+| `export`, `import` | Native forms that run `hermes profile export <name> [-o path]` (a blank name means `default`) and `hermes profile import <archive> [--name n]`. |
+| Gateway-only commands | `start`, `topic`, `pause`, `approve`, `deny`, `sethome`, `restart`, `platform`, `egress`, `discard`, `handoff` and `wake` are labelled "(gateway only)" in menus and "Gateway only" in the palette. |
+| `voice` | Labelled "(voice)" / "Voice": voice chat belongs to the Hermes terminal. |
+
+### Reaching dialogs and typing commands
+
+- Every command that has a native dialog is listed in its menu group and in
+  the palette, even when this Hermes version doesn't list it in `/commands`
+  (for example `export`, `import`, `cron`, `snapshot`, `plugins`, `toolsets`,
+  `subscription`, `reload`).
+- A `/command` typed, pasted or recalled in the composer, or sent from the
+  Command console, opens that command's dialog when it has one. Unknown
+  commands still go to chat from the console. A path such as `/usr/bin/env`
+  is not treated as a command.
+- `/` typed at the start of the composer inserts the character and opens the
+  compact command suggestion menu while the line is command-like, without
+  taking focus (typing continues in the composer; Enter runs the highlighted
+  row; Esc closes and keeps the line). A `/` inside prose or a path
+  (`http://`, `and/or`, `/home/rick/x`) stays literal text. An explicit
+  folder-open button beside Commands opens the workspace/remote-aware file
+  picker at the cursor; Commands/Ctrl+K still opens the full palette.
+
+### Setting changes and Hermes config
+
+A dialog that declares a pending change shows a review step on the first
+Save: key, current value and new value. Nothing is sent until **Confirm
+change**. Cancel acts as Back and sends nothing. Heartbeat uses this today.
+
+Changes that write Hermes's `config.yaml` take a timestamped backup first and
+snapshot/commit through `HermesConfig` / `ConfigHistory`, keeping raw secrets
+out of history. That covers the memory/skills write-approval gate and model
+default; persistent pickers use the same path. Consiglio never edits the file
+itself and never overwrites an existing Hermes setup.

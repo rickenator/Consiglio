@@ -363,10 +363,10 @@ private slots:
         CommandCatalog::Command expProf;
         expProf.name = QStringLiteral("export");
         CommandHostDialog exportDlg(CommandUi::planFor(QStringLiteral("export")), expProf);
-        QVERIFY(!exportDlg.saveButton()->isEnabled());   // "hermes profile export" needs the name
-        QCOMPARE(exportDlg.commandLine(), QString("/export"));
-        exportDlg.setProfileName(QStringLiteral("work"));
         QVERIFY(exportDlg.saveButton()->isEnabled());
+        QCOMPARE(exportDlg.commandLine(), QString("/export"));
+        QCOMPARE(exportDlg.applyRequest().cliArgs, QStringList({"profile", "export", "default"}));   // blank = default profile
+        exportDlg.setProfileName(QStringLiteral("work"));
         QCOMPARE(exportDlg.applyRequest().method, CommandApply::HermesCli);
         QCOMPARE(exportDlg.applyRequest().cliArgs, QStringList({"profile", "export", "work"}));
         exportDlg.setArchivePath(QStringLiteral("/tmp/work.tar.gz"));

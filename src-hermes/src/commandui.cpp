@@ -998,8 +998,8 @@ void CommandHostDialog::buildExportForm() {
     m_profileName = new QLineEdit(body);
     m_profileName->setObjectName(QStringLiteral("commandProfileName"));
     m_profileName->setClearButtonEnabled(true);
-    m_profileName->setPlaceholderText(tr("Leave blank for the active profile"));
-    ui::describe(m_profileName, tr("Profile"), tr("Profile to export; leave blank for the active profile"));
+    m_profileName->setPlaceholderText(tr("Leave blank for the default profile"));
+    ui::describe(m_profileName, tr("Profile"), tr("Profile to export; leave blank for the default profile"));
     layout->addWidget(m_profileName);
     layout->addWidget(section(tr("Archive path (optional)"), body));
     auto *row = new QHBoxLayout();

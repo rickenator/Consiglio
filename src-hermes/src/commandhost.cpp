@@ -359,6 +359,7 @@ public:
         m_shell = &shell;
         shell.buildExportForm();
     }
+    bool dirty() const override { return true; }   // blank profile = the default profile
     QString line() const override {
         if (!m_shell) return slash();
         QString l = slash();
@@ -367,10 +368,6 @@ public:
             l += QStringLiteral(" -o ") + m_shell->archivePath();
         return l;
     }
-    bool dirty() const override {
-        // "hermes profile export" needs the profile name.
-        return m_shell && !m_shell->profileName().trimmed().isEmpty();
-    }
     CommandApplyRequest request() const override {
         // Hermes 0.23/1.0 refuse /export over ACP; the CLI does it.
         CommandApplyRequest req = CommandHost::request();
@@ -378,7 +375,8 @@ public:
         req.cliKind = QStringLiteral("profile-export");
         if (m_shell) {
             req.cliArgs = QStringList{QStringLiteral("profile"), QStringLiteral("export"),
-                                      m_shell->profileName().trimmed()};
+                                      m_shell->profileName().trimmed().isEmpty()
+                                          ? QStringLiteral("default") : m_shell->profileName().trimmed()};
             if (!m_shell->archivePath().trimmed().isEmpty())
                 req.cliArgs << QStringLiteral("-o") << m_shell->archivePath().trimmed();
         }
