@@ -2155,7 +2155,7 @@ private slots:
         QVERIFY(pathBtn);
         pathBtn->click();
 
-        auto *picker = ch->findChild<FilePicker *>();
+        auto *picker = w->findChild<FilePicker *>();
         QVERIFY(picker);
         QVERIFY(picker->isVisible());
         QListWidgetItem *row = nullptr;
