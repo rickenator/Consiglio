@@ -10,6 +10,7 @@
 
 class QAction;
 class QKeySequence;
+class QTextEdit;
 
 // Small shared UI helpers so every control gets the same treatment: themed
 // icon, tooltip that names its shortcut, accessible name.
@@ -32,6 +33,10 @@ QToolButton *iconButton(const QString &icon, const QString &tooltip, QWidget *pa
 // labels and stylesheet fonts otherwise leave it clipped) and keep it from
 // being shrunk below that.
 void fitOnShow(QWidget *dialog);
+// Re-fit a shown dialog after its content changed (a status line or log
+// appeared): grows (or shrinks) its height to what the layout needs at the
+// current width, capped at the screen, so nothing is clipped.
+void refit(QWidget *dialog);
 
 // A label whose text is elided to its width (full text in the tooltip).
 class ElidedLabel : public QLabel {
@@ -45,6 +50,8 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent *e) override;
+    void showEvent(QShowEvent *e) override;
+    void changeEvent(QEvent *e) override;
 
 private:
     void updateElided();
@@ -135,5 +142,10 @@ QString displayChoice(const QString &s);
 // Allow a long identifier or path to wrap: zero-width spaces after
 // separators and every `chunk` characters of an unbroken run.
 QString softWrap(const QString &s, int chunk = 16);
+
+// Keep Hermes's single-newline line breaks when rendering Markdown in a
+// QTextEdit, and render GitHub-flavoured Markdown (bold/italic/code/lists).
+QString markdownForDisplay(const QString &md);
+void renderMarkdown(QTextEdit *edit, const QString &text);
 
 } // namespace ui

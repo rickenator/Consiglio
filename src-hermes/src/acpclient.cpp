@@ -1,5 +1,6 @@
 #include "acpclient.h"
 #include "acptransport.h"
+#include "confighistory.h"
 #include "sessioncatalog.h"
 #include "hermessetup.h"
 
@@ -24,9 +25,47 @@ QString textOfContentBlocks(const QJsonArray &blocks) {
         const auto co = c.toObject();
         if (co.value("type").toString() == QLatin1String("content")) {
             text += co.value("content").toObject().value("text").toString();
+        } else if (co.value("type").toString() == QLatin1String("text")) {
+            text += co.value("text").toString();
         }
     }
     return text;
+}
+
+// One ACP ContentBlock (or nested {"type":"content","content":{...}} block)
+// reduced to image payloads. Hermes uses {"type":"image","data":<base64>,
+// "mimeType":...} for image blocks in agent messages and tool results.
+struct AcpImageBlock {
+    QByteArray data;   // decoded raw image bytes
+    QString mimeType;
+};
+
+void appendImageBlocks(const QJsonObject &block, QList<AcpImageBlock> &out) {
+    const QString type = block.value("type").toString();
+    if (type == QLatin1String("content")) {
+        appendImageBlocks(block.value("content").toObject(), out);
+        return;
+    }
+    if (type != QLatin1String("image")) return;
+    const QString b64 = block.value("data").toString();
+    if (b64.isEmpty()) return;
+    const QByteArray bytes = QByteArray::fromBase64(b64.toLatin1());
+    if (bytes.isEmpty()) return;
+    QString mime = block.value("mimeType").toString();
+    if (mime.isEmpty()) mime = block.value("mime_type").toString();
+    out.append(AcpImageBlock{bytes, mime});
+}
+
+QList<AcpImageBlock> imageBlocksOfContent(const QJsonObject &content) {
+    QList<AcpImageBlock> out;
+    appendImageBlocks(content, out);
+    return out;
+}
+
+QList<AcpImageBlock> imageBlocksOfContent(const QJsonArray &blocks) {
+    QList<AcpImageBlock> out;
+    for (const auto &c : blocks) appendImageBlocks(c.toObject(), out);
+    return out;
 }
 
 qint64 toInt64(const QJsonValue &v) {
@@ -98,10 +137,14 @@ QString AcpClient::transportDescription() const {
 // ─── Process lifecycle ────────────────────────────────────────────────────
 
 bool AcpClient::launch(const QString &executable) {
-    m_requestedExecutable = executable;
+    setRequestedExecutable(executable);
     m_restartAttempt = 0;
     if (m_restartTimer) m_restartTimer->stop();
     return launchInternal();
+}
+
+void AcpClient::setRequestedExecutable(const QString &executable) {
+    m_requestedExecutable = executable;
 }
 
 bool AcpClient::launchInternal() {
@@ -129,6 +172,16 @@ bool AcpClient::launchInternal() {
         m_transport = new SshProcessTransport(m_remoteHost, m_sshOptions, m_remoteExe, this);
     } else {
         m_resolvedExecutable = resolveExecutable(m_requestedExecutable);
+        const QString problem = HermesSetup::executableProblem(m_resolvedExecutable);
+        if (!problem.isEmpty()) {
+            const QString msg = !m_requestedExecutable.trimmed().isEmpty()
+                ? tr("The Hermes executable override “%1” can't be used: %2 "
+                     "Check Settings → Hermes Agent, or clear the override.")
+                      .arg(m_resolvedExecutable, problem)
+                : tr("Hermes isn't installed: %1").arg(problem);
+            emit errorOccurred(msg);
+            return false;
+        }
         m_transport = new LocalProcessTransport(m_resolvedExecutable, this);
     }
 
@@ -201,6 +254,22 @@ void AcpClient::shutdown() {
     resetSessionState();
 }
 
+bool AcpClient::isTransportRunning() const {
+    return m_transport && m_transport->isRunning();
+}
+
+void AcpClient::prepareRelaunch() {
+    if (!isTransportRunning()) return;
+    if (!m_sessionId.isEmpty()) {
+        m_restoreSessionId = m_sessionId;
+        m_restoreCwd = m_sessionCwd;
+    }
+    if (m_restartTimer) m_restartTimer->stop();
+    cancelPendingPermissions(false);
+    stopProcess();
+    resetSessionState();
+}
+
 void AcpClient::restartAgent() {
     if (!m_sessionId.isEmpty()) {
         m_restoreSessionId = m_sessionId;
@@ -212,7 +281,14 @@ void AcpClient::restartAgent() {
     stopProcess();
     resetSessionState();
     m_restartAttempt = 0;
-    if (!launchInternal()) scheduleRestart();
+    if (!launchInternal()) {
+        // A missing/bad executable emits a specific error in launchInternal();
+        // retrying the same path cannot fix it. A process that started and then
+        // died is handled by onTransportExited(), which schedules its own retry.
+        if (!isRemote() && !HermesSetup::executableProblem(resolveExecutable(m_requestedExecutable)).isEmpty())
+            return;
+        scheduleRestart();
+    }
 }
 
 void AcpClient::setAutoRestart(bool enabled) {
@@ -239,7 +315,11 @@ void AcpClient::scheduleRestart() {
         m_restartTimer->setSingleShot(true);
         connect(m_restartTimer, &QTimer::timeout, this, [this]() {
             if (m_stopping || (m_transport && m_transport->isRunning())) return;
-            if (!launchInternal()) scheduleRestart();
+            if (!launchInternal()) {
+                if (isRemote()
+                    || HermesSetup::executableProblem(resolveExecutable(m_requestedExecutable)).isEmpty())
+                    scheduleRestart();
+            }
         });
     }
     emit agentRestarting(m_restartAttempt, delay);
@@ -307,6 +387,7 @@ void AcpClient::abandonActiveSession() {
 bool AcpClient::newSession(const QString &cwd) {
     if (!m_connected) return false;
     m_restoreSessionId.clear();
+    m_openedExisting = false;
     abandonActiveSession();
     QJsonObject params;
     params["cwd"] = cwd;
@@ -354,7 +435,14 @@ bool AcpClient::openSession(const QString &sessionId, const QString &cwd, bool r
     m_openingSessionId = sessionId;
     m_openingNew = false;
     m_openingRestore = restoring;
+    m_openedExisting = true;
     m_sessionCwd = cwd;
+    // session/resume and session/load stream the saved transcript back as
+    // session/update notifications before answering. That is true for every
+    // resume (startup/rail reopen as well as reconnect), so collect the replay
+    // every time instead of letting it append onto the transcript as live
+    // chunks (and dropping user_message_chunk turns).
+    emit sessionRestoreStarted(sessionId);
     return sendRequest(m_nextReqId++, method, params, kind);
 }
 
@@ -417,8 +505,31 @@ bool AcpClient::sendPrompt(const QString &text) {
 
 int AcpClient::runQuietCommand(const QString &text) {
     if (!m_sessionReady || text.trimmed().isEmpty()) return 0;
+    const QString trimmed = text.trimmed();
+    // Configuration-changing commands must be backed up before they run.
+    if (!isRemote()) {
+        const QString cmd = trimmed.section(QLatin1Char(' '), 0, 0).toLower();
+        const bool mutatesConfig = cmd == QLatin1String("/approvals") || cmd == QLatin1String("/personality")
+            || cmd == QLatin1String("/busy") || cmd == QLatin1String("/autoprune")
+            || (cmd == QLatin1String("/model") && trimmed.contains(QLatin1String("--global")));
+        if (mutatesConfig) {
+            const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
+                QStringLiteral("Snapshot before %1").arg(trimmed));
+            if (!prep.ok()) return 0;
+        }
+    }
     const int token = ++m_nextQuietToken;
-    m_quietQueue.append(QuietJob{text, token});
+    m_quietQueue.append(QuietJob{text, token, false});
+    pumpQuietQueue();
+    return token;
+}
+
+int AcpClient::runSteerCommand(const QString &text) {
+    if (!m_sessionReady || text.trimmed().isEmpty()) return 0;
+    const int token = ++m_nextQuietToken;
+    // Steer has to go in front of queued discovery/seed commands and is
+    // allowed to run beside the active prompt.
+    m_quietQueue.prepend(QuietJob{text, token, true});
     pumpQuietQueue();
     return token;
 }
@@ -427,15 +538,19 @@ bool AcpClient::hasQuietWork() const { return m_quietReqId >= 0 || !m_quietQueue
 
 void AcpClient::pumpQuietQueue() {
     // One prompt at a time per session: wait for the user's turn (or another
-    // quiet command) to finish first.
-    if (m_quietReqId >= 0 || m_busy || !m_sessionReady || m_quietQueue.isEmpty()) {
+    // quiet command) to finish first — except an urgent steer, which must
+    // reach the running turn.
+    if (m_quietReqId >= 0 || !m_sessionReady || m_quietQueue.isEmpty()) {
         return;
     }
+    if (m_busy && !m_quietQueue.first().urgent) return;
     const QuietJob next = m_quietQueue.takeFirst();
     m_quietToken = next.token;
+    m_quietUrgent = next.urgent;
     if (!dispatchPrompt(next.text, true)) {
         const int token = m_quietToken;
         m_quietToken = 0;
+        m_quietUrgent = false;
         emit quietCommandFinished(next.text, QString(), false, token);
     }
 }
@@ -446,8 +561,32 @@ void AcpClient::finishQuiet(bool ok) {
     const int token = m_quietToken;
     m_quietReqId = -1;
     m_quietToken = 0;
+    m_quietUrgent = false;
     m_quietCommand.clear();
     m_quietOutput.clear();
+    // Record configuration-changing slash commands in the config history with
+    // a message describing the operation. The command output is also ingested
+    // by the normal command UI path.
+    const QString trimmed = command.trimmed();
+    if (ok && !trimmed.isEmpty() && !isRemote()) {
+        const QString cmd = trimmed.section(QLatin1Char(' '), 0, 0).toLower();
+        const QString arg = trimmed.section(QLatin1Char(' '), 1).trimmed();
+        QString msg;
+        if (cmd == QLatin1String("/approvals") && !arg.isEmpty())
+            msg = QStringLiteral("/approvals: %1").arg(arg);
+        else if (cmd == QLatin1String("/personality") && !arg.isEmpty())
+            msg = QStringLiteral("/personality: %1").arg(arg);
+        else if (cmd == QLatin1String("/busy") && !arg.isEmpty())
+            msg = QStringLiteral("/busy: %1").arg(arg);
+        else if (cmd == QLatin1String("/autoprune") && !arg.isEmpty())
+            msg = QStringLiteral("/autoprune: %1").arg(arg);
+        else if (cmd == QLatin1String("/model") && trimmed.contains(QLatin1String("--global"))) {
+            const QString model = trimmed.section(QLatin1Char(' '), 1, 1);
+            msg = QStringLiteral("model.default -> %1").arg(model);
+        }
+        if (!msg.isEmpty())
+            ConfigHistory::instance().snapshot(msg, true);
+    }
     emit quietCommandFinished(command, output, ok, token);
     if (m_hasDeferredPrompt) {
         const QString text = m_deferredPrompt;
@@ -490,8 +629,34 @@ bool AcpClient::dispatchPrompt(const QString &text, bool quiet) {
 QList<AcpClient::ConfigOption> AcpClient::configOptions() const { return m_configOptions; }
 QList<AcpClient::SessionMode> AcpClient::sessionModes() const { return m_modes; }
 QString AcpClient::currentModeId() const { return m_currentMode; }
+QString AcpClient::currentModelId() const { return m_currentModelId; }
 QList<AcpClient::AuthMethod> AcpClient::authMethods() const { return m_authMethods; }
 QString AcpClient::sessionCwd() const { return m_sessionCwd; }
+
+void AcpClient::adoptSessionConfig(const QList<ConfigOption> &options, const QList<SessionMode> &modes,
+                                   const QString &currentMode, const QStringList &models,
+                                   const QString &currentModelId) {
+    bool changed = false;
+    if (!options.isEmpty()) {
+        m_configOptions = options;
+        changed = true;
+    }
+    if (!modes.isEmpty()) {
+        m_modes = modes;
+        changed = true;
+        emit modesChanged();
+    }
+    if (!currentMode.isEmpty()) {
+        m_currentMode = currentMode;
+        changed = true;
+    }
+    if (!models.isEmpty()) m_models = models;
+    if (!currentModelId.isEmpty()) m_currentModelId = currentModelId;
+    if (changed) {
+        rememberSessionConfig();
+        emit configOptionsChanged();
+    }
+}
 
 bool AcpClient::setConfigOption(const QString &configId, const QString &value) {
     if (!m_sessionReady) return false;
@@ -502,6 +667,18 @@ bool AcpClient::setConfigOption(const QString &configId, const QString &value) {
     if (index < 0) return false;
     const QString previous = m_configOptions[index].currentValue;
     if (previous == value) return true;
+    // The session model is session-scoped in Hermes (session/set_model); a
+    // switch here never rewrites config.yaml, so it must not create a config
+    // history snapshot/commit. Global default changes go through HermesConfig.
+    if (!isRemote() && configId != QLatin1String("model")) {
+        const ConfigHistory::Result prep = ConfigHistory::instance().prepareWrite(
+            QStringLiteral("Snapshot before changing %1").arg(configId));
+        if (!prep.ok()) {
+            emit configChangeFailed(configId, QStringLiteral("Couldn't back up the configuration before "
+                                                             "changing it: %1").arg(prep.error));
+            return false;
+        }
+    }
     QJsonObject params;
     params["sessionId"] = m_sessionId;
     params["configId"] = configId;
@@ -538,7 +715,9 @@ void AcpClient::parseConfigOptions(const QJsonArray &options) {
         opt.description = o.value("description").toString();
         opt.category = o.value("category").toString();
         opt.type = o.value("type").toString();
-        opt.currentValue = o.value("currentValue").toVariant().toString();
+        const QJsonObject oo = o;
+        opt.currentValue = (oo.contains("currentValue") ? oo.value("currentValue")
+                                                        : oo.value("current_value")).toVariant().toString();
         // Choices may be flat ({value,name}) or grouped ({group,name,options}).
         for (const auto &c : o.value("options").toArray()) {
             const QJsonObject co = c.toObject();
@@ -561,13 +740,76 @@ void AcpClient::parseConfigOptions(const QJsonArray &options) {
         if (!opt.id.isEmpty()) parsed.append(opt);
     }
     m_configOptions = parsed;
+    if (!parsed.isEmpty()) rememberSessionConfig();
+    emit configOptionsChanged();
+}
+
+void AcpClient::rememberSessionConfig() {
+    // Keep the catalogue under the session it belongs to, so a reconnect for
+    // the same session can re-apply it while a different session never gets it.
+    if (m_sessionId.isEmpty()) return;
+    if (m_configOptions.isEmpty() && m_modes.isEmpty() && m_models.isEmpty()) return;
+    if (m_savedSessionId != m_sessionId) {
+        m_savedConfigOptions.clear();
+        m_savedModes.clear();
+        m_savedMode.clear();
+        m_savedModels.clear();
+        m_savedModelId.clear();
+        m_savedSessionId = m_sessionId;
+    }
+    if (!m_configOptions.isEmpty()) m_savedConfigOptions = m_configOptions;
+    if (!m_modes.isEmpty()) {
+        m_savedModes = m_modes;
+        m_savedMode = m_currentMode;
+    }
+    if (!m_models.isEmpty()) {
+        m_savedModels = m_models;
+        m_savedModelId = m_currentModelId;
+    }
+}
+
+void AcpClient::restoreSessionConfig(const QString &sessionId) {
+    if (sessionId.isEmpty() || m_savedSessionId != sessionId) return;
+    if (m_configOptions.isEmpty() && !m_savedConfigOptions.isEmpty()) {
+        m_configOptions = m_savedConfigOptions;
+        emit configOptionsChanged();
+    }
+    if (m_modes.isEmpty() && !m_savedModes.isEmpty()) {
+        m_modes = m_savedModes;
+        m_currentMode = m_savedMode;
+        emit modesChanged();
+    }
+    if (m_models.isEmpty() && !m_savedModels.isEmpty()) {
+        m_models = m_savedModels;
+        if (m_currentModelId.isEmpty()) m_currentModelId = m_savedModelId;
+    }
+}
+
+void AcpClient::synthesizeModelConfigOption() {
+    // A reply can carry the model catalogue without full configOptions
+    // (session/resume on some agents). Expose a model picker from the
+    // catalogue so the toolbar still offers one; an agent that already sent
+    // a model option is left untouched.
+    if (m_models.isEmpty()) return;
+    for (const auto &o : qAsConst(m_configOptions))
+        if (o.category == QLatin1String("model") || o.id == QLatin1String("model")) return;
+    ConfigOption opt;
+    opt.id = QStringLiteral("model");
+    opt.name = tr("Model");
+    opt.category = QStringLiteral("model");
+    opt.type = QStringLiteral("select");
+    opt.currentValue = m_currentModelId;
+    for (const QString &model : qAsConst(m_models))
+        opt.choices.append(ConfigChoice{model, model, QString(), QString()});
+    m_configOptions.append(opt);
+    rememberSessionConfig();
     emit configOptionsChanged();
 }
 
 void AcpClient::parseSessionConfig(const QJsonObject &result) {
-    if (result.contains("configOptions") && result.value("configOptions").isArray()) {
-        parseConfigOptions(result.value("configOptions").toArray());
-    }
+    const QJsonValue configOptions = result.contains("configOptions")
+        ? result.value("configOptions") : result.value("config_options");
+    if (configOptions.isArray()) parseConfigOptions(configOptions.toArray());
     if (result.contains("modes") && result.value("modes").isObject()) {
         const QJsonObject modes = result.value("modes").toObject();
         m_modes.clear();
@@ -578,6 +820,7 @@ void AcpClient::parseSessionConfig(const QJsonObject &result) {
             if (!mode.id.isEmpty()) m_modes.append(mode);
         }
         m_currentMode = modes.value("currentModeId").toString();
+        if (!m_modes.isEmpty()) rememberSessionConfig();
         emit modesChanged();
     }
 }
@@ -673,6 +916,7 @@ bool AcpClient::canResumeSessions() const {
 }
 
 void AcpClient::resetSessionState() {
+    rememberSessionConfig();   // keep the picker catalogue for a reconnect resume
     if (m_promptReqId >= 0) m_pending.remove(QString::number(m_promptReqId));
     m_promptReqId = -1;
     m_sessionReady = false;
@@ -682,6 +926,7 @@ void AcpClient::resetSessionState() {
     m_openingNew = false;
     m_openingRestore = false;
     m_models.clear();
+    m_currentModelId.clear();
     const bool hadCommands = !m_commands.isEmpty();
     m_commands.clear();
     if (m_quietReqId >= 0) m_pending.remove(QString::number(m_quietReqId));
@@ -690,6 +935,7 @@ void AcpClient::resetSessionState() {
     const QList<QuietJob> droppedQueue = m_quietQueue;
     m_quietReqId = -1;
     m_quietToken = 0;
+    m_quietUrgent = false;
     m_quietCommand.clear();
     m_quietOutput.clear();
     m_quietQueue.clear();
@@ -759,6 +1005,13 @@ void AcpClient::cancelPendingPermissions(bool notifyAgent) {
         else m_permissions.remove(key);
         emit permissionCancelled(key);
     }
+}
+
+bool AcpClient::hasPendingModelChange() const {
+    for (auto it = m_configChanges.cbegin(); it != m_configChanges.cend(); ++it) {
+        if (!it->mode && it->id == QLatin1String("model")) return true;
+    }
+    return false;
 }
 
 // ─── Wire ─────────────────────────────────────────────────────────────────
@@ -856,8 +1109,17 @@ void AcpClient::handleAgentRequest(const QJsonObject &msg) {
             opt.kind = oo.value("kind").toString();
             if (!opt.optionId.isEmpty()) req.options.append(opt);
         }
-        const bool stale = !req.sessionId.isEmpty() && req.sessionId != m_sessionId;
-        if (req.key.isEmpty() || stale || req.options.isEmpty()) {
+        const bool stale = !req.sessionId.isEmpty() && req.sessionId != m_sessionId
+            && req.sessionId != m_openingSessionId;
+        // A guarded-model confirmation can arrive with an agent-side session
+        // alias while our own model switch is pending. Accept it so the user
+        // sees the card and can allow it instead of silently cancelling.
+        const bool modelConfirm = req.toolCallId.startsWith(QLatin1String("model-confirm-"))
+            || req.title.contains(QLatin1String("Context Switch"))
+            || req.title.contains(QLatin1String("Model Selection Warning"))
+            || req.title.contains(QLatin1String("Expensive Model Warning"))
+            || req.title.contains(QLatin1String("Data-Training Tier Warning"));
+        if (req.key.isEmpty() || (stale && !(modelConfirm && hasPendingModelChange())) || req.options.isEmpty()) {
             // Not ours to answer meaningfully: answer "cancelled" so the agent
             // isn't left waiting for its timeout.
             QJsonObject outcome;
@@ -881,6 +1143,34 @@ void AcpClient::handleAgentRequest(const QJsonObject &msg) {
                       QStringLiteral("Method not found: %1").arg(method));
 }
 
+QString AcpClient::describeError(int code, const QString &message, const QJsonValue &data) {
+    QString details;
+    if (data.isObject()) {
+        const QJsonObject o = data.toObject();
+        details = o.value(QStringLiteral("details")).toString();
+        if (details.isEmpty()) details = o.value(QStringLiteral("message")).toString();
+    } else if (data.isString()) {
+        details = data.toString();
+    }
+    details = details.trimmed();
+    if (code == -32603) {
+        if (details == QLatin1String("admitted_turn_failed"))
+            return QObject::tr("Hermes couldn't complete this request.");
+        if (details == QLatin1String("model_switch_cancelled"))
+            return QObject::tr("The model switch was cancelled.");
+        if (!details.isEmpty()) {
+            QString first = details.section(QLatin1Char('\n'), 0, 0).trimmed();
+            if (first.size() > 300) first = first.left(299) + QChar(0x2026);
+            return first;
+        }
+        if (message.isEmpty() || message.compare(QLatin1String("Internal error"), Qt::CaseInsensitive) == 0)
+            return QObject::tr("Hermes hit an internal error. Try again; if it keeps happening, run Doctor "
+                               "(Settings › Hermes Agent).");
+        return message;
+    }
+    return QStringLiteral("ACP error %1: %2").arg(code).arg(message);
+}
+
 void AcpClient::handleResponse(const QJsonObject &msg) {
     const QString key = idKey(msg.value("id"));
     if (!m_pending.contains(key)) return;  // stale or unknown: ignore
@@ -890,7 +1180,7 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         const auto e = msg.value("error").toObject();
         const int code = e.value("code").toInt();
         const QString text = e.value("message").toString();
-        const QString message = QStringLiteral("ACP error %1: %2").arg(code).arg(text);
+        const QString message = describeError(code, text, e.value("data"));
         switch (kind) {
         case ReqKind::Initialize:
             emit errorOccurred(QStringLiteral("Hermes ACP initialize failed: %1").arg(text));
@@ -909,6 +1199,7 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             m_openingNew = false;
             m_openingRestore = false;
             m_sessionReady = false;
+            m_recreatedFrom.clear();
             emit sessionFailed(message);
             return;
         case ReqKind::Prompt:
@@ -938,8 +1229,31 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
             emit forkFailed(text.isEmpty() ? message : text);
             return;
         case ReqKind::SetConfigOption:
+        case ReqKind::SetModel:
         case ReqKind::SetMode: {
             const ConfigChange change = m_configChanges.take(key);
+            const QString details = e.value("data").toObject().value("details").toString();
+            const QString low = (text + QLatin1Char(' ') + details).toLower();
+            const bool cancelled = details == QLatin1String("model_switch_cancelled")
+                || low.contains(QLatin1String("model_switch_cancelled"));
+            // Older/diverging agents may advertise a model catalogue without
+            // accepting session/set_config_option("model"). Fall back once to
+            // the dedicated ACP session/set_model method instead of rolling
+            // the selection back.
+            if (kind == ReqKind::SetConfigOption && !change.mode
+                && change.id == QLatin1String("model") && !change.fallbackTried && !cancelled
+                && !m_sessionId.isEmpty()) {
+                QJsonObject params;
+                params[QStringLiteral("sessionId")] = m_sessionId;
+                params[QStringLiteral("modelId")] = change.value;
+                const int id = m_nextReqId++;
+                if (sendRequest(id, QStringLiteral("session/set_model"), params, ReqKind::SetModel)) {
+                    ConfigChange retry = change;
+                    retry.fallbackTried = true;
+                    m_configChanges.insert(QString::number(id), retry);
+                    return;
+                }
+            }
             if (change.mode) {
                 if (m_currentMode == change.value) { m_currentMode = change.previous; emit modesChanged(); }
             } else {
@@ -950,7 +1264,8 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
                 }
                 emit configOptionsChanged();
             }
-            emit configChangeFailed(change.mode ? QStringLiteral("mode") : change.id, text);
+            emit configChangeFailed(change.mode ? QStringLiteral("mode") : change.id,
+                                    change.id == QLatin1String("model") ? message : text);
             return;
         }
         }
@@ -973,6 +1288,30 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
                                   .value("sessionProvenance").toObject();
             id = prov.value("acpSessionId").toString();
         }
+        if (id.isEmpty()
+            && (kind == ReqKind::ResumeSession || kind == ReqKind::LoadSession)
+            && !m_openingSessionId.isEmpty()) {
+            // Hermes only restores sessions with source=acp. For a CLI/tui/
+            // oneshot row session/resume builds an ephemeral session, then
+            // returns neither sessionId nor provenance (no DB row to describe),
+            // so the client used to keep the dead id and the agent answered
+            // every prompt with stopReason=refusal ("The model declined to
+            // answer."). Open a fresh ACP session instead.
+            const QString requested = m_openingSessionId;
+            bool found = false;
+            const QString source = SessionCatalog::sourceForId(
+                requested, SessionCatalog::defaultHermesHome(), &found);
+            if (found && source != QLatin1String("acp")) {
+                m_recreatedFrom = requested;
+                m_openingSessionId.clear();
+                m_openingNew = true;
+                QJsonObject params;
+                params["cwd"] = m_sessionCwd;
+                params["mcpServers"] = QJsonArray();
+                sendRequest(m_nextReqId++, "session/new", params, ReqKind::NewSession);
+                break;
+            }
+        }
         if (id.isEmpty()) id = m_openingSessionId;  // session/load returns no id
         const bool restoring = m_openingRestore;
         m_sessionId = id;
@@ -980,12 +1319,20 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         m_openingNew = false;
         m_openingRestore = false;
         m_models.clear();
+        m_currentModelId.clear();
         const auto models = result.value("models").toObject().value("availableModels").toArray();
         for (const auto &m : models) {
             const QString modelId = m.toObject().value("modelId").toString();
             if (!modelId.isEmpty()) m_models.append(modelId);
         }
+        m_currentModelId = result.value("models").toObject().value("currentModelId").toString();
         parseSessionConfig(result);
+        // session/resume and session/load often carry no configOptions (nor,
+        // for some agents, the model catalogue). Re-apply what this client
+        // last saw for the same session so a reconnected tab keeps its pickers.
+        restoreSessionConfig(m_sessionId);
+        synthesizeModelConfigOption();
+        if (!m_configOptions.isEmpty() || !m_modes.isEmpty()) rememberSessionConfig();
         m_sessionReady = !m_sessionId.isEmpty();
         if (!m_sessionReady) {
             emit sessionFailed(tr("Hermes did not return a session id."));
@@ -995,6 +1342,11 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         m_restoreCwd.clear();
         emit ready();
         if (restoring) emit sessionRestored(m_sessionId);
+        if (!m_recreatedFrom.isEmpty()) {
+            const QString old = m_recreatedFrom;
+            m_recreatedFrom.clear();
+            emit sessionRecreated(old);
+        }
         break;
     }
 
@@ -1021,14 +1373,33 @@ void AcpClient::handleResponse(const QJsonObject &msg) {
         // The spec says the reply carries the full option state; some Hermes
         // versions reply with an empty list, so only an actual list replaces
         // ours (the optimistic value already stands).
-        const QJsonArray options = result.value("configOptions").toArray();
-        if (!options.isEmpty()) parseConfigOptions(options);
+        const QJsonValue opts = result.contains("configOptions")
+            ? result.value("configOptions") : result.value("config_options");
+        if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
+        if (!isRemote() && change.id != QLatin1String("model"))
+            ConfigHistory::instance().snapshot(QStringLiteral("%1: %2 -> %3")
+                                                   .arg(change.id, change.previous, change.value), true);
         emit configChangeSucceeded(change.id);
         break;
     }
-    case ReqKind::SetMode:
-        m_configChanges.remove(key);
+    case ReqKind::SetModel: {
+        const ConfigChange change = m_configChanges.take(key);
+        const QJsonValue opts = result.contains("configOptions")
+            ? result.value("configOptions") : result.value("config_options");
+        if (opts.isArray() && !opts.toArray().isEmpty()) parseConfigOptions(opts.toArray());
+        const QString modelId = change.id.isEmpty() ? QStringLiteral("model") : change.id;
+        // session/set_model is session-only (never rewrites config.yaml): no
+        // bogus config-history commit for a tab's model switch.
+        emit configChangeSucceeded(modelId);
         break;
+    }
+    case ReqKind::SetMode: {
+        const ConfigChange change = m_configChanges.take(key);
+        if (!isRemote())
+            ConfigHistory::instance().snapshot(QStringLiteral("mode: %1 -> %2")
+                                                   .arg(change.previous, change.value), true);
+        break;
+    }
     case ReqKind::ForkSession: {
         QString child = result.value("sessionId").toString();
         if (child.isEmpty()) child = result.value("session_id").toString();
@@ -1085,17 +1456,28 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
 
     // While a hidden command runs, its reply is captured instead of shown;
     // anything else it might stream (thoughts, tool calls) is dropped.
-    const bool quiet = m_quietReqId >= 0 && m_promptReqId < 0;
+    // An urgent steer runs beside the active turn: capture its reply, but keep
+    // streaming the main turn's text to the conversation.
+    const bool quiet = m_quietReqId >= 0;
     if (kind == "agent_message_chunk") {
-        const QString text = update.value("content").toObject().value("text").toString();
+        const QJsonObject content = update.value("content").toObject();
+        const QString text = content.value("text").toString();
         if (quiet) m_quietOutput += text;
-        else emit messageChunk(text);
+        if (!text.isEmpty() && (!quiet || m_promptReqId >= 0)) emit messageChunk(text);
+        if (!quiet) {
+            for (const AcpImageBlock &img : imageBlocksOfContent(content))
+                emit messageImage(img.data, img.mimeType);
+        }
     } else if (kind == "agent_thought_chunk") {
         if (!quiet) emit thoughtChunk(update.value("content").toObject().value("text").toString());
-    } else if (quiet && (kind == "tool_call" || kind == "tool_call_update" || kind == "user_message_chunk")) {
+    } else if (kind == "user_message_chunk") {
+        if (!quiet) emit userMessageChunk(update.value("content").toObject().value("text").toString());
+    } else if (quiet && (kind == "tool_call" || kind == "tool_call_update")) {
         return;
     } else if (kind == "config_option_update" || kind == "config_options_update") {
-        if (update.value("configOptions").isArray()) parseConfigOptions(update.value("configOptions").toArray());
+        const QJsonValue opts = update.contains("configOptions")
+            ? update.value("configOptions") : update.value("config_options");
+        if (opts.isArray()) parseConfigOptions(opts.toArray());
     } else if (kind == "current_mode_update") {
         const QString mode = update.value("currentModeId").toString(update.value("modeId").toString());
         if (!mode.isEmpty() && mode != m_currentMode) { m_currentMode = mode; emit modesChanged(); }
@@ -1112,10 +1494,13 @@ void AcpClient::handleUpdate(const QJsonObject &params) {
         const QString toolKind = update.value("kind").toString();
         const QString status = update.value("status").toString();
         const QString text = textOfContentBlocks(update.value("content").toArray());
+        const QList<AcpImageBlock> images = imageBlocksOfContent(update.value("content").toArray());
         if (kind == "tool_call") {
             emit toolCallStarted(toolId, title, toolKind);
+            for (const AcpImageBlock &img : images) emit toolCallImage(toolId, img.data, img.mimeType);
         } else {
             emit toolCallUpdated(toolId, status, text);
+            for (const AcpImageBlock &img : images) emit toolCallImage(toolId, img.data, img.mimeType);
         }
     } else if (kind == "available_commands_update" || update.contains("availableCommands")) {
         // Hermes re-sends the full set.

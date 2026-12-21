@@ -12,7 +12,7 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Test)
+find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Network Test)
 
 # ─── ACP backend + command catalog (no widgets; shared by app and tests) ───
 add_library(HermesAcp STATIC
@@ -28,16 +28,20 @@ add_library(HermesAcp STATIC
     src/hermesremote.h
     src/hostmanager.cpp
     src/hostmanager.h
+    src/locations.cpp
+    src/locations.h
     src/localmodel.cpp
     src/localmodel.h
     src/appsandbox.cpp
     src/appsandbox.h
+    src/confighistory.cpp
+    src/confighistory.h
     src/sessioncatalog.cpp
     src/sessioncatalog.h
 )
 target_include_directories(HermesAcp PUBLIC src)
 target_compile_definitions(HermesAcp PUBLIC CONSIGLIO_HERMES_VERSION="${PROJECT_VERSION}")
-target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql)
+target_link_libraries(HermesAcp PUBLIC Qt5::Core Qt5::Sql Qt5::Network)
 
 # ─── UI library (everything but main(); linked by the app, GUI tests and the
 #     screenshot tour) ─────────────────────────────────────────────────────
@@ -47,6 +51,12 @@ add_library(HermesUi STATIC
     src/uiutil.h
     src/theme.cpp
     src/theme.h
+    src/syntax.cpp
+    src/syntax.h
+    src/media.cpp
+    src/media.h
+    src/spellcheck.cpp
+    src/spellcheck.h
     src/chatpane.cpp
     src/chatpane.h
     src/commandpalette.cpp
@@ -62,6 +72,14 @@ add_library(HermesUi STATIC
     src/commandlivehosts.h
     src/hermescli.cpp
     src/hermescli.h
+    src/hermesconfig.cpp
+    src/hermesconfig.h
+    src/localprovider.cpp
+    src/localprovider.h
+    src/providerstate.cpp
+    src/providerstate.h
+    src/localproviderpanel.cpp
+    src/localproviderpanel.h
     src/settingsdialog.cpp
     src/settingsdialog.h
     src/sessionrail.cpp
@@ -78,15 +96,31 @@ add_library(HermesUi STATIC
     src/remotemount.h
     src/filepane.cpp
     src/filepane.h
+    src/workspacepicker.cpp
+    src/workspacepicker.h
     src/fontsettings.cpp
     src/fontsettings.h
     src/mainwindow.cpp
     src/mainwindow.h
     src/hermessetupdialog.cpp
     src/hermessetupdialog.h
+    src/installprocess.cpp
+    src/installprocess.h
 )
 target_include_directories(HermesUi PUBLIC src)
-target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg HermesAcp)
+target_link_libraries(HermesUi PUBLIC Qt5::Core Qt5::Gui Qt5::Widgets Qt5::Svg Qt5::Network HermesAcp)
+
+# Optional inline video playback. Present in the standard Qt 5 desktop builds;
+# when absent the app still builds and shows a poster/open-externally card.
+find_package(Qt5 QUIET COMPONENTS Multimedia MultimediaWidgets)
+if(TARGET Qt5::Multimedia AND TARGET Qt5::MultimediaWidgets)
+    set(CONSIGLIO_HAS_MULTIMEDIA 1)
+    target_compile_definitions(HermesUi PUBLIC CONSIGLIO_HAS_MULTIMEDIA=1)
+    target_link_libraries(HermesUi PUBLIC Qt5::Multimedia Qt5::MultimediaWidgets)
+    message(STATUS "Inline video playback: Qt5Multimedia enabled")
+else()
+    message(STATUS "Inline video playback: Qt5Multimedia not found — video shows a fallback card")
+endif()
 
 # ─── Main application ──────────────────────────────────────────────────────
 set(APP_PLATFORM_SOURCES)
@@ -172,6 +206,18 @@ target_link_libraries(test_hermessetup PRIVATE Qt5::Test HermesUi)
 add_test(NAME HermesSetupTests COMMAND test_hermessetup)
 set_tests_properties(HermesSetupTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+add_executable(test_localprovider tests/test_localprovider.cpp)
+target_link_libraries(test_localprovider PRIVATE Qt5::Test Qt5::Network HermesUi)
+target_compile_definitions(test_localprovider PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+add_test(NAME LocalProviderTests COMMAND test_localprovider)
+set_tests_properties(LocalProviderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_providerstate tests/test_providerstate.cpp)
+target_link_libraries(test_providerstate PRIVATE Qt5::Test Qt5::Network HermesUi)
+target_compile_definitions(test_providerstate PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+add_test(NAME ProviderStateTests COMMAND test_providerstate)
+set_tests_properties(ProviderStateTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(test_sessioncatalog tests/test_sessioncatalog.cpp)
 target_link_libraries(test_sessioncatalog PRIVATE Qt5::Test Qt5::Sql HermesAcp)
 add_test(NAME SessionCatalogTests COMMAND test_sessioncatalog)
@@ -205,12 +251,49 @@ add_executable(test_hostmanager tests/test_hostmanager.cpp)
 target_link_libraries(test_hostmanager PRIVATE Qt5::Test HermesAcp)
 add_test(NAME HostManagerTests COMMAND test_hostmanager)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_locations.cpp")
+    add_executable(test_locations tests/test_locations.cpp)
+    target_link_libraries(test_locations PRIVATE Qt5::Test HermesUi)
+    add_test(NAME LocationsTests COMMAND test_locations)
+    set_tests_properties(LocationsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" LABELS posix)
+endif()
+
 add_executable(test_hermesremote tests/test_hermesremote.cpp)
 target_link_libraries(test_hermesremote PRIVATE Qt5::Test HermesAcp)
 add_test(NAME HermesRemoteTests COMMAND test_hermesremote)
 
 add_executable(setuptour tests/setuptour.cpp)
 target_link_libraries(setuptour PRIVATE Qt5::Test HermesUi)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_syntax.cpp")
+    add_executable(test_syntax tests/test_syntax.cpp)
+    target_link_libraries(test_syntax PRIVATE Qt5::Test HermesUi)
+    add_test(NAME SyntaxTests COMMAND test_syntax)
+    set_tests_properties(SyntaxTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_confighistory.cpp")
+    add_executable(test_confighistory tests/test_confighistory.cpp)
+    target_link_libraries(test_confighistory PRIVATE Qt5::Test HermesUi)
+    target_compile_definitions(test_confighistory PRIVATE FAKE_ACP_SCRIPT="${FAKE_ACP}")
+    add_test(NAME ConfigHistoryTests COMMAND test_confighistory)
+    set_tests_properties(ConfigHistoryTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_spellcheck.cpp")
+    add_executable(test_spellcheck tests/test_spellcheck.cpp)
+    target_link_libraries(test_spellcheck PRIVATE Qt5::Test HermesUi)
+    add_test(NAME SpellCheckTests COMMAND test_spellcheck)
+    set_tests_properties(SpellCheckTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_media.cpp")
+    add_executable(test_media tests/test_media.cpp)
+    target_link_libraries(test_media PRIVATE Qt5::Test HermesUi)
+    target_compile_definitions(test_media PRIVATE FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    add_test(NAME MediaTests COMMAND test_media)
+    set_tests_properties(MediaTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 # Offscreen screenshot tour (not a test; run manually / in CI artifacts).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/uitour.cpp")

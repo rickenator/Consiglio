@@ -20,7 +20,9 @@ class QPushButton;
 class QScrollArea;
 class QSpinBox;
 class QPlainTextEdit;
+class QTextEdit;
 class QComboBox;
+class QKeyEvent;
 class QVBoxLayout;
 class CommandHost;
 
@@ -54,6 +56,7 @@ enum class CommandApply {
     SendPrompt,     // compose in a dialog, then send as a visible chat turn
     ResumeSession,  // ACP session resume from a picker
     ClientQueue,    // Consiglio's own prompt queue (sent after the current turn)
+    ExportConversation, // Consiglio writes the transcript locally (no gateway /save)
     Passthrough     // send the line to chat
 };
 
@@ -96,7 +99,8 @@ struct CommandApplyRequest {
     QString configId;
     QString value;
     QString quietLine;
-    QString persistLine;          // optional follow-up (e.g. /model id --global)
+    QString persistLine;          // optional follow-up quiet line for non-model global commands
+    bool persistAsHermesDefault = false;  // /model: also set the Hermes default for new sessions
     QStringList quietLines;       // when applying more than one quiet command (e.g. queue sync)
     bool keepOpen = false;        // live panels: apply, then refresh instead of closing
     bool reseedAfter = true;      // when keepOpen, ask Hermes for a fresh list
@@ -104,6 +108,9 @@ struct CommandApplyRequest {
     bool stayHere = false;        // ForkSession: keep working in the parent session
     QStringList cliArgs;          // HermesCli: arguments after "hermes"
     QString cliKind;              // HermesCli: skills-list|skills-search|skills-inspect|skills-install|profile-export|profile-import
+    QString saveFormat;           // ExportConversation: md|json|html
+    QString saveFilename;         // ExportConversation: optional user path/name
+    bool saveRedact = false;      // ExportConversation: mask API keys/secrets
     QString settingsPage;
     QString paletteQuery;
     QList<CommandConfigChange> changes;   // what the user confirmed (empty = not a setting)
@@ -264,6 +271,9 @@ public:
     void endApply(bool ok, const QString &error = QString());
     void releaseApply();
     bool isApplying() const { return m_applying; }
+    // Esc, Cancel and the titlebar X must always dismiss the dialog, even
+    // while a command is applying; pending results are then ignored.
+    void reject() override;
 
     // Test helpers.
     QListWidget *pickerList() const { return m_list; }
@@ -304,6 +314,9 @@ signals:
     void applyRequested(const CommandApplyRequest &request);
     void refreshRequested();          // Info Refresh, and compress --preview
 
+protected:
+    void keyPressEvent(QKeyEvent *event) override;
+
 private:
     void buildShell();
     void buildBody();
@@ -332,7 +345,7 @@ private:
     QLineEdit *m_filter = nullptr;
     QListWidget *m_list = nullptr;
     QCheckBox *m_persist = nullptr;
-    QPlainTextEdit *m_body = nullptr;
+    QTextEdit *m_body = nullptr;
     QLineEdit *m_text = nullptr;
     QSpinBox *m_undoSpin = nullptr;
     QCheckBox *m_previewOnly = nullptr;

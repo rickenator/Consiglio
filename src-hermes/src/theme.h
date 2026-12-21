@@ -32,7 +32,11 @@ public:
         QColor text, textMuted, textFaint;
         QColor accent, accentHover, accentText, accentSoft;
         QColor success, warning, danger, dangerSoft, warningSoft;
-        QColor userBubble, userBubbleText, code, overlay, focus, selection;
+        QColor userBubble, userBubbleText, code, overlay, focus, focusRing, selection;
+        // Syntax highlighting tokens for transcript code blocks / tool output.
+        QColor syntaxKeyword, syntaxString, syntaxNumber, syntaxComment;
+        QColor syntaxType, syntaxBuiltin, syntaxFunction, syntaxPunctuation;
+        QColor syntaxAdded, syntaxRemoved, syntaxHunk;
     };
 
     static Theme &instance();
@@ -41,13 +45,21 @@ public:
     void apply(QApplication *app);
 
     Mode mode() const { return m_mode; }
-    void setMode(Mode mode);              // persists + re-applies + emits changed()
+    // Persists + re-applies + emits changed(). Returns false (and leaves the
+    // current mode untouched) when the config-history backup blocks the write.
+    bool setMode(Mode mode);
     bool isDark() const { return m_tokens.dark; }
     const Tokens &tokens() const { return m_tokens; }
 
     // Interface size multiplier (0.85 … 1.6), persisted.
     double scale() const { return m_scale; }
-    void setScale(double scale);
+    // Returns false (and leaves the current scale untouched) when blocked.
+    bool setScale(double scale);
+
+    // Apply a theme mode and/or scale to the running UI without writing
+    // QSettings or recording config history. Used for live previews and by
+    // the Settings dialog's batch Save (which persists before calling this).
+    void applyState(Mode mode, double scale);
     // A pixel size scaled from the base UI font (DPI-aware).
     int px(double basePx) const;
 

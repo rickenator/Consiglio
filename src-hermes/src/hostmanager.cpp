@@ -1,5 +1,6 @@
 #include "hostmanager.h"
 
+#include "confighistory.h"
 #include "hermesremote.h"
 
 #include <QDateTime>
@@ -88,29 +89,66 @@ QString HostManager::activeId() {
     return profile(id).isValid() ? id : QLatin1String(localId());
 }
 
-void HostManager::setActiveId(const QString &id) {
+bool HostManager::setActiveId(const QString &id) {
+    const bool local = id.isEmpty() || id == QLatin1String(localId());
+    const QString next = local ? QLatin1String(localId()) : id;
+    if (next == activeId()) return true;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     QSettings settings;
-    if (id.isEmpty() || id == QLatin1String(localId())) settings.remove(QLatin1String(kActive));
+    if (local) settings.remove(QLatin1String(kActive));
     else settings.setValue(QLatin1String(kActive), id);
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: hosts/active -> %1").arg(local ? QStringLiteral("local") : id));
+    return true;
+}
+
+QString HostManager::newProfileId() {
+    return QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+}
+
+void HostManager::writeSettings(const QList<HostProfile> &profiles, const QString &activeId) {
+    QJsonArray arr;
+    for (const HostProfile &p : profiles) {
+        if (p.isLocal() || p.id.isEmpty()) continue;
+        arr.append(toJson(p));
+    }
+    QSettings settings;
+    settings.setValue(QLatin1String(kProfiles),
+                      QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    if (activeId.isEmpty() || activeId == QLatin1String(localId()))
+        settings.remove(QLatin1String(kActive));
+    else
+        settings.setValue(QLatin1String(kActive), activeId);
+    settings.sync();
 }
 
 QString HostManager::addProfile(const QString &destination, const QString &label) {
     HostProfile p;
-    p.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    p.id = newProfileId();
     p.destination = destination.trimmed();
     p.label = label.trimmed();
     if (p.label.isEmpty()) p.label = p.destination;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return QString();
     QJsonArray arr = QJsonDocument::fromJson(
                          QSettings().value(QLatin1String(kProfiles)).toByteArray())
                          .array();
     arr.append(toJson(p));
-    QSettings().setValue(QLatin1String(kProfiles),
-                         QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    QSettings settings;
+    settings.setValue(QLatin1String(kProfiles),
+                      QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: host added -> %1").arg(p.destination));
     return p.id;
 }
 
-void HostManager::updateProfile(const HostProfile &profile) {
-    if (profile.isLocal() || profile.id.isEmpty()) return;   // local is not stored
+bool HostManager::updateProfile(const HostProfile &profile) {
+    if (profile.isLocal() || profile.id.isEmpty()) return false;   // local is not stored
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     QJsonArray arr = QJsonDocument::fromJson(
                          QSettings().value(QLatin1String(kProfiles)).toByteArray())
                          .array();
@@ -123,12 +161,19 @@ void HostManager::updateProfile(const HostProfile &profile) {
         }
     }
     if (!found) arr.append(toJson(profile));
-    QSettings().setValue(QLatin1String(kProfiles),
-                         QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    QSettings settings;
+    settings.setValue(QLatin1String(kProfiles),
+                      QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: host updated -> %1").arg(profile.displayName()));
+    return true;
 }
 
-void HostManager::removeProfile(const QString &id) {
-    if (id.isEmpty() || id == QLatin1String(localId())) return;
+bool HostManager::removeProfile(const QString &id) {
+    if (id.isEmpty() || id == QLatin1String(localId())) return false;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     QJsonArray arr = QJsonDocument::fromJson(
                          QSettings().value(QLatin1String(kProfiles)).toByteArray())
                          .array();
@@ -136,9 +181,13 @@ void HostManager::removeProfile(const QString &id) {
     for (const auto &value : arr) {
         if (value.toObject().value(QStringLiteral("id")).toString() != id) kept.append(value);
     }
-    QSettings().setValue(QLatin1String(kProfiles),
-                         QJsonDocument(kept).toJson(QJsonDocument::Compact));
+    QSettings settings;
+    settings.setValue(QLatin1String(kProfiles),
+                      QJsonDocument(kept).toJson(QJsonDocument::Compact));
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(QStringLiteral("Consiglio settings: host removed -> %1").arg(id));
     if (activeId() == id) setActiveId(QLatin1String(localId()));
+    return true;
 }
 
 void HostManager::migrateLegacy() {

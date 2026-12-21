@@ -12,11 +12,14 @@ Environment:
   FAKE_ACP_NEW_COMMAND  name of an extra registry command to report, as if a
                     `hermes update` had just added it (tests dynamic discovery)
   FAKE_ACP_REPLY_DELAY  seconds to wait before answering a normal prompt
+  FAKE_ACP_UNIQUE_SESSIONS  1 = session ids include the process id, so several
+                    concurrent agents (session tabs) never share a session id
 
 Slash commands mimic Hermes v0.23: the registry commands are answered as plain
 prompt text without a model turn, and `/commands [page]` returns the paged
 markdown catalogue the real agent prints.
 """
+import base64
 import json
 import os
 import sys
@@ -27,8 +30,131 @@ VERSION = os.environ.get("FAKE_ACP_VERSION", "1.0.0")
 CAPS = os.environ.get("FAKE_ACP_CAPS", "full")
 NEW_COMMAND = os.environ.get("FAKE_ACP_NEW_COMMAND", "")
 REPLY_DELAY = float(os.environ.get("FAKE_ACP_REPLY_DELAY", "0") or 0)
+HAS_HISTORY = bool(os.environ.get("FAKE_ACP_HAS_HISTORY"))
+REPLAY_FILE = os.environ.get("FAKE_ACP_REPLAY_FILE")
+CUSTOM_CHOICES = os.environ.get("FAKE_ACP_CUSTOM_CHOICES") == "1"
+DUPLICATE_MODELS = os.environ.get("FAKE_ACP_DUPLICATE_MODELS") == "1"
+MODEL_GUARD = os.environ.get("FAKE_ACP_MODEL_GUARD") == "1"
+MODEL_GUARD_ALIAS_SID = os.environ.get("FAKE_ACP_MODEL_GUARD_ALIAS_SID") == "1"
+MODEL_SET_CONFIG_UNSUPPORTED = os.environ.get("FAKE_ACP_MODEL_SET_CONFIG_UNSUPPORTED") == "1"
+ECHO_CONFIG_OPTIONS = os.environ.get("FAKE_ACP_ECHO_CONFIG_OPTIONS") == "1"
+history = []  # (user_text, reply) for /undo and /retry when HAS_HISTORY is set
 session_counter = 0
+current_model_perm = None
 config = {"edit_approval_policy": "ask", "model": "fake/model", "reasoning_effort": "medium"}
+
+# FAKE_ACP_CONFIG_FILE=1: behave like a real install's config, kept in
+# $HERMES_HOME/config.yaml as flat "dotted.key: value" lines. `hermes config
+# get/set/path` and `hermes status` read and write it, and session/new offers
+# a model only when model.default is set — unconfigured Hermes offers none and
+# fails prompts with its "not connected to any AI provider" reply plus
+# -32603 admitted_turn_failed, like Hermes 0.23 does.
+CONFIG_FILE = (os.path.join(os.environ.get("HERMES_HOME", "."), "config.yaml")
+               if os.environ.get("FAKE_ACP_CONFIG_FILE") else None)
+
+
+def read_file_config():
+    out = {}
+    if CONFIG_FILE and os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            for line in f:
+                if ":" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split(":", 1)
+                    out[k.strip()] = v.strip()
+    return out
+
+
+def write_file_config(values):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        for k, v in values.items():
+            f.write("%s: %s\n" % (k, v))
+
+
+def configured_model():
+    return read_file_config().get("model.default") if CONFIG_FILE else "fake/model"
+
+
+def cli(args):
+    """The parts of the hermes CLI Consiglio runs outside ACP."""
+    log({"cli": args})
+    if args[:1] == ["--version"]:
+        print("Hermes Agent v%s (fake)" % VERSION)
+        return 0
+    if args[:2] == ["update", "--check"]:
+        print("Up to date with the latest release (stable v%s (fake))" % VERSION)
+        return 0
+    if args[:1] == ["update"]:
+        print("Updated Hermes Agent (fake, v%s)" % VERSION)
+        return 0
+    if args[:2] == ["config", "path"]:
+        print(CONFIG_FILE or "(no config file)")
+        return 0
+    if args[:2] == ["config", "get"] and len(args) == 3:
+        values = read_file_config()
+        if args[2] not in values:
+            print("Config key not set: %s" % args[2])
+            return 1
+        print(values[args[2]])
+        return 0
+    if args[:2] == ["config", "set"] and len(args) == 4:
+        if os.environ.get("FAKE_ACP_CONFIG_FAIL") == args[2]:
+            print("error: refusing to set %s" % args[2], file=sys.stderr)
+            return 1
+        values = read_file_config()
+        values[args[2]] = args[3]
+        write_file_config(values)
+        print("Set %s = %s" % (args[2], args[3]))
+        return 0
+    if args[:2] == ["acp", "--setup"] or args[:1] == ["model"]:
+        # Hermes's provider wizard (interactive); FAKE_ACP_SETUP_EXIT simulates a failure.
+        with open(os.path.join(os.environ["HERMES_HOME"], "wizard-ran.txt"), "a") as f:
+            f.write(" ".join(args) + "\n")
+        return int(os.environ.get("FAKE_ACP_SETUP_EXIT", "0"))
+    if args[:1] == ["--setup"]:
+        print("hermes: error: unrecognized arguments: --setup", file=sys.stderr)
+        return 2
+    if args[:1] == ["status"] and os.environ.get("FAKE_ACP_STATUS_TEXT"):
+        print(os.environ["FAKE_ACP_STATUS_TEXT"])
+        return 0
+    if args[:1] == ["status"]:
+        values = read_file_config()
+        print("  Model:        %s" % values.get("model.default", "(not set)"))
+        print("  Provider:     %s" % values.get("model.provider", "Auto"))
+        print("  Providers:    %s" % ("Custom endpoint" if values.get("model.provider") else "none connected"))
+        return 0
+    if args[:2] == ["skills", "search"]:
+        q = args[2] if len(args) > 2 else ""
+        if "nothing" in q:
+            print("[]")
+            return 0
+        print(json.dumps([{"name": "parallel-cli", "identifier": "official/research/parallel-cli",
+                           "source": "official", "trust_level": "builtin",
+                           "description": "Agent-native web search, deep research, and enrichment."}], indent=2))
+        return 0
+    if args[:2] == ["skills", "inspect"]:
+        print("Skill: parallel-cli\nIdentifier: %s\nAgent-native web search." % args[2])
+        return 0
+    if args[:2] == ["skills", "install"]:
+        print("Installed %s" % args[2])
+        return 0
+    if args[:2] == ["skills", "browse"]:
+        print("Skills Hub: parallel-cli")
+        return 0
+    if args[:2] == ["profile", "export"]:
+        out = args[args.index("-o") + 1] if "-o" in args else args[2] + ".tar.gz"
+        with open(out, "wb") as fh:
+            fh.write(b"fake archive")
+        print("Exported profile '%s' to %s" % (args[2], out))
+        return 0
+    if args[:2] == ["profile", "import"]:
+        if not os.path.exists(args[2]):
+            print("Error: archive not found: %s" % args[2])
+            return 1
+        print("Imported profile")
+        return 0
+    print("fake hermes: unsupported command %s" % " ".join(args), file=sys.stderr)
+    return 2
 goal = {"text": "", "state": "none"}
 subgoals = []
 heartbeat = {"interval": "10m", "prompt": "", "state": "none"}
@@ -49,7 +175,7 @@ blueprints = [("weekly-review", "Recurring weekly review session"), ("bug-triage
 agents = [("worker-1", "running", "summarize the log")]
 usage = {"tokens": 1204, "reset_available": True}
 forks = []
-settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off"}
+settings = {"personality": "helpful", "busy": "interrupt", "autoprune": "off", "approvals": "smart"}
 
 # What ACP advertises (the adapter's own short list, like Hermes v0.23).
 ADVERTISED = [
@@ -154,6 +280,63 @@ def respond(rid, result):
     send({"jsonrpc": "2.0", "id": rid, "result": result})
 
 
+def remember(sid, user_text, reply, events=None):
+    """Keep the exchange for /undo and (optionally) replay on resume."""
+    if HAS_HISTORY:
+        history.append((user_text, reply))
+    if REPLAY_FILE:
+        try:
+            record = {"sessionId": sid, "user": user_text, "reply": reply}
+            if events:
+                record["events"] = events
+            with open(REPLAY_FILE, "a") as f:
+                f.write(json.dumps(record) + "\n")
+        except OSError:
+            pass
+
+
+def replay_history(sid):
+    entries = []
+    if not REPLAY_FILE:
+        return entries
+    try:
+        with open(REPLAY_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("sessionId") == sid:
+                    entries.append(o)
+    except OSError:
+        pass
+    return entries
+
+
+def replay_updates(sid):
+    # Replay the session like Hermes session/resume: user echoes followed by
+    # the assistant updates in the order they happened (thoughts, tool cards,
+    # and the answer chunks). Older replay lines only carry a plain reply.
+    for o in replay_history(sid):
+        update(sid, {"sessionUpdate": "user_message_chunk",
+                     "content": {"type": "text", "text": o.get("user", "")}})
+        events = o.get("events")
+        if events:
+            for ev in events:
+                update(sid, ev)
+            continue
+        reply = o.get("reply", "")
+        mid = len(reply) // 2
+        if mid > 0:
+            chunk(sid, reply[:mid])
+            chunk(sid, reply[mid:])
+        else:
+            chunk(sid, reply)
+
+
 def end_turn(rid, reason="end_turn", **extra):
     res = {"stopReason": reason, "usage": {"inputTokens": 12, "outputTokens": 3}}
     res.update(extra)
@@ -172,7 +355,8 @@ def initialize_result():
             "sessionCapabilities": {"fork": {}, "list": {}, "resume": {}}}
     res = {"protocolVersion": 1,
            "agentInfo": {"name": "hermes-agent", "version": VERSION},
-           "agentCapabilities": caps, "authMethods": []}
+           "agentCapabilities": caps, "authMethods": ([{"id": "hermes-setup", "name": "Hermes setup", "type": "terminal", "args": ["--setup"]}]
+                                  if os.environ.get("FAKE_ACP_CONFIG_FILE") == "1" else [])}
     if CAPS == "drift":
         res["protocolVersion"] = 2
         res["somethingNew"] = {"nested": [1, 2, 3]}
@@ -236,8 +420,32 @@ def slash(sid, text):
                 "https://hermes-agent.nousresearch.com/docs/developer-guide/gateway-command-parity" % name)
     if name == "branch":
         return "/branch: use your editor's fork session action (ACP session/fork)"
-    if name in ("undo", "retry") and not os.environ.get("FAKE_ACP_HAS_HISTORY"):
+    if name in ("undo", "retry") and not HAS_HISTORY:
         return "(._.) No user message found to %s." % name
+    if name == "undo":
+        if not history:
+            return "(._.) No user message found to undo."
+        try:
+            n = max(1, int(arg or "1"))
+        except ValueError:
+            n = 1
+        n = min(n, len(history))
+        del history[-n:]
+        return "Undid %d turn(s)." % n
+    if name == "retry":
+        if not history:
+            return "(._.) No user message found to retry."
+        user_text, _old = history[-1]
+        if user_text.lower().strip() == "hello world":
+            reply = "Hello again! 👋 (retried reply)"
+        else:
+            reply = "retry:" + user_text + "@" + VERSION
+        history[-1] = (user_text, reply)
+        return reply
+    if name == "compress":
+        if "--preview" in arg:
+            return "Compression preview: 12 -> 4 messages (~1,204 -> ~410 tokens)"
+        return "Context compressed: 12 -> 4 messages\n~1,204 -> ~410 tokens"
     if name == "commands":
         try:
             return commands_page(int(arg or "1"))
@@ -541,6 +749,15 @@ def slash(sid, text):
                     "Change with `/busy queue`, `/busy steer`, or `/busy interrupt`." % settings["busy"])
         settings["busy"] = arg
         return "Busy input mode set to **`%s`** (saved)." % arg
+    if name == "approvals":
+        if arg in ("", "status"):
+            return ("Approval mode: %s (persistent profile setting).\n"
+                    "Available: manual, smart, off\n"
+                    "Change with `/approvals manual|smart|off`." % settings["approvals"])
+        if arg not in ("manual", "smart", "off"):
+            return "Usage: /approvals manual|smart|off"
+        settings["approvals"] = arg
+        return "Approval mode: %s (persistent profile setting)." % arg
     if name == "autoprune":
         if arg in ("", "status"):
             return ("Auto-prune is %s (default), retention 90 days. state.db 0 MB. Usage: /autoprune on | off | later"
@@ -560,50 +777,136 @@ def config_options():
         return {"id": cid, "name": name, "description": desc, "category": category, "type": "select",
                 "currentValue": config[cid],
                 "options": [{"value": v, "name": n} for v, n in choices]}
+    model_label = os.environ.get("FAKE_ACP_MODEL_LABEL")
+    reasoning = [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]
+    if os.environ.get("FAKE_ACP_REASONING_XHIGH") == "1":
+        reasoning.append(("xhigh", "Xhigh"))
+    if DUPLICATE_MODELS:
+        model_choices = [
+            ("custom:lefty:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:lefty-nothink:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:godzilla-stock:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("custom:godzilla-abliterated:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("fast", "DeepSeek-V4.1-Flash-1214"),
+        ]
+    elif CUSTOM_CHOICES:
+        model_choices = [
+            ("custom:lefty:DeepSeek-V4.1-Flash-1214", "DeepSeek-V4.1-Flash-1214"),
+            ("custom:godzilla:Qwen4-35B-A3B-ablate2way", "Qwen4-35B-A3B-ablate2way"),
+            ("fake/model", model_label or "Fake"),
+            ("fake/large", "Fake Large"),
+        ]
+    else:
+        model_choices = [("fake/model", model_label or "Fake"), ("fake/large", "Fake Large")]
     return [
         select("edit_approval_policy", "Edits", "mode",
                [("ask", "Ask every time"), ("workspace_session", "Auto-approve in workspace"),
                 ("session", "Auto-approve everything")], "When file edits need approval"),
-        select("model", "Model", "model", [("fake/model", "Fake"), ("fake/large", "Fake Large")]),
-        select("reasoning_effort", "Reasoning", "thought_level",
-               [(v, v.capitalize()) for v in ("none", "low", "medium", "high")]),
+        select("model", "Model", "model", model_choices),
+        select("reasoning_effort", "Reasoning", "thought_level", reasoning),
     ]
+
+
+def agent_chunk_events(reply):
+    """Split an answer into two streamed chunk events."""
+    mid = len(reply) // 2
+    parts = [reply[:mid], reply[mid:]] if mid > 0 else [reply]
+    return [{"sessionUpdate": "agent_message_chunk",
+             "content": {"type": "text", "text": p}} for p in parts if p]
+
+
+def fixture_image_b64():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "red.png")
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode()
 
 
 def handle_prompt(rid, sid, text):
     global current_prompt
-    current_prompt = (rid, sid, text)
+    if CONFIG_FILE and not configured_model():
+        chunk(sid, "⚠️ Hermes is not connected to any AI provider yet. Run `hermes model` to choose one.")
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error",
+                                                     "data": {"details": "admitted_turn_failed"}}})
+        return
+    if text.startswith("/title "):
+        update(sid, {"sessionUpdate": "session_info_update", "title": text[7:].strip()})
     if text.startswith("/"):
         reply = slash(sid, text)
         if reply is not None:
+            # Slash commands answer without claiming the active turn, so a
+            # /steer can run beside a waiting prompt.
             chunk(sid, reply)
             end_turn(rid)
-            current_prompt = None
             return
+    current_prompt = (rid, sid, text)
     if text.lower().strip() == "hello world":
         if REPLY_DELAY:
             time.sleep(REPLY_DELAY)
-        update(sid, {"sessionUpdate": "agent_thought_chunk",
-                     "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}})
-        chunk(sid, "Hello, world! 👋 I'm Hermes. How can I help you today?")
+        reply = "Hello, world! 👋 I'm Hermes. How can I help you today?"
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "The user is greeting me. I'll greet them back."}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         update(sid, {"sessionUpdate": "usage_update", "used": 10840, "size": 65536})
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower().startswith("think "):
+        topic = text[6:].strip()
+        reply = "echo:" + text + "@" + VERSION
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "Thinking about %s." % topic}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower() == "toolfail":
+        reply = "The read failed: no such file."
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text", "text": "I should inspect /nonexistent before answering."}},
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-fail", "title": "cat /nonexistent",
+             "kind": "read", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-fail", "status": "failed",
+             "content": [{"type": "content", "content": {"type": "text",
+                          "text": "cat: /nonexistent: No such file or directory"}}]},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         end_turn(rid)
         current_prompt = None
         return
     if text.lower().startswith("demo"):
         # A richer turn for screenshots: reasoning, a tool call, markdown.
-        update(sid, {"sessionUpdate": "agent_thought_chunk",
-                     "content": {"type": "text", "text": "I should look at the repository layout first, then summarise the build steps."}})
-        update(sid, {"sessionUpdate": "tool_call", "toolCallId": "tc-demo", "title": "ls -la src/",
-                     "kind": "execute", "status": "in_progress"})
-        update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "tc-demo", "status": "completed",
-                     "content": [{"type": "content", "content": {"type": "text",
-                                 "text": "acpclient.cpp\nchatpane.cpp\ncommandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"}}]})
-        chunk(sid, "The client lives in `src/`. To build it:\n\n"
-                   "```bash\ncmake -S . -B build\ncmake --build build -j\n```\n\n"
-                   "| File | Role |\n|---|---|\n| `acpclient.cpp` | ACP transport |\n"
-                   "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
-                   "Run the tests with **ctest** once it builds.")
+        reply = ("The client lives in `src/`. To build it:\n\n"
+                 "```bash\ncmake -S . -B build\ncmake --build build -j\n```\n\n"
+                 "| File | Role |\n|---|---|\n| `acpclient.cpp` | ACP transport |\n"
+                 "| `commandcatalog.cpp` | Command discovery |\n| `mainwindow.cpp` | Window and menus |\n\n"
+                 "Run the tests with **ctest** once it builds.")
+        events = [
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text",
+                         "text": "I should look at the repository layout first, then summarise the build steps."}},
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-demo", "title": "ls -la src/",
+             "kind": "execute", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-demo", "status": "completed",
+             "content": [{"type": "content", "content": {"type": "text",
+                          "text": "acpclient.cpp\nchatpane.cpp\ncommandcatalog.cpp\nmainwindow.cpp\ntheme.cpp"}}]},
+            {"sessionUpdate": "agent_thought_chunk",
+             "content": {"type": "text",
+                         "text": "The listing confirms the main files. I'll explain how to build and run the tests."}},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        remember(sid, text, reply, events)
         update(sid, {"sessionUpdate": "usage_update", "used": 21840, "size": 65536})
         end_turn(rid)
         current_prompt = None
@@ -633,6 +936,14 @@ def handle_prompt(rid, sid, text):
         sys.exit(3)
     if text == "slow":
         return  # waits for session/cancel
+    if text == "slowstream":
+        # Streams over ~1s so a test can switch tabs mid-answer.
+        for part in ("part one ", "part two ", "part three ", "part four ", "part five"):
+            chunk(sid, part)
+            time.sleep(0.18)
+        end_turn(rid)
+        current_prompt = None
+        return
     if text == "drift":
         send({"jsonrpc": "2.0", "method": "hermes/somethingNew", "params": {"x": 1}})
         update(sid, {"sessionUpdate": "plan_v7", "entries": [{"weird": True}]})
@@ -643,53 +954,47 @@ def handle_prompt(rid, sid, text):
         end_turn(rid, "end_turn", newResultField={"a": 1})
         current_prompt = None
         return
-    chunk(sid, "echo:" + text + "@" + VERSION)
+    if text.lower() == "showimage":
+        reply = "Here is the image."
+        events = [{"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "image", "data": fixture_image_b64(),
+                               "mimeType": "image/png"}}] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        end_turn(rid)
+        current_prompt = None
+        return
+    if text.lower() == "toolimage":
+        reply = "Tool made an image."
+        events = [
+            {"sessionUpdate": "tool_call", "toolCallId": "tc-img", "title": "render image",
+             "kind": "execute", "status": "in_progress"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "tc-img", "status": "completed",
+             "content": [
+                 {"type": "content", "content": {"type": "text", "text": "rendered red.png"}},
+                 {"type": "content", "content": {"type": "image", "data": fixture_image_b64(),
+                                                 "mimeType": "image/png"}},
+             ]},
+        ] + agent_chunk_events(reply)
+        for ev in events:
+            update(sid, ev)
+        end_turn(rid)
+        current_prompt = None
+        return
+    reply = "echo:" + text + "@" + VERSION
+    chunk(sid, reply)
+    remember(sid, text, reply)
     end_turn(rid)
     current_prompt = None
 
 
-def cli(args):
-    """The hermes CLI bits Consiglio uses: skills hub and profile archives."""
-    log({"cli": args})
-    if args[:2] == ["skills", "search"]:
-        q = args[2] if len(args) > 2 else ""
-        if "nothing" in q:
-            print("[]")
-            return 0
-        print(json.dumps([{"name": "parallel-cli", "identifier": "official/research/parallel-cli",
-                           "source": "official", "trust_level": "builtin",
-                           "description": "Agent-native web search, deep research, and enrichment."}], indent=2))
-        return 0
-    if args[:2] == ["skills", "inspect"]:
-        print("Skill: parallel-cli\nIdentifier: %s\nAgent-native web search." % args[2])
-        return 0
-    if args[:2] == ["skills", "install"]:
-        print("Installed %s" % args[2])
-        return 0
-    if args[:2] == ["skills", "browse"]:
-        print("Skills Hub: parallel-cli")
-        return 0
-    if args[:2] == ["profile", "export"]:
-        out = args[args.index("-o") + 1] if "-o" in args else args[2] + ".tar.gz"
-        with open(out, "wb") as fh:
-            fh.write(b"fake archive")
-        print("Exported profile '%s' to %s" % (args[2], out))
-        return 0
-    if args[:2] == ["profile", "import"]:
-        if not os.path.exists(args[2]):
-            print("Error: archive not found: %s" % args[2])
-            return 1
-        print("Imported profile")
-        return 0
-    print("fake hermes: unsupported %s" % " ".join(args), file=sys.stderr)
-    return 2
-
-
 def main():
-    global session_counter, current_prompt
-    if len(sys.argv) >= 2 and sys.argv[1] in ("skills", "profile"):
-        return cli(sys.argv[1:])
-    if len(sys.argv) < 2 or sys.argv[1] != "acp":
+    global session_counter, current_prompt, current_model_perm
+    args = sys.argv[1:]
+    cli_verbs = ("skills", "profile", "--version", "model", "status", "update", "--setup")
+    if args[:2] == ["acp", "--setup"] or (args[:1] and args[0] in cli_verbs) or (CONFIG_FILE and args[:1] != ["acp"]):
+        return cli(args)
+    if not args or args[0] != "acp":
         print("fake hermes: only `acp` is supported", file=sys.stderr)
         return 2
     for line in sys.stdin:
@@ -709,19 +1014,49 @@ def main():
                 chunk(psid, "permission:%s/%s" % (outcome.get("outcome"), outcome.get("optionId", "")))
                 end_turn(prid)
                 current_prompt = None
+            elif current_model_perm and rid == current_model_perm["perm_rid"]:
+                p = current_model_perm
+                current_model_perm = None
+                outcome = msg.get("result", {}).get("outcome", {})
+                if outcome.get("outcome") == "selected" and outcome.get("optionId") == "allow_once":
+                    config[p["cid"]] = p["value"]
+                    respond(p["rid"], {"configOptions": config_options()} if ECHO_CONFIG_OPTIONS else {})
+                else:
+                    send({"jsonrpc": "2.0", "id": p["rid"], "error": {
+                        "code": -32603, "message": "Internal error",
+                        "data": {"details": "model_switch_cancelled"}}})
             continue
         if method == "initialize":
             respond(rid, initialize_result())
         elif method == "session/new":
             session_counter += 1
-            sid = "S-%d" % session_counter
+            if os.environ.get("FAKE_ACP_UNIQUE_SESSIONS") == "1":
+                sid = "S-%d-%d" % (os.getpid(), session_counter)
+            else:
+                sid = "S-%d" % session_counter
+            model = configured_model()
+            options = config_options()
+            if CONFIG_FILE:
+                if model:
+                    config["model"] = model
+                if model and (CUSTOM_CHOICES or DUPLICATE_MODELS):
+                    # Keep the scripted multi-provider catalogue even in
+                    # config.yaml mode (coherence tests combine config writes
+                    # with custom-provider session switching).
+                    options = config_options()
+                else:
+                    options = [o for o in options if o["id"] != "model"]
+                    if model:
+                        options.insert(1, {"id": "model", "name": "Model", "description": "", "category": "model",
+                                           "type": "select", "currentValue": model,
+                                           "options": [{"value": model, "name": model}]})
             respond(rid, {"sessionId": sid,
-                          "models": {"availableModels": [{"modelId": "fake/model", "name": "Fake"}],
-                                     "currentModelId": "fake/model"},
+                          "models": ({"availableModels": [{"modelId": model, "name": model}],
+                                      "currentModelId": model} if model else None),
                           "modes": {"availableModes": [{"id": "default", "name": "Default"},
                                                        {"id": "accept_edits", "name": "Accept edits"}],
                                     "currentModeId": "default"},
-                          "configOptions": config_options()})
+                          "configOptions": options})
             if CAPS == "full" and os.environ.get("FAKE_ACP_FULL_COMMANDS"):
                 cmds = ADVERTISED
             else:
@@ -729,13 +1064,40 @@ def main():
             update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": cmds})
         elif method == "session/set_config_option":
             cid = params.get("configId")
+            value = params.get("value")
             if cid not in config:
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown config option"}})
-            elif params.get("value") == "explode":
+            elif cid == "model" and MODEL_SET_CONFIG_UNSUPPORTED:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown config option"}})
+            elif value == "explode":
                 send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "rejected"}})
+            elif cid == "model" and MODEL_GUARD and value != config.get("model"):
+                perm_rid = "model-perm-%s" % rid
+                sid = params.get("sessionId", "")
+                if MODEL_GUARD_ALIAS_SID:
+                    sid = "logical-" + sid
+                current_model_perm = {"rid": rid, "cid": cid, "value": value, "perm_rid": perm_rid}
+                send({"jsonrpc": "2.0", "id": perm_rid, "method": "session/request_permission",
+                      "params": {"sessionId": sid,
+                                 "toolCall": {
+                                     "toolCallId": "model-confirm-%s" % rid,
+                                     "title": "Model Selection Warning: %s" % value,
+                                     "kind": "other", "status": "pending",
+                                     "content": [{"type": "content",
+                                                  "content": {"type": "text",
+                                                              "text": "Switch to %s? This may abandon a large cached context." % value}}],
+                                     "rawInput": {"model": value, "provider": cid, "guards": ["context_cache"]}},
+                                 "options": [{"optionId": "allow_once", "kind": "allow_once",
+                                              "name": "Switch anyway"},
+                                             {"optionId": "deny", "kind": "reject_once",
+                                              "name": "Cancel"}]}})
             else:
-                config[cid] = params.get("value")
-                respond(rid, {"configOptions": []})  # what Hermes v0.23 really returns
+                config[cid] = value
+                # Hermes v0.23 returns an empty list; newer builds echo the options.
+                respond(rid, {"configOptions": config_options() if ECHO_CONFIG_OPTIONS else []})
+        elif method == "session/set_model":
+            config["model"] = params.get("modelId")
+            respond(rid, {"configOptions": config_options()} if ECHO_CONFIG_OPTIONS else {})
         elif method == "session/set_mode":
             respond(rid, {})
             update(params.get("sessionId"), {"sessionUpdate": "current_mode_update",
@@ -744,9 +1106,20 @@ def main():
             forks.append(params.get("sessionId"))
             respond(rid, {"sessionId": "S-fork-%d" % len(forks)})
         elif method == "session/resume":
-            respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
+            bad = [x for x in os.environ.get("FAKE_ACP_BAD_SESSIONS", "").split(",") if x]
+            if params.get("sessionId") in bad:
+                send({"jsonrpc": "2.0", "id": rid, "error": {
+                    "code": -32602, "message": "unknown session: %s" % params.get("sessionId")}})
+            elif os.environ.get("FAKE_ACP_RESUME_NO_ID") == "1":
+                # Hermes on a non-ACP row: ephemeral session, no id/provenance.
+                respond(rid, {})
+            else:
+                replay_updates(params.get("sessionId"))
+                respond(rid, {"_meta": {"hermes": {"sessionProvenance": {"acpSessionId": params.get("sessionId")}}}})
         elif method == "session/load":
-            chunk(params.get("sessionId"), "replayed")
+            replay_updates(params.get("sessionId"))
+            if not replay_history(params.get("sessionId")):
+                chunk(params.get("sessionId"), "replayed")
             respond(rid, {})
         elif method == "session/list":
             mode = os.environ.get("FAKE_ACP_SESSIONS", "")

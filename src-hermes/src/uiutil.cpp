@@ -2,6 +2,10 @@
 #include <QStylePainter>
 #include "uiutil.h"
 
+#include <QGuiApplication>
+#include <QScreen>
+#include <QWindow>
+
 #include "theme.h"
 
 #include <QAction>
@@ -13,6 +17,8 @@
 #include <QPainter>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QTextDocument>
+#include <QTextEdit>
 #include <QTimerEvent>
 
 namespace ui {
@@ -87,6 +93,21 @@ public:
 };
 } // namespace
 
+void refit(QWidget *w) {
+    if (!w) return;
+    QLayout *l = w->layout();
+    if (!l) return;
+    l->invalidate();
+    l->activate();
+    const int width = qMax(w->minimumWidth(), w->width());
+    int h = l->hasHeightForWidth() ? l->totalHeightForWidth(width) : l->totalSizeHint().height();
+    h = qMax(h, l->totalMinimumSize().height());
+    if (const QScreen *screen = w->windowHandle() ? w->windowHandle()->screen() : QGuiApplication::primaryScreen())
+        h = qMin(h, qRound(screen->availableGeometry().height() * 0.92));
+    w->setMinimumHeight(h);
+    w->resize(width, h);
+}
+
 void fitOnShow(QWidget *dialog) {
     if (!dialog || dialog->property("fitOnShow").toBool()) return;
     dialog->setProperty("fitOnShow", true);
@@ -118,8 +139,28 @@ void ElidedLabel::resizeEvent(QResizeEvent *e) {
     updateElided();
 }
 
+void ElidedLabel::showEvent(QShowEvent *e) {
+    QLabel::showEvent(e);
+    updateElided();
+}
+
+void ElidedLabel::changeEvent(QEvent *e) {
+    QLabel::changeEvent(e);
+    if (e->type() == QEvent::FontChange || e->type() == QEvent::StyleChange
+        || e->type() == QEvent::Polish || e->type() == QEvent::EnabledChange)
+        updateElided();
+}
+
 void ElidedLabel::updateElided() {
-    QLabel::setText(fontMetrics().elidedText(m_full, m_mode, qMax(0, width())));
+    // Before the layout gives us a width, keep the full text (rather than
+    // showing nothing). Respect stylesheet padding once sized.
+    if (width() <= 0) {
+        QLabel::setText(m_full);
+        return;
+    }
+    const int cr = contentsRect().width();
+    const int avail = cr > 0 ? cr : width();
+    QLabel::setText(fontMetrics().elidedText(m_full, m_mode, qMax(0, avail)));
 }
 
 // ─── Spinner ──────────────────────────────────────────────────────────────
@@ -262,6 +303,34 @@ int FlowLayout::doLayout(const QRect &rect, bool testOnly) const {
 
 // ─── Text helpers ─────────────────────────────────────────────────────────
 
+QString markdownForDisplay(const QString &md) {
+    const QStringList lines = md.split(QLatin1Char('\n'));
+    QStringList out;
+    bool fence = false;
+    for (int i = 0; i < lines.size(); ++i) {
+        QString line = lines[i];
+        const QString t = line.trimmed();
+        if (t.startsWith(QLatin1String("```")) || t.startsWith(QLatin1String("~~~"))) {
+            fence = !fence;
+            out << line;
+            continue;
+        }
+        const QString next = i + 1 < lines.size() ? lines[i + 1].trimmed() : QString();
+        if (!fence && !t.isEmpty() && !next.isEmpty()
+            && !t.startsWith(QLatin1Char('|')) && !next.startsWith(QLatin1Char('|'))
+            && !t.startsWith(QLatin1Char('#')) && !next.startsWith(QLatin1String("```"))
+            && !line.endsWith(QLatin1String("  ")) && !line.endsWith(QLatin1Char('\\')))
+            line += QStringLiteral("  ");
+        out << line;
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
+void renderMarkdown(QTextEdit *edit, const QString &text) {
+    if (!edit) return;
+    edit->document()->setMarkdown(markdownForDisplay(text), QTextDocument::MarkdownDialectGitHub);
+}
+
 QString maskSecrets(const QString &text) {
     QString out = text;
     // Provider-style keys: sk-…, sk-ant-…, ghp_…, xai-…, hf_…, AIza…, long hex/base64 runs.
@@ -315,7 +384,14 @@ void ElidedCombo::paintEvent(QPaintEvent *) {
 }
 
 QString displayChoice(const QString &s) {
-    if (s.isEmpty() || s != s.toLower()) return s;
+    if (s.isEmpty()) return s;
+    // Known mixed-case option labels that Hermes sends in lowercase or with
+    // irregular casing ("xhigh", "Xhigh"). Display only: item data keeps the
+    // raw value, so selecting it still sends exactly what Hermes expects.
+    const QString lower = s.toLower();
+    if (lower == QLatin1String("xhigh") || lower == QLatin1String("x-high")) return QStringLiteral("XHigh");
+    if (lower == QLatin1String("xlow") || lower == QLatin1String("x-low")) return QStringLiteral("XLow");
+    if (s != lower) return s;
     for (const QChar c : s) if (!c.isLetter() && c != QLatin1Char(' ')) return s;
     return s.at(0).toUpper() + s.mid(1);
 }

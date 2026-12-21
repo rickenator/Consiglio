@@ -321,10 +321,13 @@ as if the command had worked.
   Command console, opens that command's dialog when it has one. Unknown
   commands still go to chat from the console. A path such as `/usr/bin/env`
   is not treated as a command.
-- `/` in an empty composer opens the palette. A `/` typed inside text
-  (`http://`, `and/or`) is inserted as a character. A `/` that starts a later
-  word opens the file-path picker and is inserted first, so cancelling the
-  picker keeps what was typed.
+- `/` typed at the start of the composer inserts the character and opens the
+  compact command suggestion menu while the line is command-like, without
+  taking focus (typing continues in the composer; Enter runs the highlighted
+  row; Esc closes and keeps the line). A `/` inside prose or a path
+  (`http://`, `and/or`, `/home/rick/x`) stays literal text. An explicit
+  folder-open button beside Commands opens the workspace/remote-aware file
+  picker at the cursor; Commands/Ctrl+K still opens the full palette.
 
 ### Setting changes and Hermes config
 
@@ -332,9 +335,8 @@ A dialog that declares a pending change shows a review step on the first
 Save: key, current value and new value. Nothing is sent until **Confirm
 change**. Cancel acts as Back and sends nothing. Heartbeat uses this today.
 
-Changes that write Hermes's `config.yaml` must also take a timestamped backup
-first, through the shared backup and rollback helper (`HermesConfig`) from the
-local-provider work. That covers the memory/skills write-approval gate, the
-model default, and persistent pickers. Those will be routed through it once it
-is on `slave`. Consiglio never edits the file itself and never overwrites an
-existing Hermes setup.
+Changes that write Hermes's `config.yaml` take a timestamped backup first and
+snapshot/commit through `HermesConfig` / `ConfigHistory`, keeping raw secrets
+out of history. That covers the memory/skills write-approval gate and model
+default; persistent pickers use the same path. Consiglio never edits the file
+itself and never overwrites an existing Hermes setup.

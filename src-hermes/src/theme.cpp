@@ -1,5 +1,7 @@
 #include "theme.h"
 
+#include "confighistory.h"
+
 #include <QApplication>
 #include <QDir>
 #include <QFile>
@@ -97,8 +99,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#262b38");
         t.borderStrong = QColor("#363c4d");
         t.text         = QColor("#e7e9ee");
-        t.textMuted    = QColor("#a0a7b6");
-        t.textFaint    = QColor("#6c7385");
+        t.textMuted    = QColor("#b5bccb");
+        t.textFaint    = QColor("#98a1b4");
         t.accent       = QColor("#7c6cff");
         t.accentHover  = QColor("#8f82ff");
         t.accentText   = QColor("#ffffff");
@@ -113,7 +115,21 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.code         = QColor("#11141c");
         t.overlay      = QColor(5, 6, 10, 150);
         t.focus        = QColor("#8f82ff");
+        t.focusRing    = QColor("#b3a8ff");
         t.selection    = QColor(124, 108, 255, 90);
+        // Syntax tokens: warm/cool family on the dark code panel, tuned for
+        // contrast on #11141c (all >= 7:1 for body-sized monospace text).
+        t.syntaxKeyword  = QColor("#c7a6ff");
+        t.syntaxString   = QColor("#9cd67a");
+        t.syntaxNumber   = QColor("#f6a56f");
+        t.syntaxComment  = QColor("#8d98ad");
+        t.syntaxType     = QColor("#86b7ff");
+        t.syntaxBuiltin  = QColor("#f2cd6b");
+        t.syntaxFunction = QColor("#86b7ff");
+        t.syntaxPunctuation = QColor("#b8c0d0");
+        t.syntaxAdded    = QColor("#7ee08a");
+        t.syntaxRemoved  = QColor("#ff8f8f");
+        t.syntaxHunk     = QColor("#86b7ff");
     } else {
         t.window       = QColor("#f5f6f8");
         t.surface      = QColor("#ffffff");
@@ -123,8 +139,8 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.border       = QColor("#e2e5eb");
         t.borderStrong = QColor("#cdd2db");
         t.text         = QColor("#1b1f2b");
-        t.textMuted    = QColor("#5a6274");
-        t.textFaint    = QColor("#8b93a3");
+        t.textMuted    = QColor("#3f4656");
+        t.textFaint    = QColor("#5b6374");
         t.accent       = QColor("#5b4bea");
         t.accentHover  = QColor("#4c3cdc");
         t.accentText   = QColor("#ffffff");
@@ -139,7 +155,21 @@ Theme::Tokens Theme::tokensFor(bool dark) {
         t.code         = QColor("#f2f3f7");
         t.overlay      = QColor(20, 22, 30, 90);
         t.focus        = QColor("#5b4bea");
+        t.focusRing    = QColor("#2f23c4");
         t.selection    = QColor(91, 75, 234, 60);
+        // Syntax tokens on the light code panel (#f2f3f7): deep, saturated
+        // hues with strong contrast for older eyes.
+        t.syntaxKeyword  = QColor("#6a1fb8");
+        t.syntaxString   = QColor("#1a7f37");
+        t.syntaxNumber   = QColor("#a84b00");
+        t.syntaxComment  = QColor("#5b6374");
+        t.syntaxType     = QColor("#1d5fbf");
+        t.syntaxBuiltin  = QColor("#8a5a00");
+        t.syntaxFunction = QColor("#1d5fbf");
+        t.syntaxPunctuation = QColor("#4b5364");
+        t.syntaxAdded    = QColor("#1a7f4b");
+        t.syntaxRemoved  = QColor("#c2262a");
+        t.syntaxHunk     = QColor("#1d5fbf");
     }
     return t;
 }
@@ -183,19 +213,40 @@ void Theme::apply(QApplication *app) {
     rebuild();
 }
 
-void Theme::setMode(Mode mode) {
-    if (mode == m_mode) return;
+bool Theme::setMode(Mode mode) {
+    if (mode == m_mode) return true;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_mode = mode;
     QSettings().setValue("appearance/theme", modeName(mode));
+    QSettings().sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: appearance/theme -> %1").arg(modeName(mode)));
     m_tokens = tokensFor(m_mode == Mode::Dark || (m_mode == Mode::System && systemPrefersDark()));
     rebuild();
+    return true;
 }
 
-void Theme::setScale(double scale) {
+bool Theme::setScale(double scale) {
     scale = qBound(0.85, scale, 1.6);
-    if (qFuzzyCompare(scale, m_scale)) return;
+    if (qFuzzyCompare(scale, m_scale)) return true;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     m_scale = scale;
     QSettings().setValue("appearance/scale", scale);
+    QSettings().sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: appearance/scale -> %1").arg(QString::number(scale, 'f', 2)));
+    rebuild();
+    return true;
+}
+
+void Theme::applyState(Mode mode, double scale) {
+    scale = qBound(0.85, scale, 1.6);
+    if (mode == m_mode && qFuzzyCompare(scale, m_scale)) return;
+    m_mode = mode;
+    m_scale = scale;
+    m_tokens = tokensFor(m_mode == Mode::Dark || (m_mode == Mode::System && systemPrefersDark()));
     rebuild();
 }
 
@@ -416,15 +467,15 @@ QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {
 }
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus { border: 1px solid %focus; }
 QLineEdit:disabled, QPlainTextEdit:disabled { color: %textFaint; background: %surface; }
-QSpinBox, QDoubleSpinBox { padding-right: %p26px; }
+QSpinBox, QDoubleSpinBox { padding: %p8px %p26px %p8px %p10px; min-height: %p40px; }
 QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-    subcontrol-origin: border; width: %p22px; border: none; border-left: 1px solid %border; background: transparent;
+    subcontrol-origin: border; width: %p26px; border: none; border-left: 1px solid %border; background: transparent;
 }
 QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; border-top-right-radius: %rpx; }
 QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; border-bottom-right-radius: %rpx; }
 QSpinBox::up-button:hover, QSpinBox::down-button:hover, QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover { background: %hover; }
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(%chevronUp); width: %p10px; height: %p10px; }
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(%chevron); width: %p10px; height: %p10px; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(%chevronUp); width: %p12px; height: %p12px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(%chevron); width: %p12px; height: %p12px; }
 QSlider::groove:horizontal { height: %p4px; background: %hover; border-radius: %p2px; }
 QSlider::sub-page:horizontal { background: %accent; border-radius: %p2px; }
 QSlider::handle:horizontal {
@@ -501,6 +552,8 @@ QLabel[role="section"] {
 }
 QLabel[role="muted"] { color: %textMuted; }
 QLabel[role="faint"] { color: %textFaint; }
+QLabel[role="error"] { color: %danger; }
+QLabel[role="warning"] { color: %warning; }
 QLabel[role="mono"] { font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
 QLabel[role="badge"] {
     background: %accentSoft; color: %text; border-radius: %p9px; padding: %p2px %p8px;
@@ -517,12 +570,30 @@ a { color: %accent; }
 QFrame[role="card"] { background: %surface; border: 1px solid %border; border-radius: %rlpx; }
 QFrame[role="sheet"] { background: %raised; border: 1px solid %borderStrong; border-radius: %p14px; }
 QFrame#banner { border-radius: %rpx; border: 1px solid %border; background: %surface; }
+QFrame#tabStrip { background: %surface; border-bottom: 1px solid %border; }
+QScrollArea#tabScroll, QWidget#tabRow, QWidget#centerColumn { background: transparent; border: none; }
+QFrame#sessionTab { background: transparent; border: 1px solid transparent; border-radius: %rpx; }
+QFrame#sessionTab:hover { background: %hover; }
+QFrame#sessionTab[active="true"] { background: %accentSoft; border: 1px solid %accent; border-bottom: 2px solid %accent; }
+QFrame#sessionTab:focus { border-color: %focus; }
+QLabel#tabTitle { color: %textMuted; font-size: %p15px; font-weight: 500; background: transparent; }
+QFrame#sessionTab[active="true"] QLabel#tabTitle { color: %text; font-weight: 600; }
+QToolButton#tabClose {
+    background: transparent; border: none; border-radius: %p8px; padding: 0;
+}
+QToolButton#tabClose:hover { background: %hover; }
+QToolButton#newTabButton {
+    background: transparent; border: 1px solid transparent; border-radius: %rpx; padding: 0;
+}
+QToolButton#newTabButton:hover { background: %hover; border-color: %border; }
+QStackedWidget#tabStack { background: %window; }
 QFrame#banner[level="error"] { background: %dangerSoft; border-color: %danger; }
 QFrame#banner[level="warning"] { background: %warningSoft; border-color: %warning; }
 QFrame#banner[level="info"] { background: %accentSoft; border-color: %accent; }
 QWidget#sessionRail { background: %surface; border-right: 1px solid %border; }
 QWidget#sessionRail QListWidget::item { padding: %p8px %p10px; }
 QWidget#overlayDim { background: %overlay; }
+QWidget#overlayDim[composerMode="true"] { background: transparent; }
 QListWidget#settingsNav { background: %surface; border-right: 1px solid %border; padding: %p8px; }
 QListWidget#settingsNav::item { padding: %p8px %p12px; margin: 1px 0; }
 QWidget#settingsPage { background: %window; }
@@ -561,6 +632,21 @@ QToolButton#blockToggle {
 QToolButton#blockToggle:hover { color: %text; background: transparent; }
 QToolButton#blockAction { background: transparent; border: none; padding: %p3px; border-radius: %p6px; }
 QToolButton#blockAction:hover { background: %hover; }
+QFrame#selectionBubble { background: %raised; border: 1px solid %borderStrong; border-radius: %p12px; }
+QPushButton#selectionBubbleQuote, QPushButton#selectionBubbleCopy {
+    background: transparent; border: none; color: %text;
+    padding: %p6px %p10px; border-radius: %p8px; font-weight: 500; text-align: left;
+}
+QPushButton#selectionBubbleQuote:hover, QPushButton#selectionBubbleCopy:hover { background: %hover; }
+QPushButton#selectionBubbleQuote[primary="true"] { background: %accentSoft; }
+QPushButton#selectionBubbleQuote[primary="true"]:hover { background: %accent; color: %accentText; }
+QFrame#composerQuote { background: %surface; border: 1px solid %border; border-left: 3px solid %accent; border-radius: %p8px; }
+QLabel#quoteAttribution { color: %textMuted; font-size: %p11px; font-weight: 600; background: transparent; }
+QLabel#quotePreview { color: %text; background: transparent; }
+QToolButton#quoteRemove { background: transparent; border: none; padding: %p3px; border-radius: %p6px; }
+QToolButton#quoteRemove:hover { background: %hover; }
+QLabel#linkCopiedToast { background: %raised; color: %text; border: 1px solid %borderStrong;
+    border-radius: %p8px; padding: %p6px %p10px; font-weight: 500; }
 )QSS"
 R"QSS(QLabel#toolTitle { color: %text; background: transparent;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; }
@@ -575,7 +661,8 @@ QLabel#noticeText[level="warning"] { color: %warning; }
 QLabel#noticeText[level="success"] { color: %success; }
 
 /* ── Empty state ───────────────────────────────────────── */
-QWidget#emptyState { background: transparent; }
+QWidget#emptyState, QScrollArea#emptyStateScroll { background: transparent; }
+QScrollArea#emptyStateScroll { border: none; }
 QLabel#emptyTitle { font-size: %p22px; font-weight: 650; color: %text; }
 QLabel#emptySubtitle { color: %textMuted; font-size: %p14px; }
 QPushButton#emptyAction {
@@ -610,6 +697,12 @@ QLabel#busyLabel { color: %textMuted; background: transparent; }
 
 /* ── Palette ───────────────────────────────────────────── */
 QFrame#paletteSheet { background: %raised; border: 1px solid %borderStrong; border-radius: %p14px; }
+QFrame#mediaCard { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaImage { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaVideo { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QFrame#mediaFallback { background: %surface; border: 1px solid %border; border-radius: %rpx; }
+QLabel#mediaVideoTitle { color: %textMuted; background: transparent; }
+QWidget#mediaVideoSurface { background: %code; border: none; }
 QLineEdit#paletteSearch {
     background: transparent; border: none; border-bottom: 1px solid %border; border-radius: 0;
     padding: %p12px %p6px; font-size: %p15px;
@@ -627,9 +720,43 @@ QPushButton#railWorkspace:hover { background: %hover; }
 QFrame#railActive { background: %raised; border: 1px solid %border; border-radius: %rlpx; }
 QLabel#railActiveTitle { font-weight: 600; color: %text; background: transparent; }
 QLineEdit#railFilter { background: %window; }
+QListWidget#railSessions { padding-bottom: %p10px; }
 QListWidget#railSessions::item { padding: %p8px %p10px; margin: 1px 0; }
+QLabel#railHostLabel { padding-left: %p2px; }
+QLabel#railHostLabel[remoteHost="true"] { color: %accent; }
+QListWidget#filePaneSidebar, QListWidget#pickerLocations {
+    background: %surface; border-right: 1px solid %border; padding: %p6px;
+}
+QListWidget#filePaneSidebar::item, QListWidget#pickerLocations::item {
+    padding: %p5px %p8px; margin: 1px 0;
+}
 QLabel#statusDot { background: transparent; }
 QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent; }
+
+/* ── Keyboard focus ────────────────────────────────────── */
+QPushButton:focus, QPushButton[role="primary"]:focus, QPushButton[role="danger"]:focus,
+QPushButton[role="ghost"]:focus, QPushButton[role="chip"]:focus,
+QPushButton#emptyAction:focus, QPushButton#railWorkspace:focus {
+    border: 2px solid %focusRing;
+}
+QToolButton:focus, QToolButton#tabClose:focus, QToolButton#newTabButton:focus,
+QToolButton#sendButton:focus, QToolButton#composerTool:focus, QToolButton#blockToggle:focus,
+QToolButton#blockAction:focus, QToolButton#quoteRemove:focus {
+    border: 2px solid %focusRing;
+}
+QCheckBox:focus, QRadioButton:focus {
+    border: 2px solid %focusRing; border-radius: %rpx; padding: %p2px;
+}
+QListWidget:focus, QListView:focus, QTreeView:focus, QTableView:focus {
+    border: 2px solid %focusRing; border-radius: %rpx;
+}
+QListWidget#settingsNav:focus { border: 2px solid %focusRing; }
+QFrame#sessionTab:focus { border: 2px solid %focusRing; }
+QTabBar:focus { border: 1px solid %focusRing; }
+QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
+QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 2px solid %focusRing;
+}
 )QSS");
 
     // Scaled sizes: %pNpx → px(N).
@@ -661,7 +788,9 @@ QLabel#statusSandbox { color: %accent; font-weight: 600; background: transparent
         {"%dangerSoft", hex(t.dangerSoft)}, {"%danger", hex(t.danger)},
         {"%userBubbleText", hex(t.userBubbleText)}, {"%userBubble", hex(t.userBubble)},
         {"%code", hex(t.code)},
-        {"%overlay", hex(t.overlay)}, {"%focus", hex(t.focus)}, {"%selection", hex(t.selection)},
+        {"%overlay", hex(t.overlay)}, {"%focusRing", hex(t.focusRing)},
+        {"%focus", hex(t.focus)},
+        {"%selection", hex(t.selection)},
     };
     for (const auto &pair : colors) out.replace(pair.first, pair.second);
     return out;

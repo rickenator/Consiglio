@@ -1,4 +1,5 @@
 #include "commandui.h"
+#include "providerstate.h"
 
 #include "commandhost.h"
 #include "commandlivehosts.h"
@@ -18,6 +19,7 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTextEdit>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QShortcut>
@@ -691,6 +693,35 @@ void CommandHostDialog::buildShell() {
     connect(m_save, &QPushButton::clicked, this, &CommandHostDialog::onSave);
     auto *ctrlEnter = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
     connect(ctrlEnter, &QShortcut::activated, this, &CommandHostDialog::onSave);
+    // Esc always cancels like the Cancel button — even when focus is inside a
+    // control that would otherwise swallow the key, and even while an apply is
+    // pending. While a setting change is being reviewed it steps back to the
+    // form (nothing is sent).
+    auto *escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    escape->setContext(Qt::WindowShortcut);
+    connect(escape, &QShortcut::activated, this, [this]() {
+        if (m_reviewing) cancelChangeReview();
+        else reject();
+    });
+}
+
+void CommandHostDialog::keyPressEvent(QKeyEvent *event) {
+    if (event->key() == Qt::Key_Escape) {
+        if (m_reviewing) cancelChangeReview();
+        else reject();
+        event->accept();
+        return;
+    }
+    QDialog::keyPressEvent(event);
+}
+
+void CommandHostDialog::reject() {
+    if (m_reviewing) { cancelChangeReview(); return; }
+    // Cancel any apply in progress cleanly; the caller ignores late results.
+    m_applying = false;
+    setBusy(false);
+    if (m_cancel) m_cancel->setEnabled(true);
+    QDialog::reject();
 }
 
 void CommandHostDialog::buildBody() {
@@ -755,17 +786,19 @@ void CommandHostDialog::buildPickerBody() {
     m_list->setAlternatingRowColors(false);
     m_list->setUniformItemSizes(false);
     m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_list->setMinimumHeight(t.px(220));
+    m_list->setMinimumHeight(t.px(140));
     ui::describe(m_list, tr("Choices"), tr("Select an item to preview it. Nothing is changed until you Save."));
     layout->addWidget(m_list, 1);
     connect(m_list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
     connect(m_list, &QListWidget::itemClicked, this, [this](QListWidgetItem *) { onPickerCurrentChanged(); });
 
     if (m_plan.name == QLatin1String("model")) {
-        m_persist = new QCheckBox(tr("Also save as the default for new sessions"), body);
+        m_persist = new QCheckBox(tr("Make this the Hermes default for new sessions (updates config.yaml)"), body);
         m_persist->setObjectName(QStringLiteral("commandPersistDefault"));
-        ui::describe(m_persist, tr("Save as default"),
-                     tr("After applying to this session, also persist the choice with /model --global"));
+        ui::describe(m_persist, tr("Make this the Hermes default for new sessions"),
+                     tr("Also change Hermes's config.yaml (model.provider, model.base_url, model.default) through "
+                        "Consiglio's confirm + config backup + Config Versions path. Without this, only this tab's "
+                        "session model changes (Model for this session)."));
         layout->addWidget(m_persist);
         connect(m_persist, &QCheckBox::toggled, this, [this](bool) { updateSaveEnabled(); });
     }
@@ -786,11 +819,10 @@ void CommandHostDialog::buildInfoBody() {
     auto *body = findChild<QWidget *>(QStringLiteral("commandBody"));
     auto *layout = qobject_cast<QVBoxLayout *>(body->layout());
     auto &t = Theme::instance();
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setMinimumHeight(t.px(240));
-    m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     ui::describe(m_body, defaultTitle(), tr("Report from Hermes"));
     layout->addWidget(m_body, 1);
     m_body->setPlainText(tr("Loading…"));
@@ -883,20 +915,23 @@ void CommandHostDialog::buildCompressForm() {
     layout->addWidget(m_text);
     m_previewOnly = new QCheckBox(tr("Preview only — don’t compress yet"), body);
     m_previewOnly->setObjectName(QStringLiteral("commandCompressPreview"));
+    ui::describe(m_previewOnly, tr("Preview only"),
+                 tr("Show what compression would do without changing the session"));
     layout->addWidget(m_previewOnly);
     auto *note = new QLabel(tr("Compression shrinks older turns so there is more room in the context window. "
                                "A preview shows what would happen without changing the session."), body);
     note->setWordWrap(true);
     note->setProperty("role", "muted");
     layout->addWidget(note);
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setVisible(false);
     m_body->setMinimumHeight(t.px(140));
+    m_body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
+    ui::describe(m_body, tr("Compression preview"), tr("Preview output from Hermes"));
     layout->addWidget(m_body, 1);
-    layout->addStretch(1);
 }
 
 void CommandHostDialog::buildBranchForm() {
@@ -938,16 +973,19 @@ void CommandHostDialog::buildSaveForm() {
     m_saveFormat->addItem(tr("Markdown"), QStringLiteral("md"));
     m_saveFormat->addItem(tr("JSON"), QStringLiteral("json"));
     m_saveFormat->addItem(tr("HTML"), QStringLiteral("html"));
+    ui::describe(m_saveFormat, tr("Format"), tr("File format for the exported conversation"));
     layout->addWidget(m_saveFormat);
     layout->addWidget(section(tr("File name (optional)"), body));
     m_saveFile = new QLineEdit(body);
     m_saveFile->setObjectName(QStringLiteral("commandSaveFilename"));
     m_saveFile->setClearButtonEnabled(true);
     m_saveFile->setPlaceholderText(tr("Leave blank for the default name"));
+    ui::describe(m_saveFile, tr("File name"), tr("Optional file name; leave blank for the default"));
     layout->addWidget(m_saveFile);
     m_saveRedact = new QCheckBox(tr("Redact secrets"), body);
     m_saveRedact->setObjectName(QStringLiteral("commandSaveRedact"));
     m_saveRedact->setChecked(true);
+    ui::describe(m_saveRedact, tr("Redact secrets"), tr("Replace API keys and secrets in the export"));
     layout->addWidget(m_saveRedact);
     layout->addStretch(1);
 }
@@ -961,6 +999,7 @@ void CommandHostDialog::buildExportForm() {
     m_profileName->setObjectName(QStringLiteral("commandProfileName"));
     m_profileName->setClearButtonEnabled(true);
     m_profileName->setPlaceholderText(tr("Leave blank for the default profile"));
+    ui::describe(m_profileName, tr("Profile"), tr("Profile to export; leave blank for the default profile"));
     layout->addWidget(m_profileName);
     layout->addWidget(section(tr("Archive path (optional)"), body));
     auto *row = new QHBoxLayout();
@@ -968,8 +1007,11 @@ void CommandHostDialog::buildExportForm() {
     m_archivePath->setObjectName(QStringLiteral("commandArchivePath"));
     m_archivePath->setClearButtonEnabled(true);
     m_archivePath->setPlaceholderText(tr("Leave blank for the default location"));
+    ui::describe(m_archivePath, tr("Archive path"),
+                 tr("Where to write the .tar.gz archive; leave blank for the default location"));
     auto *browse = new QPushButton(tr("Browse…"), body);
     browse->setObjectName(QStringLiteral("commandArchiveBrowse"));
+    ui::describe(browse, tr("Browse…"), tr("Choose where to save the archive"));
     connect(browse, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getSaveFileName(
             this, tr("Export profile archive"), m_archivePath->text(),
@@ -998,8 +1040,10 @@ void CommandHostDialog::buildImportForm() {
     m_archivePath->setObjectName(QStringLiteral("commandArchivePath"));
     m_archivePath->setClearButtonEnabled(true);
     m_archivePath->setPlaceholderText(tr("Path to a .tar.gz profile archive"));
+    ui::describe(m_archivePath, tr("Archive"), tr("Path to the .tar.gz profile archive to import"));
     auto *browse = new QPushButton(tr("Browse…"), body);
     browse->setObjectName(QStringLiteral("commandArchiveBrowse"));
+    ui::describe(browse, tr("Browse…"), tr("Choose an archive file to import"));
     connect(browse, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(
             this, tr("Import profile archive"), m_archivePath->text(),
@@ -1018,6 +1062,8 @@ void CommandHostDialog::buildImportForm() {
     m_profileName->setObjectName(QStringLiteral("commandProfileName"));
     m_profileName->setClearButtonEnabled(true);
     m_profileName->setPlaceholderText(tr("Leave blank to use the name in the archive"));
+    ui::describe(m_profileName, tr("Profile name"),
+                 tr("Optional name for the imported profile; leave blank to use the name in the archive"));
     layout->addWidget(m_profileName);
     auto *hint = new QLabel(tr("Imports a shared profile archive as a new profile. "
                                "Your current profile is left as it is."), body);
@@ -1031,12 +1077,12 @@ void CommandHostDialog::buildToolsForm() {
     auto *body = findChild<QWidget *>(QStringLiteral("commandBody"));
     auto *layout = qobject_cast<QVBoxLayout *>(body->layout());
     auto &t = Theme::instance();
-    m_body = new QPlainTextEdit(body);
+    m_body = new QTextEdit(body);
     m_body->setObjectName(QStringLiteral("commandInfoBodyText"));
     m_body->setReadOnly(true);
     m_body->setMinimumHeight(t.px(180));
-    m_body->setStyleSheet(QStringLiteral("font-family: \"JetBrains Mono\", \"DejaVu Sans Mono\", monospace;"));
     m_body->setPlainText(tr("Loading…"));
+    ui::describe(m_body, tr("Tools report"), tr("Current tool list from Hermes"));
     layout->addWidget(m_body, 1);
     layout->addWidget(section(tr("Change (optional)"), body));
     auto *row = new QHBoxLayout();
@@ -1045,10 +1091,14 @@ void CommandHostDialog::buildToolsForm() {
     m_toolsAction->addItem(tr("Leave as is"), QString());
     m_toolsAction->addItem(tr("Enable"), QStringLiteral("enable"));
     m_toolsAction->addItem(tr("Disable"), QStringLiteral("disable"));
+    ui::describe(m_toolsAction, tr("Action"),
+                 tr("Enable or disable tools, or leave them unchanged"));
     m_toolsNames = new QLineEdit(body);
     m_toolsNames->setObjectName(QStringLiteral("commandToolsNames"));
     m_toolsNames->setPlaceholderText(tr("Tool names, separated by spaces"));
     m_toolsNames->setClearButtonEnabled(true);
+    ui::describe(m_toolsNames, tr("Tool names"),
+                 tr("Names of tools to enable or disable, separated by spaces"));
     row->addWidget(m_toolsAction);
     row->addWidget(m_toolsNames, 1);
     layout->addLayout(row);
@@ -1142,7 +1192,7 @@ void CommandHostDialog::rebuildPickerList() {
         for (const auto *it : rows) {
             const QString label = it->name.isEmpty() ? it->value : it->name;
             QString text = label;
-            if (!it->value.isEmpty() && it->value != label)
+            if (!it->value.isEmpty() && it->value.compare(label, Qt::CaseInsensitive) != 0)
                 text += QStringLiteral("\n") + it->value;
             auto *row = new QListWidgetItem(text);
             row->setData(Qt::UserRole, it->value);
@@ -1163,6 +1213,20 @@ void CommandHostDialog::rebuildPickerList() {
 
     if (m_list)
         m_list->setVisible(!m_items.isEmpty());
+    // Fit the list to its rows (bounded) so a two-item picker doesn't leave a
+    // large empty band under the list; long lists scroll at 320px.
+    if (m_list) {
+        auto &t = Theme::instance();
+        int total = 0;
+        for (int i = 0; i < m_list->count(); ++i)
+            total += qMax(t.px(28), m_list->sizeHintForIndex(m_list->model()->index(i, 0)).height());
+        const int want = qBound(t.px(96), total + t.px(10), t.px(320));
+        if (m_list->minimumHeight() != want) {
+            m_list->setMinimumHeight(want);
+            m_list->setMaximumHeight(want);
+            if (QWidget *w = window(); w && w->isVisible()) ui::refit(w);
+        }
+    }
     if (m_filter) {
         const bool needFilter = m_items.size() > 6 || !m_filter->text().isEmpty();
         m_filter->setVisible(needFilter);
@@ -1210,6 +1274,14 @@ void CommandHostDialog::updateInfoPanel() {
     }
     QString provider, model, id;
     splitModelIdentity(shown, &provider, &model, &id);
+    if (m_plan.name == QLatin1String("model") && !shown.value.isEmpty()) {
+        const ModelRef ref = ProviderState::instance().parseChoice(shown.value, shown.name, shown.group);
+        if (ref.valid) {
+            provider = !ref.providerName.isEmpty() ? ref.providerName : ref.providerId;
+            model = !ref.friendlyModel.isEmpty() ? ref.friendlyModel : ref.modelId;
+            id = ref.rawId;
+        }
+    }
     if (m_infoHeadline) {
         if (emptyList)
             m_infoHeadline->setText(m_plan.name == QLatin1String("resume")
@@ -1223,6 +1295,15 @@ void CommandHostDialog::updateInfoPanel() {
         if (!provider.isEmpty()) lines << tr("Provider  %1").arg(provider);
         if (!model.isEmpty() && model != provider) lines << tr("Model     %1").arg(model);
         if (!id.isEmpty() && id != model && id != shown.name) lines << tr("Id        %1").arg(id);
+        if (m_plan.name == QLatin1String("model")) {
+            const ModelRef ref = ProviderState::instance().parseChoice(shown.value, shown.name, shown.group);
+            if (ref.valid && !ref.baseUrl.isEmpty()) lines << tr("Endpoint  %1").arg(ref.baseUrl);
+            if (ref.valid && !ref.alias.isEmpty())
+                lines << tr("Alias     %1 → %2").arg(ref.alias, ref.resolvedRaw);
+            lines << tr("Scope     Model for this session (this tab) — next turn only; Hermes default for new "
+                        "sessions is unchanged unless you tick “Make this the Hermes default for new sessions "
+                        "(updates config.yaml)”");
+        }
         if (!shown.description.isEmpty()) lines << shown.description;
         if (lines.isEmpty() && emptyList) {
             lines << (m_plan.name == QLatin1String("resume")
@@ -1241,8 +1322,34 @@ void CommandHostDialog::setSessionTitle(const QString &title) {
 
 void CommandHostDialog::setBodyText(const QString &text) {
     if (!m_body) return;
-    m_body->setPlainText(text);
+    if (m_plan.archetype == CommandArchetype::Info || m_plan.name == QLatin1String("tools"))
+        ui::renderMarkdown(m_body, text);
+    else
+        m_body->setPlainText(text);
+    const bool wasHidden = m_body->isHidden();
     m_body->setVisible(true);
+    // A form whose report area was hidden (the compress preview) needs the
+    // dialog to grow so the full report shows above the footer; shrink it
+    // back only if the preview shrinks.
+    if (wasHidden || m_plan.name == QLatin1String("compress")) {
+        if (QWidget *w = window(); w && w->isVisible()) {
+            ui::refit(w);
+            // When the screen is short (offscreen tests, high interface scale)
+            // refit caps the dialog height to the screen; let the report area
+            // shrink and scroll instead of overlapping the footer.
+            if (QLayout *l = w->layout()) {
+                const int floor = m_body->fontMetrics().lineSpacing() * 3 + 12;
+                for (int i = 0; i < 8; ++i) {
+                    l->invalidate();
+                    l->activate();
+                    const int excess = l->minimumSize().height() - w->height();
+                    if (excess <= 0 || m_body->minimumHeight() <= floor) break;
+                    m_body->setMinimumHeight(qMax(floor, m_body->minimumHeight() - excess));
+                    ui::refit(w);
+                }
+            }
+        }
+    }
 }
 
 QString CommandHostDialog::bodyText() const {
@@ -1394,7 +1501,6 @@ void CommandHostDialog::beginApply() {
     m_applying = true;
     setBusy(true);
     if (m_save) m_save->setEnabled(false);
-    if (m_cancel) m_cancel->setEnabled(false);
 }
 
 void CommandHostDialog::releaseApply() {

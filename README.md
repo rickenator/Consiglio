@@ -75,13 +75,39 @@ Hermes is powerful, but serious work rarely fits into one terminal session. Cons
 
 | Surface | Behavior |
 | --- | --- |
-| **Conversation** | Streams answers, collapsible reasoning, tool calls and their output, with Markdown, tables and code. Every message can be copied. |
+| **Conversation** | Streams answers, collapsible reasoning, tool calls and their output, with Markdown, tables and code. Existing local images render inline in message and tool output, videos get an inline player (QtMultimedia) or an open-externally card, and image content blocks over ACP are shown inline. Every message can be copied. |
 | **Sessions** | The sidebar shows the workspace folder, the current session and recent Hermes sessions (filterable). They come from Hermes's own session store. |
 | **Commands** | Every Hermes slash command appears in the **Hermes** and **Session** menus, the palette and `/` completion. Commands with fixed choices get submenus; commands that take text open a small form that shows the exact command line. |
 | **Session settings** | Model, reasoning effort, approval mode and any other option Hermes reports become toolbar pickers and appear under Settings → Session. |
 | **Approvals** | Hermes's permission requests open a dialog. Closing it, stopping, or the agent exiting all answer "cancelled". |
-| **Setup and health** | Settings → Hermes Agent finds the executable, runs `hermes doctor`, `hermes status` and `hermes update`, and opens `hermes setup` / `hermes model` in a terminal. Settings → Configuration shows `hermes config show` (API keys are never displayed) and runs `hermes config set`. |
-| **Appearance** | Light, dark and system themes, interface zoom, adjustable text sizes, and a keyboard shortcut for every common action. |
+| **Setup and health** | Settings → Hermes Agent finds the executable, runs `hermes doctor`, `hermes status` and `hermes update`, and opens `hermes setup` / `hermes model` in a terminal. Settings → Configuration shows `hermes config show` (API keys are never displayed) and changes a setting with `hermes config set`. |
+| **Local models** | Settings → Model Provider (also offered right after an install, and when Hermes has no provider) finds Ollama, LM Studio, a llama.cpp server or any OpenAI-compatible URL, checks that it lists models, and points Hermes at the one you pick: no account, no key. |
+| **Config changes you can undo** | Every Hermes setting Consiglio changes is shown first as setting / current value / new value, and nothing is written until you confirm. Before writing, `config.yaml` is copied to `config.yaml.consiglio-bak-YYYYMMDD-HHMMSS`. **Config Backups…** (Hermes menu, Settings → Configuration) lists those copies and restores one byte for byte, after its own confirm, saving the current file first. Hermes's own wizards (`hermes setup`, `hermes model`) are backed up the same way before they open. |
+| **Appearance** | Light, dark and system themes, interface zoom, adjustable text sizes, and a keyboard shortcut for every common action. Settings changes are staged: theme, size and text sizes preview live, Save persists them and Cancel reverts the preview. |
+| **Settings Save / Cancel** | Settings dialog edits a staged draft across Appearance (theme, interface size, text sizes, Restore Defaults, Check spelling), Hermes Agent (executable override, Reconnect automatically) and Connection (active host and host profiles). Save applies all staged changes in one batch with one config-history backup gate/commit; it is disabled while unchanged. Cancel, Esc and the window close button revert all staged edits and live previews and write nothing, asking first when there are unsaved changes (default: Cancel). Command/action buttons on the pages (Session options, updates/doctor/wizards, Model Provider “Use This Model”, Configuration Set, Config Versions Snapshot/Restore, Local Model actions) keep their own confirmations and run immediately — see [Settings: staged vs immediate](#settings-staged-vs-immediate). |
+
+## Settings: staged vs immediate
+
+Settings uses an explicit **Save / Cancel** footer for settings edits. The content of the dialog is a draft: nothing is written to `QSettings` (`Consiglio.ini`), Hermes config or the config-history repository until **Save**.
+
+**Staged — applied by Save, discarded by Cancel/Esc/X**
+
+- **Appearance:** theme (System/Light/Dark), interface size, conversation/reasoning/tool text sizes, **Restore Defaults**, and the **Check spelling** toggle. Theme, interface scale and text sizes preview live while editing; Cancel/Esc/X restores the previously applied appearance and writes nothing. **Restore Defaults** stages 100% size and 16/15/13 px text defaults; it does not change the theme and only persists on Save.
+- **Hermes Agent:** the executable override and **Reconnect automatically**. Changing the override only takes effect after Save and the next agent restart; **Detect Hermes again…** is an immediate action with its own setup dialog.
+- **Connection:** the active host and host profile edits (Add Host…, Remove, destination, SSH options, launcher). **Test** is a read-only immediate SSH probe of the typed destination; it never saves. Host profile edits and active-host changes are persisted together on Save, with no extra config-history commits.
+- **Dirty state:** Save is disabled when there are no changes. The footer shows “No unsaved changes” / “● Unsaved changes”. Cancel, Esc and closing the window with the X button all ask for confirmation when dirty (buttons **Cancel** / **Discard Changes**, default Cancel); **Discard Changes** reverts staged controls and live previews and writes nothing.
+- **Save:** one backup gate (`ConfigHistory::settingsAboutToChange`) covers all changed keys, writes the changed settings, and records **one** grouped config-history commit (for example `Consiglio settings saved: appearance/theme -> dark, fonts/chat -> 21, hosts profiles/active -> host01`). If the backup is blocked, the save is refused, live previews and controls revert to the persisted state, and nothing is written. Saved values survive dialog reopen and app restart.
+
+**Immediate actions — not queued by Save (they keep their own confirm flows)**
+
+- **Session:** Hermes session config options (model, reasoning, approvals, modes) apply immediately to the running session over ACP; they are session state, not persisted settings.
+- **Hermes Agent actions:** Restart Agent, Check for Updates, Update Hermes… (confirm + backup first), Run Doctor, Status, Configure Provider… / Choose Default Model… / Setup Wizard… (backup + terminal), Detect Hermes again….
+- **Model Provider:** Detect/Check/Recent servers/Check Current are immediate probes; **Use This Model** runs immediately after its current/new-value confirmation and Hermes config backup (remembered endpoints persist as checked/applied). It is not staged by the dialog's Save.
+- **Configuration:** Refresh / Open config.yaml / Backups… (restore has its own confirm) and **Set** (`hermes config set`, shown with current→new value and confirmation, config backed up first) execute immediately.
+- **Config Versions:** Refresh, Snapshot, Open Folder and **Restore…** execute immediately; Restore names the commit/date/files, defaults to Cancel and snapshots the current state first so it can be undone. Automatic snapshot-on-startup and backup-before-write remain in force; secrets (`.env`, `auth.json`, sessions, `state.db`, etc.) stay excluded from history.
+- **Local Model:** Install Model…, Start, Stop, Use with Hermes (probe + confirm) and Remove (confirm) act on the local server immediately.
+
+`--sandbox` isolates all of this: QSettings, the config-history repository and remembered endpoints live under the sandbox config directory and Hermes config under the sandbox `HERMES_HOME`.
 
 ## Start Here
 
@@ -120,7 +146,9 @@ On first launch Consiglio looks for Hermes without changing anything: `$HERMES_B
 - **Use a different hermes executable.** Only the path you pick is stored.
 - **Install a separate, fresh copy** (Linux and macOS). The official installer runs in its own folder with its own home, so your existing Hermes, its launcher in `~/.local/bin` and your shell profile are left alone. Consiglio then runs that copy with its own `HERMES_HOME`. (Not offered on Windows, where the official installer always edits the user `PATH`.)
 
-If no Hermes is found, Consiglio offers to open the official installer in a terminal, or to skip. If there is Hermes data but no executable, running the installer against that data needs an explicit tick-box first. Nothing is installed until you press the button, and **Settings → Hermes Agent → Detect Hermes again…** brings the dialog back.
+If no Hermes is found, Consiglio offers to install it with the official installer, or to skip for now (it asks again on the next launch while no Hermes is found). Before anything runs it shows the command and asks you to confirm. It checks for `curl` and `git` first and, if one is missing, says which command installs it on your system. With a terminal emulator available, the installer opens in it so you can answer its setup questions, and Consiglio continues once the installer has finished successfully. Without one, it runs inside Consiglio with its output shown live, `--non-interactive`, with a Cancel button. A failed install is reported with the reason and a **Try again** button.
+
+Consiglio never installs over an existing Hermes. If it finds your Hermes data (config, keys, sessions, skills or login) but no executable, it offers to point at an executable or to install a separate copy, never to rerun the installer on that data. Leftovers of an unfinished install (a `~/.hermes` folder with none of those in it) don't count, so a retry can finish the job. **Settings → Hermes Agent → Detect Hermes again…** brings the dialog back.
 
 ### 3. Install Hermes Agent yourself (optional)
 
@@ -143,7 +171,7 @@ hermes setup      # full setup wizard (or: hermes model)
 hermes doctor
 ```
 
-Consiglio uses whatever provider and model Hermes is configured with. It was developed and tested against Hermes v0.23.3, and it works out what each newer version supports when it connects.
+Consiglio uses whatever provider and model Hermes is configured with. It doesn't pin a Hermes version: it was developed against Hermes v0.23.3, is tested with v1.0.4 (what the official installer shipped in December 2026), and works out what each version supports when it connects.
 
 #### Build from source
 
@@ -168,7 +196,7 @@ The executable is looked up every time the agent starts, in this order:
 2. a separate copy you installed from first-run setup;
 3. `$HERMES_BIN`;
 4. `PATH`;
-5. the standard install locations: `~/.local/bin`, `~/.hermes/hermes-agent/venv/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `~/bin` (on Windows, `%LOCALAPPDATA%\hermes\bin`).
+5. the standard install locations: `~/.local/bin`, the official installer's own launcher in `~/.hermes/hermes-agent/.hermes/bin` (or under `$HERMES_HOME`), `/usr/local/bin`, `/opt/homebrew/bin`, `~/bin`, and the older `~/.hermes/hermes-agent/venv/bin` (on Windows, `%LOCALAPPDATA%\hermes\bin`).
 
 So an app opened from a desktop launcher still finds a Hermes installed in `~/.local/bin`, even when its `PATH` is shorter than a terminal's.
 
@@ -262,7 +290,7 @@ Consiglio · Hermes starts `hermes acp` as a child process with an argument list
 
 **Where are the downloads?** On the [releases page](https://github.com/rickenator/Consiglio/releases/latest). The filename must contain **`Consiglio-Hermes-`** for the native Hermes client shown in the screenshots (see [Download](#1-download-consiglio--hermes)). Files named only `Consiglio-<version>-…` (no `Hermes`) are the [classic Electron app](#optional-and-legacy-backends); they do not run Hermes.
 
-**Will Consiglio change my existing Hermes setup?** No. It detects Hermes read-only and, by default, uses it as it is. It only runs an installer when you choose one in first-run setup, and writing into an existing Hermes data folder needs an explicit tick-box.
+**Will Consiglio change my existing Hermes setup?** No. It detects Hermes read-only and, by default, uses it as it is. It only runs an installer when you choose one in first-run setup, and writing into an existing Hermes data folder needs an explicit tick-box. **Settings → Hermes Agent → Update Hermes…** identifies the existing executable, version, data folder and config/keys/sessions first, defaults to Cancel, and backs up `config.yaml` and `.env` before running `hermes update` only after you explicitly confirm.
 
 ## Optional And Legacy Backends
 

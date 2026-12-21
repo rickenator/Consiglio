@@ -8,9 +8,11 @@
 #include "chatpane.h"
 #include "commanddialog.h"
 #include "commandui.h"
+#include "confighistory.h"
 #include "mainwindow.h"
 #include "settingsdialog.h"
 #include "theme.h"
+#include "workspacepicker.h"
 
 #include <QAction>
 #include <QApplication>
@@ -19,11 +21,15 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
+#include <QElapsedTimer>
 #include <QHash>
+#include <QImage>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPainter>
 #include <QPlainTextEdit>
+#include <QPushButton>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -36,7 +42,10 @@
 static QString g_out;
 static QString g_prefix;
 static int g_n = 0;
+static QSize g_size(1280, 820);
 static QTextStream g_log(stdout);
+static QString g_mediaPng;
+static QString g_mediaMp4;
 
 static bool waitFor(const std::function<bool()> &pred, int ms) {
     QElapsedTimer t;
@@ -157,6 +166,12 @@ static void tourDialogs(MainWindow &w, bool real) {
     shot(&w, "palette-search");
     w.palette()->closeOverlay();
 
+    // Slash suggestion menu inside the composer: the composer keeps the text
+    // and focus; the menu floats above it without dimming the window.
+    w.chat()->setComposerText(QStringLiteral("/tit"));
+    shot(&w, "composer-slash-menu");
+    w.chat()->setComposerText(QString());
+
     // A command with one-click choices, and one with a required argument.
     QString withChoices, required;
     for (const auto &c : w.catalog()->commands()) {
@@ -257,15 +272,58 @@ static void tourDialogs(MainWindow &w, bool real) {
         settle(200);
     }
 
+    // Unified workspace picker (Locations browser with host badges) and the
+    // sshfs Connect-to-server dialog.
+    if (QDialog *wp = w.createWorkspacePicker(&w)) {
+        wp->show();
+        settle(250);
+        shot(wp, "workspace-picker");
+        wp->close();
+        wp->deleteLater();
+    }
+    {
+        ConnectDialog cd(&w);
+        cd.show();
+        settle(150);
+        shot(&cd, "connect-dialog");
+        cd.close();
+    }
+
     // Settings pages.
+    {
+        // Demo config history for the Config Versions page screenshot: a
+        // couple of meaningful commits in the isolated temp home.
+        QSettings().sync();
+        if (!real) {
+            QFile cfg(QDir(qgetenv("HERMES_HOME")).filePath(QStringLiteral("config.yaml")));
+            if (cfg.open(QIODevice::WriteOnly)) {
+                cfg.write("# demo Hermes config\nmodel:\n  provider: custom\n  default: fake/model\n");
+                cfg.close();
+            }
+            ConfigHistory::instance().snapshot(QStringLiteral("Initial configuration snapshot"), false);
+            if (cfg.open(QIODevice::WriteOnly)) {
+                cfg.write("# demo Hermes config\nmodel:\n  provider: custom\n  default: qwen-demo\n");
+                cfg.close();
+            }
+            ConfigHistory::instance().snapshot(
+                QStringLiteral("model.default: fake/model -> qwen-demo"), false);
+        } else {
+            ConfigHistory::instance().snapshot(QStringLiteral("Initial configuration snapshot"), true);
+            ConfigHistory::instance().snapshot(QStringLiteral("Manual snapshot by user"), true);
+        }
+    }
     SettingsDialog *s = w.openSettings(QStringLiteral("appearance"));
-    s->resize(980, 680);
-    for (const char *page : {"appearance", "session", "agent", "connection", "localmodel", "config", "shortcuts"}) {
+    s->resize(980, 720);
+    for (const char *page : {"appearance", "session", "agent", "provider", "connection", "localmodel", "config", "confighistory", "shortcuts"}) {
         s->showPage(QString::fromLatin1(page));
         if (QLatin1String(page) == QLatin1String("config")) {
             s->loadConfiguration();
             waitFor([&]() { return s->configurationLoaded(); }, real ? 30000 : 8000);
             settle(real ? 1500 : 400);
+        }
+        if (QLatin1String(page) == QLatin1String("confighistory")) {
+            s->refreshConfigHistory();
+            settle(250);
         }
         if (QLatin1String(page) == QLatin1String("agent")) settle(real ? 1500 : 400);
         shot(s, QStringLiteral("settings-%1").arg(QLatin1String(page)));
@@ -283,19 +341,36 @@ int main(int argc, char **argv) {
     };
     const bool real = args.contains(QStringLiteral("--real"));
     const QString themeName = arg(QStringLiteral("--theme"), QStringLiteral("dark"));
+    const QString sizeArg = arg(QStringLiteral("--size"), QStringLiteral("1280x820"));
+    const QStringList wh = sizeArg.split(QLatin1Char('x'));
+    if (wh.size() == 2 && wh.at(0).toInt() > 0 && wh.at(1).toInt() > 0)
+        g_size = QSize(wh.at(0).toInt(), wh.at(1).toInt());
     g_out = QDir(arg(QStringLiteral("--out"), QStringLiteral("screenshots"))).absolutePath();
     g_prefix = (real ? QStringLiteral("real-") : QStringLiteral("mock-")) + themeName;
     QDir().mkpath(g_out);
 
-    // Isolated Consiglio settings (never the user's).
+    // Isolated Consiglio settings (never the user's). Also isolate Hermes's
+    // home so the tour never reads or snapshots the real ~/.hermes.
     QTemporaryDir config;
     qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+    QTemporaryDir hermesHome;
+    QDir().mkpath(hermesHome.path());
+    if (!real) qputenv("HERMES_HOME", hermesHome.path().toUtf8());
     QTemporaryDir fakeDir;
+    QTemporaryDir mediaDir;
     if (!real) {
+        g_mediaPng = mediaDir.filePath(QStringLiteral("red.png"));
+        QImage red(160, 96, QImage::Format_ARGB32);
+        red.fill(QColor(208, 32, 32, 255));
+        red.save(g_mediaPng);
+        g_mediaMp4 = mediaDir.filePath(QStringLiteral("clip.mp4"));
+        const QString fixtureMp4 = QFileInfo(QStringLiteral(FAKE_ACP_SCRIPT)).dir()
+                                       .filePath(QStringLiteral("data/clip.mp4"));
+        if (QFileInfo::exists(fixtureMp4)) QFile::copy(fixtureMp4, g_mediaMp4);
         const QString wrapper = fakeDir.filePath(QStringLiteral("hermes"));
         QFile f(wrapper);
         f.open(QIODevice::WriteOnly);
-        f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=0.23.3 FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_SESSIONS=many\n"
+        f.write(QStringLiteral("#!/bin/sh\nexport FAKE_ACP_VERSION=0.23.3 FAKE_ACP_FULL_COMMANDS=1 FAKE_ACP_SESSIONS=many FAKE_ACP_STATUS_TEXT='Providers: Custom endpoint'\n"
                                "exec python3 '%1' \"$@\"\n").arg(QStringLiteral(FAKE_ACP_SCRIPT)).toUtf8());
         f.close();
         f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -309,15 +384,19 @@ int main(int argc, char **argv) {
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     QSettings().setValue(QStringLiteral("appearance/theme"), themeName);
     QSettings().setValue(QStringLiteral("session/workspace"), QDir::currentPath());
+    QSettings().remove(QStringLiteral("tabs"));
     Theme::instance().setMode(Theme::modeFromName(themeName));
     Theme::instance().apply(&app);
+    if (const double s = arg(QStringLiteral("--scale"), QString()).toDouble()) {
+        if (s >= 0.85 && s <= 1.6) Theme::instance().setScale(s);
+    }
 
     g_log << "Tour: " << (real ? "real Hermes" : "fake agent") << ", theme " << themeName << " → " << g_out << "\n";
 
     MainWindow::Options opts;
     opts.centerOnScreen = false;
     MainWindow w(opts);
-    w.resize(1280, 820);
+    w.resize(g_size);
     w.move(0, 0);
     w.show();
     QTest::qWait(30);
@@ -346,6 +425,70 @@ int main(int argc, char **argv) {
     if (!real) {
         runAndWait(w, QStringLiteral("demo: what's in src and how do I build it?"), 10000);
         shot(&w, "rich-turn");
+        // Selection action bubble + quoted context block above the composer.
+        {
+            ChatBlock *agent = nullptr;
+            for (ChatBlock *b : w.chat()->blocks())
+                if (b->kind() == ChatBlock::Agent && b->plainText().contains(QStringLiteral("The client lives"))) agent = b;
+            auto *body = agent ? agent->findChild<QTextEdit *>(QStringLiteral("agentBody")) : nullptr;
+            if (body) {
+                const QString full = body->toPlainText();
+                const int pos = full.indexOf(QStringLiteral("The client lives"));
+                const QString needle = QStringLiteral("The client lives in src/. To build it:");
+                int len = full.indexOf(needle) >= 0 ? needle.size() : 36;
+                if (pos >= 0 && pos + len <= full.size()) {
+                    QTextCursor c(body->document());
+                    c.setPosition(pos);
+                    c.setPosition(pos + len, QTextCursor::KeepAnchor);
+                    body->setTextCursor(c);
+                    settle(250);
+                    shot(&w, "selection-bubble");
+                    if (auto *quoteBtn = w.chat()->selectionBubble()
+                                            ? w.chat()->selectionBubble()->findChild<QPushButton *>(QStringLiteral("selectionBubbleQuote"))
+                                            : nullptr) {
+                        quoteBtn->click();
+                        w.chat()->setComposerText(QStringLiteral("Explain this build step"));
+                        settle(250);
+                        shot(&w, "composer-quote");
+                        w.chat()->clearQuote();
+                        w.chat()->setComposerText(QString());
+                        settle(100);
+                    }
+                }
+            }
+        }
+        // Multi-session tabs: a second tab with its own session and transcript.
+        runAndWait(w, QStringLiteral("/title Build walkthrough"), 10000);
+        w.newTab();
+        waitFor([&]() { return w.client()->isReady(); }, 10000);
+        waitFor([&]() { return idle(w); }, 10000);
+        runAndWait(w, QStringLiteral("/title Release notes"), 10000);
+        runAndWait(w, QStringLiteral("hello world"), 10000);
+        settle(300);
+        shot(&w, "two-tabs");
+        w.activateTab(0);
+        settle(400);
+        shot(&w, "two-tabs-switch");
+        w.activateTab(1);
+        settle(300);
+        // Tab context menu and the real /title rename dialog (prefilled).
+        if (QMenu *tabMenu = w.createTabMenu(1)) {
+            QWidget *tabBtn = w.tabButton(1);
+            const QPoint at = tabBtn ? tabBtn->mapTo(&w, QPoint(0, tabBtn->height() + 2))
+                                     : QPoint(300, 56);
+            tabMenu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{tabMenu, at}}, "tabs-context-menu");
+            tabMenu->hide();
+            tabMenu->deleteLater();
+        }
+        if (QDialog *rename = w.createCommandDialog(QStringLiteral("title"))) {
+            rename->show();
+            rename->resize(rename->sizeHint().expandedTo(QSize(560, 360)));
+            settle(200);
+            shot(rename, "tab-rename-dialog");
+            rename->deleteLater();
+        }
         w.runCommand(QStringLiteral("slow"));
         settle(1200);
         shot(&w, "busy");
@@ -397,10 +540,73 @@ int main(int argc, char **argv) {
     w.resize(800, 720);
     settle(400);
     shot(&w, "narrow");
-    w.resize(1280, 820);
+    w.resize(g_size);
     settle(300);
 
     if (!real) {
+        // #159 / #158: syntax-highlighted transcript code and composer spell check.
+        w.chat()->appendAgentReply(QStringLiteral(
+            "Syntax highlighting demo:\n\n"
+            "```python\n# Build the client\ndef build(target: str) -> int:\n    print(f\"building {target}\")\n    return 42\n```\n\n"
+            "```json\n{\"name\": \"consiglio\", \"ok\": true, \"count\": 3}\n```\n\n"
+            "```diff\n@@ -1,2 +1,2 @@\n-old line\n+new line\n```\n"));
+        settle(300);
+        shot(&w, "syntax-highlighting");
+        // #199: inline image + video from existing local media.
+        if (!g_mediaPng.isEmpty() && !g_mediaMp4.isEmpty()) {
+            w.chat()->appendAgentReply(QStringLiteral("Here is the screenshot:\n\n![Red tile](%1)")
+                                           .arg(g_mediaPng));
+            settle(450);
+            shot(&w, "chat-inline-image");
+            w.chat()->appendAgentReply(QStringLiteral("And the clip: %1").arg(g_mediaMp4));
+            settle(450);
+            shot(&w, "chat-inline-video");
+        }
+        // #169: clickable links in rendered markdown + link context menu.
+        const QString linkUrl = QStringLiteral("https://hermes-agent.nousresearch.com/docs");
+        w.chat()->appendAgentReply(QStringLiteral(
+            "Documentation lives at [Hermes docs](%1) and you can [email support](mailto:help@example.com).")
+            .arg(linkUrl));
+        settle(300);
+        shot(&w, "chat-links");
+        for (ChatBlock *b : w.chat()->blocks()) {
+            if (b->kind() != ChatBlock::Agent || !b->plainText().contains(QStringLiteral("Hermes docs"))) continue;
+            QMenu *linkMenu = b->linkContextMenu(linkUrl, b);
+            const QSize ms = linkMenu->sizeHint();
+            const QPoint anchor = b->mapTo(&w, QPoint(40, 20));
+            QPoint at = anchor + QPoint(24, 18);
+            at.setX(qBound(12, at.x(), qMax(12, w.width() - ms.width() - 12)));
+            at.setY(qBound(12, at.y(), qMax(12, w.height() - ms.height() - 12)));
+            linkMenu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{linkMenu, at}}, "chat-links-menu");
+            linkMenu->hide();
+            linkMenu->deleteLater();
+            break;
+        }
+        w.chat()->setComposerText(QStringLiteral(
+            "Teh quick brown foz jumps over the lazy dog. See https://example.com or /usr/bin/foo and `helo` for details."));
+        settle(250);
+        shot(&w, "spellcheck-composer");
+        if (auto *input = w.chat()->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"))) {
+            const int idx = input->toPlainText().indexOf(QStringLiteral("Teh"));
+            QTextCursor c(input->document());
+            c.setPosition(idx + 1);
+            const QPoint vp = input->cursorRect(c).center();
+            QMenu *menu = w.chat()->composerContextMenu(vp, &w);
+            const QSize ms = menu->sizeHint();
+            QPoint at = input->viewport()->mapTo(&w, vp) + QPoint(18, 14);
+            at.setX(qBound(12, at.x(), qMax(12, w.width() - ms.width() - 12)));
+            at.setY(qBound(12, at.y(), qMax(12, w.height() - ms.height() - 12)));
+            menu->popup(w.mapToGlobal(at));
+            settle(150);
+            shotWithPopups(&w, {{menu, at}}, "spellcheck-menu");
+            menu->hide();
+            menu->deleteLater();
+            w.chat()->setComposerText(QString());
+        }
+        settle(150);
+
         w.runCommand(QStringLiteral("crash"));
         waitFor([&]() { return w.stateText().contains(QStringLiteral("Reconnect")); }, 5000);
         settle(100);
@@ -413,7 +619,7 @@ int main(int argc, char **argv) {
         bad.executable = QStringLiteral("/nonexistent/hermes");
         bad.centerOnScreen = false;
         MainWindow failed(bad);
-        failed.resize(1280, 820);
+        failed.resize(g_size);
         failed.show();
         waitFor([&]() { return failed.stateText() == QObject::tr("Not connected"); }, 8000);
         settle(500);

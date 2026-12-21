@@ -1,23 +1,32 @@
 #include "chatpane.h"
 
+#include "spellcheck.h"
+#include "syntax.h"
 #include "theme.h"
 #include "uiutil.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QFontDatabase>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QStyle>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextFragment>
 #include <QTextFrame>
+#include <QTextLayout>
 #include <QTextTable>
 #include <QtMath>
 
@@ -75,6 +84,47 @@ QString statusLabel(const QString &status) {
     return s;
 }
 
+} // namespace
+
+// ─── External links ────────────────────────────────────────────────────────
+namespace {
+std::function<bool(const QUrl &)> &externalUrlOpener() {
+    static std::function<bool(const QUrl &)> opener;
+    return opener;
+}
+} // namespace
+
+namespace ui {
+bool isSafeExternalUrl(const QString &url) {
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty() || trimmed != url) return false;
+    for (const QChar c : trimmed) {
+        if (c.unicode() < 0x20 || c.unicode() == 0x7f) return false;
+    }
+    const QUrl u(trimmed, QUrl::TolerantMode);
+    if (!u.isValid()) return false;
+    const QString scheme = u.scheme().toLower();
+    if (scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+        return !u.host().isEmpty();
+    if (scheme == QLatin1String("mailto"))
+        return !u.path().trimmed().isEmpty();
+    return false;
+}
+
+bool openExternalUrl(const QString &url) {
+    if (!isSafeExternalUrl(url)) return false;
+    const QUrl target(url);
+    auto &opener = externalUrlOpener();
+    if (opener) return opener(target);
+    return QDesktopServices::openUrl(target);
+}
+
+void setExternalUrlOpener(std::function<bool(const QUrl &)> opener) {
+    externalUrlOpener() = std::move(opener);
+}
+} // namespace ui
+
+namespace {
 // A QTextEdit used as a read-only, auto-height text block.
 QTextEdit *makeBody(const QString &objectName, QWidget *parent) {
     auto *body = new QTextEdit(parent);
@@ -84,7 +134,9 @@ QTextEdit *makeBody(const QString &objectName, QWidget *parent) {
     body->setLineWrapMode(QTextEdit::WidgetWidth);
     body->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     body->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    body->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    // Selectable text without Qt's built-in link handling: ChatBlock owns
+    // click/hover/context-menu behaviour so only safe schemes ever open.
+    body->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     body->setContextMenuPolicy(Qt::DefaultContextMenu);
     body->document()->setDocumentMargin(0);
     body->viewport()->setAutoFillBackground(false);
@@ -134,6 +186,7 @@ void ChatBlock::build() {
             label->setObjectName("userBubbleText");
             label->setWordWrap(true);
             label->setTextFormat(Qt::PlainText);
+            label->setOpenExternalLinks(false);
             label->setTextInteractionFlags(Qt::TextSelectableByMouse);
             label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
             bl->addWidget(label, 1);
@@ -183,6 +236,13 @@ void ChatBlock::build() {
             bodyRow->addWidget(body);
             outer->addLayout(bodyRow);
             m_body = body;
+            m_mediaStrip = new QWidget(this);
+            m_mediaStrip->setObjectName(QStringLiteral("mediaStrip"));
+            m_mediaLayout = new QVBoxLayout(m_mediaStrip);
+            m_mediaLayout->setContentsMargins(t.px(30), 0, 0, 0);
+            m_mediaLayout->setSpacing(t.px(8));
+            m_mediaStrip->setVisible(false);
+            outer->addWidget(m_mediaStrip);
             break;
         }
 
@@ -250,6 +310,13 @@ void ChatBlock::build() {
             body->setMaximumHeight(t.px(280));
             body->setVisible(false);
             cl->addWidget(body);
+            m_mediaStrip = new QWidget(m_card);
+            m_mediaStrip->setObjectName(QStringLiteral("mediaStrip"));
+            m_mediaLayout = new QVBoxLayout(m_mediaStrip);
+            m_mediaLayout->setContentsMargins(t.px(8), 0, t.px(8), t.px(6));
+            m_mediaLayout->setSpacing(t.px(8));
+            m_mediaStrip->setVisible(false);
+            cl->addWidget(m_mediaStrip);
             cardRow->addWidget(m_card);
             outer->addLayout(cardRow);
             m_body = body;
@@ -269,6 +336,7 @@ void ChatBlock::build() {
             label->setObjectName("noticeText");
             label->setWordWrap(true);
             label->setTextFormat(Qt::PlainText);
+            label->setOpenExternalLinks(false);
             label->setTextInteractionFlags(Qt::TextSelectableByMouse);
             row->addWidget(label, 0);
             row->addStretch(1);
@@ -278,6 +346,189 @@ void ChatBlock::build() {
         }
     }
     applyFontSizes(m_chatPx, m_thinkingPx, m_toolPx);
+    watchSelection();
+}
+
+void ChatBlock::watchSelection() {
+    if (!m_body) return;
+    if (auto *te = qobject_cast<QTextEdit *>(m_body)) {
+        te->viewport()->installEventFilter(this);
+        te->installEventFilter(this);
+        connect(te, &QTextEdit::selectionChanged, this, [this]() { reportSelection(); });
+    } else if (m_body->inherits("QLabel")) {
+        m_body->installEventFilter(this);
+    }
+}
+
+QString ChatBlock::linkAt(const QPoint &viewportPos) const {
+    if (auto *te = qobject_cast<QTextEdit *>(m_body))
+        return te->anchorAt(viewportPos);
+    return QString();
+}
+
+bool ChatBlock::openLink(const QString &url) {
+    return ui::openExternalUrl(url);
+}
+
+void ChatBlock::handleLinkHover(QMouseEvent *me) {
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    if (!te) return;
+    const QString anchor = te->anchorAt(me->pos());
+    if (anchor.isEmpty()) {
+        clearLinkHover();
+        return;
+    }
+    QWidget *vp = te->viewport();
+    if (m_hoverAnchor != anchor) {
+        m_hoverAnchor = anchor;
+        vp->setToolTip(anchor);
+    }
+    if (vp->cursor().shape() != Qt::PointingHandCursor)
+        vp->setCursor(Qt::PointingHandCursor);
+}
+
+void ChatBlock::clearLinkHover() {
+    if (m_hoverAnchor.isEmpty()) return;
+    m_hoverAnchor.clear();
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    if (!te) return;
+    te->viewport()->setToolTip(QString());
+    te->viewport()->unsetCursor();
+}
+
+QMenu *ChatBlock::linkContextMenu(const QString &url, QWidget *parent) {
+    auto *menu = new QMenu(parent);
+    menu->setObjectName(QStringLiteral("linkContextMenu"));
+    menu->setAccessibleName(tr("Link actions"));
+    const bool safe = ui::isSafeExternalUrl(url);
+
+    QAction *open = menu->addAction(tr("Open Link in Browser"));
+    open->setData(QStringLiteral("linkOpen"));
+    open->setEnabled(safe);
+    open->setToolTip(safe ? tr("Open this link in your default browser")
+                          : tr("Only http, https and mailto links can be opened in the browser"));
+    open->setStatusTip(open->toolTip());
+    open->setWhatsThis(open->toolTip());
+    connect(open, &QAction::triggered, this, [this, url]() { openLink(url); });
+
+    QAction *copy = menu->addAction(tr("Copy Link Address"));
+    copy->setData(QStringLiteral("linkCopy"));
+    copy->setToolTip(tr("Copy the link address to the clipboard"));
+    copy->setStatusTip(copy->toolTip());
+    copy->setWhatsThis(copy->toolTip());
+    connect(copy, &QAction::triggered, this, [this, url]() {
+        QApplication::clipboard()->setText(url);
+        emit linkCopied(url);
+    });
+
+    QAction *quote = menu->addAction(tr("Add link to chat"));
+    quote->setData(QStringLiteral("linkQuote"));
+    quote->setToolTip(tr("Add this link to your message as a quote"));
+    quote->setStatusTip(quote->toolTip());
+    quote->setWhatsThis(quote->toolTip());
+    connect(quote, &QAction::triggered, this, [this, url]() { emit linkQuoted(url); });
+
+    auto *te = qobject_cast<QTextEdit *>(m_body);
+    const bool hasSel = te && te->textCursor().hasSelection();
+    if (te) {
+        menu->addSeparator();
+        QAction *copySel = menu->addAction(tr("Copy"));
+        copySel->setData(QStringLiteral("copySelection"));
+        copySel->setEnabled(hasSel);
+        copySel->setToolTip(tr("Copy the selected text"));
+        copySel->setStatusTip(copySel->toolTip());
+        copySel->setWhatsThis(copySel->toolTip());
+        connect(copySel, &QAction::triggered, te, [te]() {
+            QString text = te->textCursor().selectedText();
+            text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+            text.replace(QChar::LineSeparator, QLatin1Char('\n'));
+            QApplication::clipboard()->setText(text);
+        });
+    }
+    return menu;
+}
+
+void ChatBlock::reportSelection() {
+    QString text;
+    QRect rect;
+    if (auto *te = qobject_cast<QTextEdit *>(m_body)) {
+        const QTextCursor c = te->textCursor();
+        if (c.hasSelection()) {
+            text = c.selectedText();
+            text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+            text.replace(QChar::LineSeparator, QLatin1Char('\n'));
+            const int start = c.selectionStart();
+            const int end = c.selectionEnd();
+            QTextCursor cs(te->document());
+            cs.setPosition(start);
+            QTextCursor ce(te->document());
+            ce.setPosition(end);
+            const QRect r1 = te->cursorRect(cs);
+            const QRect r2 = te->cursorRect(ce);
+            QRect vr;
+            if (qAbs(r1.top() - r2.top()) <= r1.height()) {
+                const int l = qMin(r1.left(), r2.left());
+                const int rr = qMax(r1.left() + 2, r2.left());
+                vr = QRect(l, r1.top(), qMax(2, rr - l), qMax(r1.height(), 4));
+            } else {
+                const int l = qMin(r1.left(), r2.left());
+                const int rr = qMax(r1.left() + te->fontMetrics().averageCharWidth(), r2.left());
+                const int top = qMin(r1.top(), r2.top());
+                const int bottom = qMax(r1.bottom(), r2.bottom());
+                vr = QRect(l, top, qMax(2, rr - l), qMax(4, bottom - top));
+            }
+            rect = QRect(te->viewport()->mapTo(this, vr.topLeft()), vr.size());
+            if (!text.isEmpty() && rect.width() < 2) rect.setWidth(2);
+        }
+    } else if (auto *label = qobject_cast<QLabel *>(m_body)) {
+        const QString sel = label->selectedText();
+        if (!sel.isEmpty()) {
+            text = sel;
+            const int start = label->selectionStart();
+            const int end = start + sel.size();
+            const QString full = label->text();
+            QTextLayout layout(full, label->font());
+            QTextOption opt;
+            opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+            opt.setAlignment(label->alignment());
+            layout.setTextOption(opt);
+            layout.beginLayout();
+            qreal y = 0;
+            const int wrapW = qMax(1, label->contentsRect().width());
+            for (;;) {
+                QTextLine line = layout.createLine();
+                if (!line.isValid()) break;
+                line.setLineWidth(wrapW);
+                line.setPosition(QPointF(0, y));
+                y += line.height();
+            }
+            layout.endLayout();
+            const QTextLine l1 = layout.lineForTextPosition(qBound(0, start, full.size()));
+            const QTextLine l2 = layout.lineForTextPosition(qBound(0, end, full.size()));
+            if (l1.isValid()) {
+                const qreal x1 = l1.cursorToX(qBound(l1.textStart(), start, l1.textStart() + l1.textLength()));
+                const qreal x2 = l2.isValid()
+                    ? l2.cursorToX(qBound(l2.textStart(), end, l2.textStart() + l2.textLength()))
+                    : x1;
+                QRectF r;
+                if (l2.isValid() && l2.lineNumber() == l1.lineNumber()) {
+                    r = QRectF(QPointF(qMin(x1, x2), l1.y()),
+                               QPointF(qMax(x1, x2), l1.y() + l1.height()));
+                } else {
+                    const qreal bottom = l2.isValid() ? l2.y() + l2.height() : l1.y() + l1.height();
+                    r = QRectF(QPointF(qMin(x1, qreal(0)), l1.y()),
+                               QPointF(qMax(x2, qreal(wrapW)), bottom));
+                }
+                const QRect ir = r.toAlignedRect();
+                rect = QRect(label->mapTo(this, label->contentsRect().topLeft() + ir.topLeft()),
+                             ir.size());
+            }
+        }
+    }
+    if (text == m_lastSelectionText && rect == m_lastSelectionRect) return;
+    m_lastSelectionText = text;
+    m_lastSelectionRect = rect;
+    emit textSelectionChanged(text, rect);
 }
 
 bool ChatBlock::eventFilter(QObject *obj, QEvent *event) {
@@ -286,6 +537,67 @@ bool ChatBlock::eventFilter(QObject *obj, QEvent *event) {
         if (me->button() == Qt::LeftButton) setExpanded(m_collapsed);
         return true;
     }
+    auto *bodyEdit = qobject_cast<QTextEdit *>(m_body);
+    const bool isViewport = bodyEdit && obj == bodyEdit->viewport();
+    const bool isBody = m_body && (obj == m_body || isViewport);
+    if (isBody && bodyEdit) {
+        auto viewportPos = [&](const QPoint &p) {
+            return obj == bodyEdit ? bodyEdit->viewport()->mapFrom(bodyEdit, p) : p;
+        };
+        if (event->type() == QEvent::Leave) {
+            clearLinkHover();
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton) {
+                const QPoint vp = viewportPos(me->pos());
+                m_linkPressed = true;
+                m_linkDragging = false;
+                m_linkPressPos = vp;
+                m_linkPressAnchor = bodyEdit->anchorAt(vp);
+            }
+        } else if (event->type() == QEvent::MouseMove) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->buttons() & Qt::LeftButton) {
+                const QPoint vp = viewportPos(me->pos());
+                if (m_linkPressed
+                    && (vp - m_linkPressPos).manhattanLength() >= QApplication::startDragDistance())
+                    m_linkDragging = true;
+                reportSelection();
+            } else {
+                handleLinkHover(me);
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton && m_linkPressed) {
+                const QPoint vp = viewportPos(me->pos());
+                if ((vp - m_linkPressPos).manhattanLength() >= QApplication::startDragDistance())
+                    m_linkDragging = true;
+                const QString anchor = bodyEdit->anchorAt(vp);
+                const bool suppress = m_linkDragging || bodyEdit->textCursor().hasSelection();
+                if (!suppress && !anchor.isEmpty() && anchor == m_linkPressAnchor)
+                    openLink(anchor);
+                m_linkPressed = false;
+                m_linkDragging = false;
+                m_linkPressAnchor.clear();
+            }
+            reportSelection();
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            reportSelection();
+        } else if (event->type() == QEvent::ContextMenu) {
+            auto *ce = static_cast<QContextMenuEvent *>(event);
+            const QPoint vp = viewportPos(ce->pos());
+            const QString anchor = bodyEdit->anchorAt(vp);
+            if (!anchor.isEmpty()) {
+                QMenu *menu = linkContextMenu(anchor, bodyEdit);
+                connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+                menu->popup(ce->globalPos());
+                return true;
+            }
+            return false; // ordinary QTextEdit selection/copy menu
+        }
+    } else if (m_body && obj == m_body && event->type() == QEvent::MouseButtonRelease) {
+        reportSelection();
+    }
     return QWidget::eventFilter(obj, event);
 }
 
@@ -293,7 +605,10 @@ void ChatBlock::setExpanded(bool expanded) {
     if (m_kind != Thinking && m_kind != Tool) return;
     m_collapsed = !expanded;
     if (m_kind == Thinking) m_card->setVisible(expanded);
-    else m_body->setVisible(expanded);
+    else {
+        m_body->setVisible(expanded);
+        refreshMediaVisibility();
+    }
     updateToggle();
     if (expanded && m_kind == Thinking) fitBody(false);
 }
@@ -337,10 +652,13 @@ void ChatBlock::restyle() {
     for (QWidget *w : findChildren<QWidget *>()) {
         if (w->property("state").isValid() || w->property("level").isValid()) repolish(w);
     }
+    if (m_kind == Tool) applyToolSyntax();
+    for (MediaView *mv : mediaViews()) mv->restyle();
     if (m_finalized && (m_kind == Agent || m_kind == Thinking)) {
         static_cast<QTextEdit *>(m_body)->document()->setMarkdown(preserveLineBreaks(m_accumulated),
                                                                   QTextDocument::MarkdownDialectGitHub);
         styleMarkdown();
+        if (m_kind == Agent) refreshInlineImages(true);
         fitBody(false);
     }
 }
@@ -432,7 +750,10 @@ void ChatBlock::resizeEvent(QResizeEvent *e) {
     if (m_kind == User && m_bubble) updateBubbleWidth();
     if (m_kind == Agent || m_kind == Thinking) {
         // A width change reflows the text: re-measure (a reflow may shrink).
-        QTimer::singleShot(0, this, [this]() { fitBody(false); });
+        QTimer::singleShot(0, this, [this]() {
+            if (m_kind == Agent && m_finalized) refreshInlineImages();
+            fitBody(false);
+        });
     }
 }
 
@@ -477,6 +798,7 @@ void ChatBlock::styleMarkdown() {
                 fc.setCharFormat(cf);
             } else if (cf.isAnchor()) {
                 cf.setForeground(tk.accent);
+                cf.setFontUnderline(true);
                 fc.setCharFormat(cf);
             }
         }
@@ -522,6 +844,43 @@ void ChatBlock::styleMarkdown() {
         }
     }
     edit.endEditBlock();
+
+    // Syntax-highlight contiguous fenced code runs. Only foreground colours
+    // (and italic comments) are merged; the document text, whitespace, font
+    // family/background and table formatting are left untouched so selection,
+    // copy, quote and export see the exact original code.
+    QVector<QTextBlock> codeRun;
+    QString fenceTag;
+    auto flushCodeRun = [&]() {
+        if (codeRun.isEmpty()) return;
+        QString joined;
+        for (int i = 0; i < codeRun.size(); ++i) {
+            if (i > 0) joined += QLatin1Char('\n');
+            joined += codeRun.at(i).text();
+        }
+        const QString lang = syntax::detectLanguage(fenceTag, joined);
+        if (!lang.isEmpty()) syntax::highlightBlocks(codeRun, lang, tk);
+        codeRun.clear();
+        fenceTag.clear();
+    };
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        const QTextBlockFormat bf = b.blockFormat();
+        const bool code = bf.hasProperty(QTextFormat::BlockCodeFence) || bf.nonBreakableLines();
+        if (code) {
+            const QString blockTag = bf.property(QTextFormat::BlockCodeLanguage).toString().trimmed();
+            // Qt's markdown importer leaves adjacent fenced code blocks as
+            // contiguous code-formatted blocks; start a new run when the fence
+            // language changes so each block is lexed with its own grammar.
+            if (!codeRun.isEmpty() && !fenceTag.isEmpty() && !blockTag.isEmpty()
+                && blockTag != fenceTag)
+                flushCodeRun();
+            if (fenceTag.isEmpty() && !blockTag.isEmpty()) fenceTag = blockTag;
+            codeRun.append(b);
+        } else {
+            flushCodeRun();
+        }
+    }
+    flushCodeRun();
 }
 
 // Hermes's own command replies (and many model answers) use single newlines
@@ -553,6 +912,10 @@ void ChatBlock::finalize() {
         auto *body = static_cast<QTextEdit *>(m_body);
         body->document()->setMarkdown(preserveLineBreaks(m_accumulated), QTextDocument::MarkdownDialectGitHub);
         styleMarkdown();
+        if (m_kind == Agent) {
+            refreshInlineImages(true);
+            attachMediaReferences();
+        }
         // Size the body to its content. This is a one-time settle at turn end, so
         // unlike the grow-only streaming path it may shrink to the true height.
         fitBody(false);
@@ -561,6 +924,108 @@ void ChatBlock::finalize() {
     }
     // NOTE: thinking is intentionally NOT collapsed here — it persists until the
     // next round so the user can read the reasoning. The toggle still works.
+}
+
+void ChatBlock::setMediaBaseDir(const QString &dir) {
+    m_mediaBaseDir = dir;
+}
+
+void ChatBlock::addMediaItem(const media::Item &item) {
+    if (!m_mediaStrip || !m_mediaLayout || item.kind == media::Kind::None) return;
+    if (m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly).size() >= 8) return;
+    if (item.source == media::Item::File) {
+        if (m_mediaPaths.contains(item.path)) return;
+        m_mediaPaths.insert(item.path);
+    }
+    auto *view = new MediaView(item, m_mediaStrip);
+    m_mediaLayout->addWidget(view);
+    refreshMediaVisibility();
+    if (m_kind != Tool) updateGeometry();
+}
+
+int ChatBlock::mediaCount() const {
+    if (!m_mediaStrip) return 0;
+    return m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly).size();
+}
+
+QList<MediaView *> ChatBlock::mediaViews() const {
+    if (!m_mediaStrip) return {};
+    return m_mediaStrip->findChildren<MediaView *>(QString(), Qt::FindDirectChildrenOnly);
+}
+
+void ChatBlock::refreshMediaVisibility() {
+    if (!m_mediaStrip) return;
+    const bool has = mediaCount() > 0;
+    const bool visible = has && (m_kind != Tool || !m_collapsed);
+    m_mediaStrip->setVisible(visible);
+    if (visible) updateGeometry();
+}
+
+void ChatBlock::refreshInlineImages(bool force) {
+    if (m_kind != Agent || !m_body) return;
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    if (!body) return;
+    QTextDocument *doc = body->document();
+    struct ImgFrag { int pos; int len; QString src; };
+    QList<ImgFrag> frags;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment f = it.fragment();
+            if (!f.isValid()) continue;
+            const QTextCharFormat cf = f.charFormat();
+            if (cf.isImageFormat()) frags.append({f.position(), f.length(), cf.toImageFormat().name()});
+        }
+    }
+    const int bodyW = body->viewport()->width() > 0 ? body->viewport()->width() : theme().px(640);
+    const int availW = qMax(theme().px(120), qMin(bodyW, theme().px(720)));
+    if (!force && availW == m_lastMediaWidth) return;
+    m_lastMediaWidth = availW;
+    if (frags.isEmpty()) return;
+    const int maxH = theme().px(420);
+    QTextCursor edit(doc);
+    edit.beginEditBlock();
+    for (const ImgFrag &f : frags) {
+        QString path;
+        QImage img;
+        if (!f.src.isEmpty()) {
+            path = media::resolveLocalPath(f.src, m_mediaBaseDir);
+            if (!path.isEmpty() && media::kindForPath(path) == media::Kind::Image)
+                img = media::loadImage(path, availW, maxH);
+        }
+        if (img.isNull()) {
+            img = media::placeholderImage(qMin(availW, theme().px(260)));
+        } else if (!path.isEmpty()) {
+            m_inlineMediaPaths.insert(path);
+        }
+        const QImage scaled = (img.width() > availW || img.height() > maxH)
+            ? img.scaled(availW, maxH, Qt::KeepAspectRatio, Qt::SmoothTransformation) : img;
+        doc->addResource(QTextDocument::ImageResource, QUrl(f.src), scaled);
+        if (!path.isEmpty())
+            doc->addResource(QTextDocument::ImageResource, QUrl::fromLocalFile(path), scaled);
+        QTextImageFormat fmt;
+        // Locate the fragment's image format again and resize it to the scaled tile.
+        QTextCursor fc(doc);
+        fc.setPosition(f.pos);
+        fc.setPosition(f.pos + f.len, QTextCursor::KeepAnchor);
+        if (fc.charFormat().isImageFormat()) {
+            fmt = fc.charFormat().toImageFormat();
+            fmt.setWidth(scaled.width());
+            fmt.setHeight(scaled.height());
+            fc.setCharFormat(fmt);
+        }
+    }
+    edit.endEditBlock();
+}
+
+void ChatBlock::attachMediaReferences() {
+    if (!m_mediaStrip) return;
+    const QString text = (m_kind == Tool) ? toolOutput() : m_accumulated;
+    if (text.isEmpty()) return;
+    const QList<media::Item> items = media::references(text, m_mediaBaseDir, 8);
+    for (const media::Item &item : items) {
+        if (m_kind == Agent && m_inlineMediaPaths.contains(item.path)) continue;
+        addMediaItem(item);
+    }
 }
 
 void ChatBlock::setToolInfo(const QString &title, const QString &kind) {
@@ -576,6 +1041,8 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
     m_toolStatus = status;
     auto *body = static_cast<QTextEdit *>(m_body);
     if (!output.isEmpty()) body->setPlainText(output);
+    applyToolSyntax();
+    attachMediaReferences();
     const QString label = statusLabel(status);
     m_badge->setText(label);
     m_badge->setVisible(!label.isEmpty());
@@ -588,6 +1055,29 @@ void ChatBlock::setToolStatus(const QString &status, const QString &output) {
 }
 
 QString ChatBlock::plainText() const { return m_accumulated; }
+
+void ChatBlock::applyToolSyntax() {
+    if (m_kind != Tool || !m_body) return;
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    if (!body || body->document()->isEmpty()) return;
+    // Prefer a language implied by a filename in the tool title, then fall
+    // back to content heuristics (JSON/diff/shell/code). Unknown stays plain.
+    QString hint;
+    static const QRegularExpression extRe(QStringLiteral("\\.([A-Za-z0-9]+)\\b"));
+    auto it = extRe.globalMatch(m_accumulated);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString lang = syntax::normalizeLanguage(m.captured(1));
+        if (!lang.isEmpty()) { hint = lang; break; }
+    }
+    syntax::highlightDocument(body->document(), theme().tokens(), hint);
+}
+
+QString ChatBlock::toolOutput() const {
+    if (m_kind != Tool || !m_body) return QString();
+    auto *body = qobject_cast<QTextEdit *>(m_body);
+    return body ? body->toPlainText() : QString();
+}
 
 void ChatBlock::applyFontSizes(int chatPx, int thinkingPx, int toolPx) {
     m_chatPx = chatPx;
@@ -622,6 +1112,11 @@ ChatPane::ChatPane(QWidget *parent) : QWidget(parent) {
     setObjectName("chatPane");
     setupUI();
     connect(&Theme::instance(), &Theme::changed, this, &ChatPane::restyle);
+    if (qApp) qApp->installEventFilter(this);
+}
+
+ChatPane::~ChatPane() {
+    if (qApp) qApp->removeEventFilter(this);
 }
 
 void ChatPane::setupUI() {
@@ -666,15 +1161,25 @@ void ChatPane::setupUI() {
     // ── Conversation / empty state ──
     m_stack = new QStackedWidget(this);
 
-    m_stackEmptyPage = new QWidget(m_stack);
+    // The welcome/empty state scrolls so every action card stays reachable at
+    // small window sizes and larger UI scales (e.g. 720x480 at 120% zoom).
+    auto *emptyScroll = new QScrollArea(m_stack);
+    emptyScroll->setObjectName(QStringLiteral("emptyStateScroll"));
+    emptyScroll->setWidgetResizable(true);
+    emptyScroll->setFrameShape(QFrame::NoFrame);
+    emptyScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    emptyScroll->setAccessibleName(tr("Welcome"));
+    m_stackEmptyPage = new QWidget;
     m_stackEmptyPage->setObjectName("emptyState");
     auto *el = new QVBoxLayout(m_stackEmptyPage);
+    m_emptyPageLayout = el;
     el->setContentsMargins(t.px(24), t.px(24), t.px(24), t.px(24));
     el->addStretch(3);
     m_empty = new QWidget(m_stackEmptyPage);
     m_empty->setObjectName("emptyState");
     m_empty->setMaximumWidth(t.px(620));
     auto *ec = new QVBoxLayout(m_empty);
+    m_emptyLayout = ec;
     ec->setSpacing(t.px(10));
     ec->setContentsMargins(0, 0, 0, 0);
     auto *logoRow = new QHBoxLayout();
@@ -688,7 +1193,8 @@ void ChatPane::setupUI() {
     logoRow->addWidget(m_emptySpinner);
     logoRow->addStretch();
     ec->addLayout(logoRow);
-    ec->addSpacing(t.px(4));
+    m_emptySpacer1 = new QSpacerItem(0, t.px(4), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    ec->addSpacerItem(m_emptySpacer1);
     m_emptyTitle = new QLabel(m_empty);
     m_emptyTitle->setObjectName("emptyTitle");
     m_emptyTitle->setAlignment(Qt::AlignCenter);
@@ -699,7 +1205,8 @@ void ChatPane::setupUI() {
     m_emptySubtitle->setAlignment(Qt::AlignCenter);
     m_emptySubtitle->setWordWrap(true);
     ec->addWidget(m_emptySubtitle);
-    ec->addSpacing(t.px(14));
+    m_emptySpacer2 = new QSpacerItem(0, t.px(14), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    ec->addSpacerItem(m_emptySpacer2);
     m_emptyActions = new QWidget(m_empty);
     ec->addWidget(m_emptyActions);
     auto *emptyRow = new QHBoxLayout();
@@ -708,7 +1215,8 @@ void ChatPane::setupUI() {
     emptyRow->addStretch(1);
     el->addLayout(emptyRow);
     el->addStretch(4);
-    m_stack->addWidget(m_stackEmptyPage);
+    emptyScroll->setWidget(m_stackEmptyPage);
+    m_stack->addWidget(emptyScroll);
 
     m_scroll = new QScrollArea(m_stack);
     m_scroll->setObjectName("conversationScroll");
@@ -721,6 +1229,7 @@ void ChatPane::setupUI() {
     connect(m_scroll->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
         auto *vbar = m_scroll->verticalScrollBar();
         m_followingBottom = (value >= vbar->maximum() - 4); // small tolerance
+        hideSelectionBubble();
     });
     connect(m_scroll->verticalScrollBar(), &QScrollBar::rangeChanged, this, [this](int, int max) {
         if (m_followingBottom) m_scroll->verticalScrollBar()->setValue(max);
@@ -757,6 +1266,39 @@ void ChatPane::setupUI() {
     cl->setContentsMargins(t.px(14), t.px(12), t.px(10), t.px(10));
     cl->setSpacing(t.px(8));
 
+    // Quote/context block: shown above the input when transcript text is
+    // quoted ("Add to chat"). Removable; sent with the next prompt.
+    m_quoteBar = new QFrame(m_composerCard);
+    m_quoteBar->setObjectName(QStringLiteral("composerQuote"));
+    m_quoteBar->setVisible(false);
+    m_quoteBar->setAccessibleName(tr("Quoted text"));
+    auto *qbl = new QHBoxLayout(m_quoteBar);
+    qbl->setContentsMargins(t.px(10), t.px(7), t.px(6), t.px(7));
+    qbl->setSpacing(t.px(8));
+    m_quoteIcon = new QLabel(m_quoteBar);
+    m_quoteIcon->setFixedSize(t.px(16), t.px(16));
+    m_quoteIcon->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qbl->addWidget(m_quoteIcon, 0, Qt::AlignTop);
+    auto *qcol = new QVBoxLayout();
+    qcol->setContentsMargins(0, 0, 0, 0);
+    qcol->setSpacing(t.px(1));
+    m_quoteAttribution = new QLabel(tr("Quoted"), m_quoteBar);
+    m_quoteAttribution->setObjectName(QStringLiteral("quoteAttribution"));
+    m_quoteAttribution->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qcol->addWidget(m_quoteAttribution);
+    m_quotePreview = new ui::ElidedLabel(m_quoteBar, Qt::ElideRight);
+    m_quotePreview->setObjectName(QStringLiteral("quotePreview"));
+    m_quotePreview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_quotePreview->setAttribute(Qt::WA_TransparentForMouseEvents);
+    qcol->addWidget(m_quotePreview);
+    qbl->addLayout(qcol, 1);
+    m_quoteRemoveBtn = ui::iconButton(QStringLiteral("x"), tr("Remove quoted text"), m_quoteBar,
+                                      QStringLiteral("quoteRemove"), 14);
+    m_quoteRemoveBtn->setFocusPolicy(Qt::TabFocus);
+    qbl->addWidget(m_quoteRemoveBtn, 0, Qt::AlignVCenter);
+    connect(m_quoteRemoveBtn, &QToolButton::clicked, this, [this]() { clearQuote(); });
+    cl->addWidget(m_quoteBar);
+
     m_input = new QPlainTextEdit(m_composerCard);
     m_input->setObjectName("composerInput");
     m_input->setFrameShape(QFrame::NoFrame);
@@ -766,14 +1308,20 @@ void ChatPane::setupUI() {
     m_input->document()->setDocumentMargin(0);
     m_input->installEventFilter(this); // "/" → palette or file picker; Enter → send
     m_placeholder = tr("Message Hermes…");
-    m_inputPlaceholder = new QLabel(m_placeholder, m_input->viewport());
+    m_inputPlaceholder = new ui::ElidedLabel(m_input->viewport(), Qt::ElideRight);
     m_inputPlaceholder->setObjectName("composerPlaceholder");
     m_inputPlaceholder->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_inputPlaceholder->move(0, 0);
-    connect(m_input, &QPlainTextEdit::textChanged, this, &ChatPane::updatePlaceholder);
+    m_inputPlaceholder->setFullText(m_placeholder);
+    connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
+        updatePlaceholder();
+        emit composerTextChanged(m_input->toPlainText());
+    });
     m_input->viewport()->installEventFilter(this);
     m_input->setAccessibleName(tr("Message"));
-    m_input->setAccessibleDescription(tr("Type a message. Enter sends, Shift+Enter adds a line, / opens commands."));
+    m_input->setAccessibleDescription(tr("Type a message. Enter sends, Shift+Enter adds a line, / opens commands. Right-click for spelling suggestions."));
+    m_spellChecker = new SpellChecker(this);
+    m_spellHighlighter = new SpellHighlighter(m_input->document(), m_spellChecker);
     cl->addWidget(m_input);
 
     auto *row = new QHBoxLayout();
@@ -781,6 +1329,9 @@ void ChatPane::setupUI() {
     m_commandsBtn = ui::iconButton("command", ui::withShortcut(tr("Commands"), QKeySequence(Qt::CTRL | Qt::Key_K)),
                                    m_composerCard, "composerTool", 17);
     row->addWidget(m_commandsBtn);
+    m_pathBtn = ui::iconButton("folder-open", tr("Insert file or folder path"),
+                               m_composerCard, "composerTool", 17);
+    row->addWidget(m_pathBtn);
     m_spinner = new ui::Spinner(m_composerCard, 14);
     m_spinner->setVisible(false);
     row->addWidget(m_spinner);
@@ -788,8 +1339,9 @@ void ChatPane::setupUI() {
     m_busyLabel->setObjectName("busyLabel");
     m_busyLabel->setVisible(false);
     row->addWidget(m_busyLabel);
-    m_hint = new QLabel(tr("Enter to send · Shift+Enter for a new line · / for commands"), m_composerCard);
+    m_hint = new ui::ElidedLabel(m_composerCard, Qt::ElideRight);
     m_hint->setObjectName("composerHint");
+    m_hint->setFullText(tr("Enter to send · Shift+Enter for a new line · / for commands"));
     m_hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     row->addWidget(m_hint, 1);
     m_sendBtn = new QToolButton(m_composerCard);
@@ -809,6 +1361,51 @@ void ChatPane::setupUI() {
         else submit();
     });
     connect(m_commandsBtn, &QToolButton::clicked, this, &ChatPane::commandsButtonClicked);
+    connect(m_pathBtn, &QToolButton::clicked, this, [this]() {
+        if (m_input->isReadOnly()) return;
+        emit filePathRequested(m_input->textCursor().position(), true);
+    });
+
+    // ── Selection action bubble (floating over the transcript) ──
+    m_selBubble = new QFrame(this);
+    m_selBubble->setObjectName(QStringLiteral("selectionBubble"));
+    m_selBubble->setAccessibleName(tr("Selection actions"));
+    m_selBubble->setVisible(false);
+    auto *sbl = new QHBoxLayout(m_selBubble);
+    sbl->setContentsMargins(t.px(4), t.px(4), t.px(4), t.px(4));
+    sbl->setSpacing(t.px(2));
+    m_selQuoteBtn = new QPushButton(tr("Add to chat"), m_selBubble);
+    m_selQuoteBtn->setObjectName(QStringLiteral("selectionBubbleQuote"));
+    m_selQuoteBtn->setProperty("primary", true);
+    m_selQuoteBtn->setCursor(Qt::PointingHandCursor);
+    m_selQuoteBtn->setFocusPolicy(Qt::NoFocus);
+    m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), t.tokens().accent));
+    m_selQuoteBtn->setIconSize(QSize(t.px(15), t.px(15)));
+    m_selQuoteBtn->setMinimumHeight(t.px(34));
+    ui::describe(m_selQuoteBtn, tr("Add to chat"),
+                 tr("Quote the selected text in your message"));
+    sbl->addWidget(m_selQuoteBtn);
+    m_selCopyBtn = new QPushButton(tr("Copy"), m_selBubble);
+    m_selCopyBtn->setObjectName(QStringLiteral("selectionBubbleCopy"));
+    m_selCopyBtn->setCursor(Qt::PointingHandCursor);
+    m_selCopyBtn->setFocusPolicy(Qt::NoFocus);
+    m_selCopyBtn->setIcon(t.icon(QStringLiteral("copy")));
+    m_selCopyBtn->setIconSize(QSize(t.px(15), t.px(15)));
+    m_selCopyBtn->setMinimumHeight(t.px(34));
+    ui::describe(m_selCopyBtn, tr("Copy"), tr("Copy the selected text"));
+    sbl->addWidget(m_selCopyBtn);
+    connect(m_selQuoteBtn, &QPushButton::clicked, this, [this]() { addSelectionToChat(); });
+    connect(m_selCopyBtn, &QPushButton::clicked, this, [this]() { copySelection(); });
+
+    // Transient confirmation shown when a link address is copied.
+    m_linkToast = new QLabel(this);
+    m_linkToast->setObjectName(QStringLiteral("linkCopiedToast"));
+    m_linkToast->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_linkToast->setVisible(false);
+    m_linkToastTimer = new QTimer(this);
+    m_linkToastTimer->setSingleShot(true);
+    m_linkToastTimer->setInterval(1600);
+    connect(m_linkToastTimer, &QTimer::timeout, m_linkToast, &QWidget::hide);
     connect(m_input, &QPlainTextEdit::textChanged, this, [this]() {
         updateComposerHeight();
         updateSendButton();
@@ -835,6 +1432,14 @@ void ChatPane::restyle() {
     const auto &tk = t.tokens();
     m_emptyLogo->setPixmap(QIcon(QStringLiteral(":/logo.svg")).pixmap(m_emptyLogo->size()));
     m_commandsBtn->setIcon(t.icon("command"));
+    m_pathBtn->setIcon(t.icon("folder-open"));
+    if (m_quoteIcon) m_quoteIcon->setPixmap(t.pixmap(QStringLiteral("message-square-plus"), t.px(15), tk.accent));
+    if (m_quoteRemoveBtn) m_quoteRemoveBtn->setIcon(t.icon(QStringLiteral("x")));
+    if (m_selQuoteBtn) m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), tk.accent));
+    if (m_selCopyBtn) m_selCopyBtn->setIcon(t.icon(QStringLiteral("copy")));
+    if (m_spellHighlighter) m_spellHighlighter->setErrorColor(tk.danger);
+    if (m_selBubble) repolish(m_selBubble);
+    if (m_quoteBar) repolish(m_quoteBar);
     updateSendButton();
     if (!m_bannerLevel.isEmpty()) {
         const QString icon = m_bannerLevel == "error" ? "wifi-off"
@@ -857,7 +1462,10 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
     m_emptyTitle->setText(title);
     m_emptySubtitle->setText(subtitle);
     m_emptySubtitle->setVisible(!subtitle.isEmpty());
-    m_emptyLogo->setVisible(!spinner);
+    m_emptySubtitleWanted = !subtitle.isEmpty();
+    m_emptySpinnerWanted = spinner;
+    m_emptyLogo->setVisible(!spinner && !m_emptyCompact);
+    m_emptySubtitle->setVisible(m_emptySubtitleWanted && !m_emptyCompact);
     m_emptySpinner->setVisible(spinner);
     m_emptySpinner->setRunning(spinner);
 
@@ -865,7 +1473,9 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
     for (QWidget *w : m_emptyActions->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly)) {
         w->deleteLater();
     }
+    m_emptyActionButtons.clear();
     auto *grid = new QGridLayout(m_emptyActions);
+    m_emptyGrid = grid;
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setHorizontalSpacing(t.px(10));
     grid->setVerticalSpacing(t.px(10));
@@ -887,14 +1497,16 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
         bl->addWidget(ic, 0, Qt::AlignVCenter);
         auto *col = new QVBoxLayout();
         col->setSpacing(t.px(1));
-        auto *ttl = new QLabel(a.label, b);
+        auto *ttl = new ui::ElidedLabel(b, Qt::ElideRight);
         ttl->setObjectName("emptyActionTitle");
         ttl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        ttl->setFullText(a.label);
         col->addWidget(ttl);
         if (!a.description.isEmpty()) {
-            auto *ds = new QLabel(a.description, b);
+            auto *ds = new ui::ElidedLabel(b, Qt::ElideRight);
             ds->setObjectName("emptyActionText");
             ds->setAttribute(Qt::WA_TransparentForMouseEvents);
+            ds->setFullText(a.description);
             col->addWidget(ds);
         }
         bl->addLayout(col, 1);
@@ -904,14 +1516,18 @@ void ChatPane::setEmptyState(const QString &title, const QString &subtitle,
             if (!a.enabled) lab->setStyleSheet(QStringLiteral("color: %1;").arg(t.tokens().textFaint.name()));
         }
         b->setMinimumHeight(qMax(t.px(a.description.isEmpty() ? 44 : 58), bl->sizeHint().height()));
-        b->setMinimumWidth(t.px(250));
+        b->setMinimumWidth(t.px(140));
         b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         b->setProperty("actionId", a.id);
         ui::describe(b, a.label, ui::withShortcut(a.description.isEmpty() ? a.label : a.description,
                                                   QKeySequence(a.shortcut)));
         connect(b, &QPushButton::clicked, this, [this, id = a.id]() { emit quickActionTriggered(id); });
+        m_emptyActionButtons << b;
         grid->addWidget(b, i / cols, i % cols);
     }
+    m_emptyCompact = height() > 0 && height() < t.px(380);
+    m_emptyNarrow = width() > 0 && width() < t.px(420);
+    applyEmptyLayout();
 }
 
 void ChatPane::showBanner(const QString &level, const QString &title, const QString &message,
@@ -951,7 +1567,7 @@ QString ChatPane::bannerTitle() const { return isBannerVisible() ? m_bannerTitle
 void ChatPane::setComposerEnabled(bool enabled, const QString &placeholder) {
     m_composerEnabled = enabled;
     m_input->setReadOnly(!enabled);
-    m_inputPlaceholder->setText(placeholder.isEmpty() ? m_placeholder : placeholder);
+    m_inputPlaceholder->setFullText(placeholder.isEmpty() ? m_placeholder : placeholder);
     updatePlaceholder();
     m_composerCard->setProperty("enabled", enabled ? "true" : "false");
     repolish(m_composerCard);
@@ -971,6 +1587,15 @@ void ChatPane::setComposerText(const QString &text) {
     m_input->moveCursor(QTextCursor::End);
 }
 
+QRect ChatPane::composerGeometryIn(const QWidget *ancestor) const {
+    if (!m_composerCard || !ancestor) return QRect();
+    return QRect(m_composerCard->mapTo(ancestor, QPoint(0, 0)), m_composerCard->size());
+}
+
+void ChatPane::setCommandMenuActive(bool active) {
+    m_commandMenuActive = active;
+}
+
 QList<ChatBlock *> ChatPane::blocks() const {
     QList<ChatBlock *> out;
     for (int i = 0; i < m_layout->count(); ++i) {
@@ -981,6 +1606,58 @@ QList<ChatBlock *> ChatPane::blocks() const {
 
 int ChatPane::blockCount() const { return blocks().size(); }
 bool ChatPane::hasConversation() const { return blockCount() > 0; }
+
+void ChatPane::resizeEvent(QResizeEvent *e) {
+    QWidget::resizeEvent(e);
+    updateCompactEmpty();
+    hideSelectionBubble();
+}
+
+void ChatPane::updateCompactEmpty() {
+    if (!m_emptyPageLayout || !m_emptyLayout) return;
+    auto &t = theme();
+    // At minimum window sizes (~480 px tall) the full welcome art would push
+    // the action cards off the bottom of the scroll viewport, cutting their
+    // labels mid-line; use a compact header instead.
+    const bool compact = height() > 0 && height() < t.px(380);
+    // When the conversation pane itself gets very narrow (e.g. the sidebar and
+    // the Files panel both open at 720×480), lay the action cards out in one
+    // column so their labels wrap/elide instead of being hard-clipped at the
+    // pane edge.
+    const bool narrow = width() > 0 && width() < t.px(420);
+    if (compact == m_emptyCompact && narrow == m_emptyNarrow) return;
+    m_emptyCompact = compact;
+    m_emptyNarrow = narrow;
+    applyEmptyLayout();
+}
+
+void ChatPane::applyEmptyLayout() {
+    if (!m_emptyPageLayout || !m_emptyLayout) return;
+    auto &t = theme();
+    const bool compact = m_emptyCompact;
+    const bool narrow = m_emptyNarrow;
+    m_emptyPageLayout->setContentsMargins(t.px(narrow ? 8 : 24), t.px(compact ? 8 : 24),
+                                          t.px(narrow ? 8 : 24), t.px(compact ? 8 : 24));
+    m_emptyLayout->setSpacing(t.px(compact ? 4 : 10));
+    m_emptyPageLayout->setStretch(0, compact ? 0 : 3);
+    m_emptyPageLayout->setStretch(m_emptyPageLayout->count() - 1, compact ? 1 : 4);
+    if (m_emptySpacer1) m_emptySpacer1->changeSize(0, t.px(compact ? 0 : 4), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    if (m_emptySpacer2) m_emptySpacer2->changeSize(0, t.px(compact ? 2 : 14), QSizePolicy::Minimum, QSizePolicy::Fixed);
+    if (m_emptyGrid) {
+        m_emptyGrid->setHorizontalSpacing(t.px(narrow ? 6 : 10));
+        m_emptyGrid->setVerticalSpacing(t.px(compact ? 4 : 10));
+        const int cols = narrow ? 1 : (m_quickActions.size() > 2 ? 2 : qMax(1, m_quickActions.size()));
+        while (QLayoutItem *item = m_emptyGrid->takeAt(0)) delete item;
+        for (int i = 0; i < m_emptyActionButtons.size(); ++i) {
+            QWidget *b = m_emptyActionButtons.at(i);
+            b->setMinimumWidth(t.px(narrow ? 84 : 140));
+            m_emptyGrid->addWidget(b, i / qMax(1, cols), i % qMax(1, cols));
+        }
+    }
+    if (m_emptyLogo) m_emptyLogo->setVisible(!m_emptySpinnerWanted && !compact);
+    if (m_emptySubtitle) m_emptySubtitle->setVisible(m_emptySubtitleWanted && !compact);
+    m_emptyPageLayout->invalidate();
+}
 
 void ChatPane::updateEmptyVisibility() {
     m_stack->setCurrentIndex(hasConversation() ? 1 : 0);
@@ -1004,7 +1681,8 @@ void ChatPane::updateSendButton() {
         ui::describe(m_sendBtn, tr("Stop"), ui::withShortcut(tr("Stop the current turn"), QKeySequence(Qt::Key_Escape)));
     } else {
         m_sendBtn->setProperty("mode", "send");
-        const bool canSend = m_composerEnabled && !m_input->toPlainText().trimmed().isEmpty();
+        const bool canSend = m_composerEnabled
+            && (!m_input->toPlainText().trimmed().isEmpty() || hasQuote());
         // A disabled QIcon mode would wash white-on-grey out; tint explicitly.
         m_sendBtn->setIcon(t.icon("arrow-up", canSend ? tk.accentText : tk.textFaint));
         m_sendBtn->setEnabled(canSend);
@@ -1013,9 +1691,25 @@ void ChatPane::updateSendButton() {
     repolish(m_sendBtn);
 }
 
+QString ChatPane::outgoingPrompt(const QString &typed) const {
+    if (!hasQuote()) return typed;
+    QString out = QStringLiteral("> %1").arg(m_quotedAttribution.isEmpty() ? QStringLiteral("Quoted") : m_quotedAttribution);
+    if (!out.endsWith(QLatin1Char(':'))) out += QLatin1Char(':');
+    const QStringList lines = m_quotedText.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        out += QLatin1Char('\n');
+        out += line.isEmpty() ? QStringLiteral(">") : (QStringLiteral("> ") + line);
+    }
+    if (!typed.isEmpty()) out += QStringLiteral("\n\n") + typed;
+    return out;
+}
+
 void ChatPane::submit() {
-    const QString text = m_input->toPlainText().trimmed();
-    if (text.isEmpty() || m_busy || !m_composerEnabled) return;
+    const QString typed = m_input->toPlainText().trimmed();
+    if ((typed.isEmpty() && !hasQuote()) || m_busy || !m_composerEnabled) return;
+    const QString text = outgoingPrompt(typed);
+    m_lastSubmittedTyped = typed;
+    m_lastSubmittedPrompt = text;
     if (m_history.isEmpty() || m_history.last() != text) m_history << text;
     m_historyPos = -1;
     emit promptSubmitted(text);
@@ -1023,8 +1717,310 @@ void ChatPane::submit() {
     // (a rejected prompt stays in the composer so nothing is lost).
 }
 
+void ChatPane::setQuote(const QString &text, const QString &attribution) {
+    QString clean = text;
+    clean.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+    clean.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    clean.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    clean.replace(QChar::LineSeparator, QLatin1Char('\n'));
+    clean = clean.trimmed();
+    if (clean.isEmpty()) return;
+    const QString attr = attribution.isEmpty() ? tr("Quoted text") : attribution;
+    if (m_quotedText == clean && m_quotedAttribution == attr) {
+        updateQuoteUi();
+        return;
+    }
+    m_quotedText = clean;
+    m_quotedAttribution = attr;
+    updateQuoteUi();
+    emit quoteChanged();
+}
+
+void ChatPane::clearQuote() {
+    if (m_quotedText.isEmpty() && m_quotedAttribution.isEmpty()) {
+        updateQuoteUi();
+        return;
+    }
+    m_quotedText.clear();
+    m_quotedAttribution.clear();
+    updateQuoteUi();
+    emit quoteChanged();
+}
+
+void ChatPane::updateQuoteUi() {
+    auto &t = theme();
+    const bool has = hasQuote();
+    m_quoteBar->setVisible(has);
+    if (has) {
+        m_quoteAttribution->setText(m_quotedAttribution);
+        QString preview = m_quotedText;
+        preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        while (preview.contains(QStringLiteral("  "))) preview.replace(QStringLiteral("  "), QStringLiteral(" "));
+        m_quotePreview->setFullText(preview);
+        m_quoteBar->setAccessibleDescription(m_quotedAttribution + QStringLiteral(": ") + m_quotedText);
+        m_quoteBar->setToolTip(m_quotedAttribution + QStringLiteral("\n") + m_quotedText);
+        m_quoteIcon->setPixmap(t.pixmap(QStringLiteral("message-square-plus"), t.px(15), t.tokens().accent));
+    }
+    updateSendButton();
+    if (m_composerCard && m_composerCard->layout()) m_composerCard->layout()->activate();
+    updatePlaceholder();
+}
+
+void ChatPane::showSelectionBubble(const QString &text, const QRect &rectInPane,
+                                   const QString &attribution, ChatBlock *block) {
+    if (text.trimmed().isEmpty()) {
+        hideSelectionBubble();
+        return;
+    }
+    auto &t = theme();
+    m_selText = text;
+    m_selAttribution = attribution;
+    m_selBlock = block;
+    m_selRect = rectInPane;
+    if (m_selQuoteBtn)
+        ui::describe(m_selQuoteBtn, tr("Add to chat"),
+                     attribution.isEmpty() ? tr("Quote the selected text in your message")
+                                           : tr("Quote this selection (%1) in your message").arg(attribution));
+    m_selBubble->ensurePolished();
+    m_selBubble->resize(m_selBubble->sizeHint());
+    const int w = m_selBubble->width();
+    const int h = m_selBubble->height();
+    const int gap = t.px(8);
+    const int margin = t.px(6);
+    const QRect r = rectInPane;
+    int x = r.center().x() - w / 2;
+    int y = 0;
+    const int below = r.bottom() + gap;
+    const int above = r.top() - gap - h;
+    if (below + h <= height() - margin) {
+        y = below;
+    } else if (above >= margin) {
+        y = above;
+    } else {
+        // Very small pane or a very tall selection: place beside the selection.
+        if (r.right() + gap + w <= width() - margin) x = r.right() + gap;
+        else if (r.left() - gap - w >= margin) x = r.left() - gap - w;
+        y = qBound(margin, r.top(), qMax(margin, height() - h - margin));
+    }
+    x = qBound(margin, x, qMax(margin, width() - w - margin));
+    y = qBound(margin, y, qMax(margin, height() - h - margin));
+    QRect br(x, y, w, h);
+    // Never cover the selected text itself when there is room to slide off it.
+    if (br.intersects(r)) {
+        const int tryBelow = r.bottom() + gap;
+        const int tryAbove = r.top() - gap - h;
+        if (tryBelow + h <= height() - margin) y = tryBelow;
+        else if (tryAbove >= margin) y = tryAbove;
+        else if (r.right() + gap + w <= width() - margin) { x = r.right() + gap; y = br.y(); }
+        else if (r.left() - gap - w >= margin) { x = r.left() - gap - w; y = br.y(); }
+        br = QRect(x, y, w, h);
+    }
+    m_selBubble->move(br.topLeft());
+    m_selBubble->raise();
+    m_selBubble->show();
+}
+
+void ChatPane::hideSelectionBubble() {
+    if (m_selBubble && m_selBubble->isVisible()) m_selBubble->hide();
+    m_selText.clear();
+    m_selAttribution.clear();
+    m_selRect = QRect();
+    m_selBlock = nullptr;
+}
+
+void ChatPane::addSelectionToChat() {
+    if (m_selText.trimmed().isEmpty()) {
+        hideSelectionBubble();
+        return;
+    }
+    const QString text = m_selText;
+    const QString attr = m_selAttribution;
+    hideSelectionBubble();
+    setQuote(text, attr);
+    if (m_input) {
+        m_input->setFocus();
+        QTextCursor c = m_input->textCursor();
+        c.movePosition(QTextCursor::End);
+        m_input->setTextCursor(c);
+    }
+}
+
+void ChatPane::copySelection() {
+    if (m_selText.isEmpty()) return;
+    QApplication::clipboard()->setText(m_selText);
+    // Keep focus and the visible selection on the source widget.
+    QPointer<ChatBlock> block = m_selBlock;
+    QWidget *body = block ? block->m_body : nullptr;
+    if (auto *te = qobject_cast<QTextEdit *>(body)) {
+        const QTextCursor c = te->textCursor();
+        const int anchor = c.anchor();
+        const int pos = c.position();
+        te->setFocus();
+        QTextCursor restored(te->document());
+        restored.setPosition(anchor);
+        restored.setPosition(pos, QTextCursor::KeepAnchor);
+        te->setTextCursor(restored);
+    }
+}
+
+bool ChatPane::isSelectionBubbleVisible() const {
+    return m_selBubble && m_selBubble->isVisible();
+}
+
+void ChatPane::showLinkCopiedToast() {
+    if (!m_linkToast) return;
+    auto &t = theme();
+    m_linkToast->setText(tr("Link copied"));
+    m_linkToast->setAccessibleName(tr("Link copied"));
+    m_linkToast->setToolTip(tr("The link address is on the clipboard"));
+    m_linkToast->adjustSize();
+    m_linkToast->resize(m_linkToast->sizeHint());
+    const int x = qMax(t.px(6), (width() - m_linkToast->width()) / 2);
+    const int y = qMax(t.px(6), height() - m_linkToast->height() - t.px(96));
+    m_linkToast->move(x, y);
+    m_linkToast->raise();
+    m_linkToast->show();
+    if (m_linkToastTimer) m_linkToastTimer->start();
+}
+
+void ChatPane::quoteLink(const QString &url) {
+    setQuote(url, tr("Link"));
+    if (m_input) {
+        m_input->setFocus();
+        QTextCursor c = m_input->textCursor();
+        c.movePosition(QTextCursor::End);
+        m_input->setTextCursor(c);
+    }
+}
+
+QMenu *ChatPane::composerContextMenu(const QPoint &viewportPos, QWidget *parent) {
+    auto *menu = new QMenu(parent);
+    if (!m_input) return menu;
+    const QTextCursor cur = m_input->cursorForPosition(viewportPos);
+    const QTextBlock block = cur.block();
+    const SpellChecker::WordRef ref = SpellChecker::wordAt(block.text(), cur.positionInBlock());
+    const bool spellOn = m_spellChecker && m_spellChecker->isEnabled();
+    const bool misspelled = spellOn && !ref.word.isEmpty() && m_spellChecker->isMisspelled(ref.word);
+
+    if (misspelled) {
+        const QStringList suggestions = m_spellChecker->suggestions(ref.word, 5);
+        for (int i = 0; i < suggestions.size(); ++i) {
+            const QString s = suggestions.at(i);
+            QAction *a = menu->addAction(s);
+            a->setData(QStringLiteral("suggestion"));
+            a->setToolTip(tr("Replace with \"%1\"").arg(s));
+            if (i == 0) {
+                QFont f = a->font();
+                f.setBold(true);
+                a->setFont(f);
+            }
+            connect(a, &QAction::triggered, this, [this, blockPos = block.position(), ref, s]() {
+                if (!m_input) return;
+                QTextCursor c(m_input->document());
+                c.setPosition(blockPos + ref.start);
+                c.setPosition(blockPos + ref.start + ref.length, QTextCursor::KeepAnchor);
+                c.insertText(s);
+                m_input->setTextCursor(c);
+                if (m_spellHighlighter) m_spellHighlighter->refresh();
+            });
+        }
+        if (!suggestions.isEmpty()) menu->addSeparator();
+        QAction *ignore = menu->addAction(tr("Ignore \"%1\"").arg(ref.word));
+        ignore->setData(QStringLiteral("ignore"));
+        ignore->setToolTip(tr("Ignore this word for the current session"));
+        connect(ignore, &QAction::triggered, this, [this, w = ref.word]() {
+            if (m_spellChecker) m_spellChecker->ignoreWord(w);
+            if (m_spellHighlighter) m_spellHighlighter->refresh();
+        });
+        QAction *add = menu->addAction(tr("Add \"%1\" to Dictionary").arg(ref.word));
+        add->setData(QStringLiteral("add"));
+        add->setToolTip(tr("Remember this word in your personal dictionary"));
+        connect(add, &QAction::triggered, this, [this, w = ref.word]() {
+            if (m_spellChecker) m_spellChecker->addWord(w);
+            if (m_spellHighlighter) m_spellHighlighter->refresh();
+        });
+        menu->addSeparator();
+    }
+
+    QAction *undo = menu->addAction(tr("Undo"));
+    undo->setEnabled(m_input->document()->isUndoAvailable());
+    connect(undo, &QAction::triggered, m_input, &QPlainTextEdit::undo);
+    QAction *redo = menu->addAction(tr("Redo"));
+    redo->setEnabled(m_input->document()->isRedoAvailable());
+    connect(redo, &QAction::triggered, m_input, &QPlainTextEdit::redo);
+    menu->addSeparator();
+    const bool hasSel = m_input->textCursor().hasSelection();
+    QAction *cut = menu->addAction(tr("Cut"));
+    cut->setEnabled(hasSel && !m_input->isReadOnly());
+    connect(cut, &QAction::triggered, m_input, &QPlainTextEdit::cut);
+    QAction *copy = menu->addAction(tr("Copy"));
+    copy->setEnabled(hasSel);
+    connect(copy, &QAction::triggered, m_input, &QPlainTextEdit::copy);
+    QAction *paste = menu->addAction(tr("Paste"));
+    paste->setEnabled(m_input->canPaste() && !m_input->isReadOnly());
+    connect(paste, &QAction::triggered, m_input, &QPlainTextEdit::paste);
+    QAction *selectAll = menu->addAction(tr("Select All"));
+    connect(selectAll, &QAction::triggered, m_input, &QPlainTextEdit::selectAll);
+    menu->addSeparator();
+
+    QAction *toggle = menu->addAction(tr("Check Spelling"));
+    toggle->setCheckable(true);
+    toggle->setChecked(spellOn);
+    toggle->setData(QStringLiteral("toggle"));
+    toggle->setToolTip(tr("Underline misspelled words while typing"));
+    connect(toggle, &QAction::toggled, this, [this, toggle](bool on) {
+        if (m_spellChecker && !m_spellChecker->setEnabled(on)) {
+            const QSignalBlocker block(toggle);
+            toggle->setChecked(!on);
+            return;
+        }
+        if (m_spellHighlighter) {
+            m_spellHighlighter->setEnabled(on);
+            m_spellHighlighter->refresh();
+        }
+    });
+    return menu;
+}
+
+QRect ChatPane::selectionBubbleBounds() const {
+    return m_selBubble && m_selBubble->isVisible() ? m_selBubble->geometry() : QRect();
+}
+
 bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
+    // App-wide hooks for the floating selection bubble: click-away and Esc.
+    if (m_selBubble && m_selBubble->isVisible()) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            QWidget *target = qobject_cast<QWidget *>(obj);
+            if (!target) {
+                if (auto *me = static_cast<QMouseEvent *>(event))
+                    target = QApplication::widgetAt(me->globalPos());
+            }
+            bool inside = false;
+            for (QWidget *p = target; p; p = p->parentWidget()) {
+                if (p == m_selBubble) { inside = true; break; }
+            }
+            if (!inside) hideSelectionBubble();
+        } else if (event->type() == QEvent::KeyPress) {
+            auto *key = static_cast<QKeyEvent *>(event);
+            if (key->key() == Qt::Key_Escape) {
+                hideSelectionBubble();
+                return true;
+            }
+        }
+    }
     if (m_input && obj == m_input->viewport() && event->type() == QEvent::Resize) updatePlaceholder();
+    if (m_input && event->type() == QEvent::ContextMenu
+        && (obj == m_input || obj == m_input->viewport())) {
+        auto *ce = static_cast<QContextMenuEvent *>(event);
+        QPoint vp = ce->pos();
+        if (obj == m_input) vp = m_input->viewport()->mapFrom(m_input, vp);
+        QMenu *menu = composerContextMenu(vp, this);
+        if (menu) {
+            menu->exec(ce->globalPos());
+            delete menu;
+        }
+        return true;
+    }
     if (obj == m_input && event->type() == QEvent::FocusIn) {
         m_composerCard->setProperty("focused", "true");
         repolish(m_composerCard);
@@ -1035,6 +2031,37 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
     if (obj == m_input && event->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(event);
         const bool shift = key->modifiers() & Qt::ShiftModifier;
+        if (m_commandMenuActive) {
+            // The slash suggestion menu is open but the composer owns the
+            // keyboard: arrows move the highlight, Enter picks it, Esc closes
+            // the menu and keeps the typed text exactly as it is.
+            switch (key->key()) {
+                case Qt::Key_Escape:
+                    emit commandMenuDismissed();
+                    return true;
+                case Qt::Key_Up:
+                    emit commandMenuNavigate(-1);
+                    return true;
+                case Qt::Key_Down:
+                    emit commandMenuNavigate(1);
+                    return true;
+                case Qt::Key_PageUp:
+                    emit commandMenuNavigate(-8);
+                    return true;
+                case Qt::Key_PageDown:
+                    emit commandMenuNavigate(8);
+                    return true;
+                case Qt::Key_Return:
+                case Qt::Key_Enter:
+                    if (!shift && !(key->modifiers() & Qt::AltModifier)) {
+                        emit commandMenuTrigger();
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && !shift
             && !(key->modifiers() & Qt::AltModifier)) {
             submit();
@@ -1042,6 +2069,10 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
         }
         if (key->key() == Qt::Key_Escape && m_busy) {
             emit stopRequested();
+            return true;
+        }
+        if (key->key() == Qt::Key_Escape && hasQuote()) {
+            clearQuote();
             return true;
         }
         if (key->key() == Qt::Key_Up && !m_history.isEmpty()
@@ -1062,34 +2093,46 @@ bool ChatPane::eventFilter(QObject *obj, QEvent *event) {
             return true;
         }
         if (key->key() == Qt::Key_Slash && !m_input->isReadOnly()) {
-            if (m_input->toPlainText().isEmpty()) {
-                // First character of an empty composer → command palette.
-                emit slashCommandRequested();
-                return true; // don't insert the "/" character.
-            }
-            // Bug 014: a "/" typed inside text ("see http:/", "and/or") is a
-            // character; swallowing it left the composer unchanged. The path
-            // picker opens only for a "/" that starts a word, and it inserts
-            // the "/" itself, so cancelling the picker keeps what was typed.
-            QTextCursor cursor = m_input->textCursor();
-            const int pos = cursor.position();
-            const QString text = m_input->toPlainText();
-            const QChar before = pos > 0 ? text.at(pos - 1) : QChar();
-            if (pos > 0 && !before.isSpace() && before != QLatin1Char('('))
-                return false;
-            cursor.insertText(QStringLiteral("/"));
-            const bool relative = pos > 0 && before == QLatin1Char('.');
-            emit filePathRequested(pos + 1, relative);
-            return true;
+            // The slash suggestion menu opens only for a slash that starts the
+            // composer (an empty box, or the caret at position 0), driven by
+            // composerTextChanged. The "/" is always inserted as normal text so
+            // the user can keep typing in the composer — a slash-led message
+            // ("/home/rick/x", "/ hello") stays their own text unless they pick
+            // a command. A slash inside prose or a path is plain text (#117).
+            return false;
         }
     }
     return QWidget::eventFilter(obj, event);
 }
 
 void ChatPane::addBlock(ChatBlock *block) {
+    if (block) block->setMediaBaseDir(m_mediaBaseDir);
     // Insert before the trailing stretch.
     m_layout->insertWidget(m_layout->count() - 1, block);
     updateEmptyVisibility();
+    connect(block, &ChatBlock::textSelectionChanged, this,
+            [this, block](const QString &text, const QRect &rectInBlock) {
+        if (text.trimmed().isEmpty()) {
+            if (m_selBlock == block) hideSelectionBubble();
+            return;
+        }
+        QString attr;
+        switch (block->kind()) {
+            case ChatBlock::User: attr = tr("From you"); break;
+            case ChatBlock::Agent: attr = tr("From assistant"); break;
+            case ChatBlock::Thinking: attr = tr("From thinking"); break;
+            case ChatBlock::Tool: attr = tr("From tool output"); break;
+            case ChatBlock::Notice: attr = tr("From chat"); break;
+        }
+        const QRect paneRect(block->mapTo(this, rectInBlock.topLeft()), rectInBlock.size());
+        showSelectionBubble(text, paneRect, attr, block);
+    });
+    connect(block, &ChatBlock::linkCopied, this, [this](const QString &) {
+        showLinkCopiedToast();
+    });
+    connect(block, &ChatBlock::linkQuoted, this, [this](const QString &url) {
+        quoteLink(url);
+    });
 }
 
 ChatBlock *ChatPane::activeBlock(ChatBlock::Kind kind) {
@@ -1121,19 +2164,14 @@ void ChatPane::closeActiveBlocks() {
     if (m_activeAgent) { m_activeAgent->finalize(); m_activeAgent = nullptr; }
 }
 
-void ChatPane::insertPathAt(int column, const QString &path, bool replaceDot) {
-    // The "/" that triggered the picker was never inserted (the eventFilter
-    // swallowed it), so the composer text is exactly as it was before the key
-    // press. Insert the chosen path at the recorded cursor position — the spot
-    // where the user typed the "/" — then return focus to the composer. When
-    // replaceDot is true the user typed "./": the dot before the "/" is also
-    // replaced, so the whole "./" becomes the chosen path.
+void ChatPane::insertPathAt(int column, const QString &path) {
+    // Insert the chosen path at the exact cursor column recorded when the
+    // explicit path button opened the picker, then return focus to the composer.
     const QString text = m_input->toPlainText();
     const int pos = qBound(0, column, text.length());
-    const int start = (replaceDot && pos > 0) ? pos - 1 : pos;
-    m_input->setPlainText(text.left(start) + path + text.mid(pos));
+    m_input->setPlainText(text.left(pos) + path + text.mid(pos));
     QTextCursor c = m_input->textCursor();
-    c.setPosition(start + path.length());
+    c.setPosition(pos + path.length());
     m_input->setTextCursor(c);
     m_input->setFocus();
 }
@@ -1146,8 +2184,20 @@ void ChatPane::appendUserMessage(const QString &text) {
     auto *block = new ChatBlock(ChatBlock::User, m_chatPx, m_thinkingPx, m_toolPx, m_column);
     block->appendText(text);
     addBlock(block);
-    // The prompt was accepted: clear the composer.
-    if (m_input->toPlainText().trimmed() == text.trimmed()) m_input->clear();
+    // The prompt was accepted: clear the composer (and the quote that rode
+    // with it) only if this is the message we just submitted.
+    const QString trimmed = text.trimmed();
+    const bool sentFromHere = !m_lastSubmittedPrompt.isEmpty()
+        && trimmed == m_lastSubmittedPrompt.trimmed();
+    if (m_input->toPlainText().trimmed() == trimmed
+        || (sentFromHere && m_input->toPlainText().trimmed() == m_lastSubmittedTyped.trimmed())) {
+        m_input->clear();
+    }
+    if (sentFromHere) {
+        if (hasQuote()) clearQuote();
+        m_lastSubmittedTyped.clear();
+        m_lastSubmittedPrompt.clear();
+    }
     scrollToBottom();
 }
 
@@ -1164,6 +2214,84 @@ void ChatPane::appendAgentChunk(const QString &text) {
     auto *block = activeBlock(ChatBlock::Agent);
     block->appendText(text);
     scrollToBottom();
+}
+
+void ChatPane::appendAgentReply(const QString &text) {
+    closeActiveBlocks();
+    auto *block = new ChatBlock(ChatBlock::Agent, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+    block->setMediaBaseDir(m_mediaBaseDir);
+    block->appendText(text);
+    block->finalize();
+    addBlock(block);
+    m_followingBottom = true;
+    scrollToBottom();
+}
+
+void ChatPane::setMediaBaseDir(const QString &dir) {
+    if (m_mediaBaseDir == dir) return;
+    m_mediaBaseDir = dir;
+    for (ChatBlock *b : blocks()) b->setMediaBaseDir(dir);
+}
+
+void ChatPane::appendAgentImage(const QByteArray &data, const QString &mimeType) {
+    if (m_replayActive) {
+        appendRestoreReplayAgentImage(data, mimeType);
+        return;
+    }
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    ChatBlock *block = activeBlock(ChatBlock::Agent);
+    if (!block) return;
+    block->addMediaItem(item);
+    scrollToBottom();
+}
+
+void ChatPane::appendToolImage(const QString &id, const QByteArray &data, const QString &mimeType) {
+    if (m_replayActive) {
+        appendRestoreReplayToolImage(id, data, mimeType);
+        return;
+    }
+    auto it = m_toolBlocks.find(id);
+    if (it == m_toolBlocks.end()) return;
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    it.value()->addMediaItem(item);
+    scrollToBottom();
+}
+
+int ChatPane::undoExchanges(int count) {
+    if (count < 1) return 0;
+    int removed = 0;
+    while (removed < count) {
+        const QList<ChatBlock *> all = blocks();
+        int lastUser = -1;
+        for (int i = all.size() - 1; i >= 0; --i) {
+            if (all.at(i)->kind() == ChatBlock::User) { lastUser = i; break; }
+        }
+        if (lastUser < 0) break;
+        for (int i = all.size() - 1; i >= lastUser; --i) {
+            ChatBlock *b = all.at(i);
+            m_layout->removeWidget(b);
+            if (m_activeAgent == b) m_activeAgent = nullptr;
+            if (m_activeThinking == b) m_activeThinking = nullptr;
+            if (b->kind() == ChatBlock::Tool) m_toolBlocks.remove(b->toolId());
+            b->deleteLater();
+        }
+        ++removed;
+    }
+    updateEmptyVisibility();
+    if (removed > 0) scrollToBottom();
+    return removed;
 }
 
 void ChatPane::appendThoughtChunk(const QString &text) {
@@ -1229,6 +2357,225 @@ void ChatPane::clearConversation() {
     m_activeAgent = nullptr;
     m_toolBlocks.clear();
     updateEmptyVisibility();
+}
+
+void ChatPane::beginRestoreReplay() {
+    m_replayActive = true;
+    m_replayAgent.clear();
+    m_replayThought.clear();
+    m_replayAgentImages.clear();
+    m_replayMessages.clear();
+}
+
+void ChatPane::flushReplayAgent() {
+    if (m_replayAgent.isEmpty() && m_replayAgentImages.isEmpty()) return;
+    ReplayMessage m;
+    m.kind = ReplayMessage::Agent;
+    m.text = m_replayAgent;
+    m.images = m_replayAgentImages;
+    m_replayMessages.append(m);
+    m_replayAgent.clear();
+    m_replayAgentImages.clear();
+}
+
+void ChatPane::flushReplayThought() {
+    if (m_replayThought.isEmpty()) return;
+    ReplayMessage m;
+    m.kind = ReplayMessage::Thinking;
+    m.text = m_replayThought;
+    m_replayMessages.append(m);
+    m_replayThought.clear();
+}
+
+void ChatPane::appendRestoreReplayAgentChunk(const QString &text) {
+    if (!m_replayActive) return;
+    // An answer following reasoning starts a new block, not a continuation of
+    // the thought.
+    flushReplayThought();
+    m_replayAgent += text;
+}
+
+void ChatPane::appendRestoreReplayThoughtChunk(const QString &text) {
+    if (!m_replayActive) return;
+    // Reasoning after an answer is a separate collapsed block.
+    flushReplayAgent();
+    m_replayThought += text;
+}
+
+void ChatPane::appendRestoreReplayToolCallStarted(const QString &id, const QString &title,
+                                                  const QString &kind) {
+    if (!m_replayActive) return;
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.text = title;
+    m.toolId = id;
+    m.toolKind = kind;
+    m.toolStatus = QStringLiteral("in_progress");
+    m_replayMessages.append(m);
+}
+
+void ChatPane::appendRestoreReplayToolCallUpdated(const QString &id, const QString &status,
+                                                  const QString &output) {
+    if (!m_replayActive) return;
+    for (int i = m_replayMessages.size() - 1; i >= 0; --i) {
+        ReplayMessage &m = m_replayMessages[i];
+        if (m.kind != ReplayMessage::Tool || m.toolId != id) continue;
+        if (!status.isEmpty()) m.toolStatus = status;
+        if (!output.isEmpty()) m.toolOutput = output;
+        return;
+    }
+    // A resume that replays only the result update still deserves a card.
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.toolId = id;
+    m.toolStatus = status.isEmpty() ? QStringLiteral("completed") : status;
+    m.toolOutput = output;
+    m_replayMessages.append(m);
+}
+
+void ChatPane::appendRestoreReplayUserChunk(const QString &text) {
+    if (!m_replayActive) return;
+    flushReplayAgent();
+    flushReplayThought();
+    if (!m_replayMessages.isEmpty() && m_replayMessages.last().kind == ReplayMessage::User)
+        m_replayMessages.last().text += text;
+    else {
+        ReplayMessage m;
+        m.kind = ReplayMessage::User;
+        m.text = text;
+        m_replayMessages.append(m);
+    }
+}
+
+void ChatPane::appendRestoreReplayAgentImage(const QByteArray &data, const QString &mimeType) {
+    if (!m_replayActive) return;
+    flushReplayThought();
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    m_replayAgentImages.append(item);
+}
+
+void ChatPane::appendRestoreReplayToolImage(const QString &id, const QByteArray &data, const QString &mimeType) {
+    if (!m_replayActive) return;
+    const QImage img = media::decodeImageBytes(data, 1600);
+    if (img.isNull()) return;
+    media::Item item;
+    item.source = media::Item::Memory;
+    item.image = img;
+    item.mimeType = mimeType;
+    item.kind = media::Kind::Image;
+    for (int i = m_replayMessages.size() - 1; i >= 0; --i) {
+        ReplayMessage &m = m_replayMessages[i];
+        if (m.kind != ReplayMessage::Tool || m.toolId != id) continue;
+        m.images.append(item);
+        return;
+    }
+    flushReplayAgent();
+    flushReplayThought();
+    ReplayMessage m;
+    m.kind = ReplayMessage::Tool;
+    m.toolId = id;
+    m.toolStatus = QStringLiteral("completed");
+    m.images.append(item);
+    m_replayMessages.append(m);
+}
+
+void ChatPane::cancelRestoreReplay() {
+    m_replayActive = false;
+    m_replayAgent.clear();
+    m_replayThought.clear();
+    m_replayAgentImages.clear();
+    m_replayMessages.clear();
+}
+
+void ChatPane::finishRestoreReplay() {
+    if (!m_replayActive) return;
+    flushReplayAgent();
+    flushReplayThought();
+    m_replayActive = false;
+    if (m_replayMessages.isEmpty()) return;
+
+    bool hasUser = false;
+    for (const ReplayMessage &m : qAsConst(m_replayMessages))
+        if (m.kind == ReplayMessage::User) { hasUser = true; break; }
+
+    if (hasUser) {
+        // A full history replay is authoritative: rebuild the visible
+        // transcript from it instead of appending a second copy.
+        const bool followedBottom = m_followingBottom;
+        const int scrollValue = m_scroll && m_scroll->verticalScrollBar()
+            ? m_scroll->verticalScrollBar()->value() : 0;
+        clearConversation();
+        for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
+            if (m.kind == ReplayMessage::Tool) {
+                auto *block = new ChatBlock(ChatBlock::Tool, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+                block->setMediaBaseDir(m_mediaBaseDir);
+                block->m_toolId = m.toolId;
+                block->setToolInfo(m.text, m.toolKind);
+                // The turn is over: a tool that never reported back finished
+                // with the turn instead of staying "Running" forever.
+                QString status = m.toolStatus;
+                if (status.isEmpty() || status == QLatin1String("in_progress")
+                    || status == QLatin1String("pending"))
+                    status = QStringLiteral("completed");
+                block->setToolStatus(status, m.toolOutput);
+                for (const media::Item &img : m.images) block->addMediaItem(img);
+                addBlock(block);
+                continue;
+            }
+            ChatBlock::Kind kind = ChatBlock::Agent;
+            if (m.kind == ReplayMessage::User) kind = ChatBlock::User;
+            else if (m.kind == ReplayMessage::Thinking) kind = ChatBlock::Thinking;
+            auto *block = new ChatBlock(kind, m_chatPx, m_thinkingPx, m_toolPx, m_column);
+            block->setMediaBaseDir(m_mediaBaseDir);
+            block->appendText(m.text);
+            if (kind != ChatBlock::User) block->finalize();
+            for (const media::Item &img : m.images) block->addMediaItem(img);
+            addBlock(block);
+        }
+        m_replayMessages.clear();
+        m_followingBottom = followedBottom;
+        if (followedBottom) scrollToBottom();
+        else if (m_scroll && m_scroll->verticalScrollBar()) {
+            QTimer::singleShot(0, this, [this, scrollValue]() {
+                if (!m_scroll || !m_scroll->verticalScrollBar()) return;
+                m_scroll->verticalScrollBar()->setValue(
+                    qMin(scrollValue, m_scroll->verticalScrollBar()->maximum()));
+            });
+        }
+        return;
+    }
+
+    // An assistant-only replay (Hermes session/resume often replays just the
+    // last answer): drop messages already present in the transcript, keep any
+    // genuinely new ones, and never append a second copy of an existing reply.
+    QHash<QString, int> existing;
+    for (ChatBlock *b : blocks())
+        if (b->kind() == ChatBlock::Agent) existing[b->plainText()]++;
+    for (const ReplayMessage &m : qAsConst(m_replayMessages)) {
+        if (m.kind != ReplayMessage::Agent) continue;
+        auto it = existing.find(m.text);
+        if (it != existing.end() && it.value() > 0) {
+            --it.value();
+            continue;
+        }
+        appendAgentReply(m.text);
+        if (!m.images.isEmpty()) {
+            const QList<ChatBlock *> all = blocks();
+            if (!all.isEmpty())
+                for (const media::Item &img : m.images) all.last()->addMediaItem(img);
+        }
+    }
+    m_replayMessages.clear();
 }
 
 void ChatPane::applyFontSizes(int chatPx, int thinkingPx, int toolPx) {

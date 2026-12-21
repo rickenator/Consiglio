@@ -1,9 +1,13 @@
 #include "hermescli.h"
 
 #include "acpclient.h"
+#include "confighistory.h"
 #include "hermessetup.h"
 #include "uiutil.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -15,14 +19,41 @@ QString HermesCli::executableOverride() {
     return QSettings().value("hermes/executable").toString().trimmed();
 }
 
-void HermesCli::setExecutableOverride(const QString &path) {
+bool HermesCli::setExecutableOverride(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed == executableOverride()) return true;
+    QString error;
+    if (!ConfigHistory::instance().settingsAboutToChange(&error)) return false;
     QSettings settings;
-    if (path.trimmed().isEmpty()) settings.remove("hermes/executable");
-    else settings.setValue("hermes/executable", path.trimmed());
+    if (trimmed.isEmpty()) settings.remove("hermes/executable");
+    else settings.setValue("hermes/executable", trimmed);
+    settings.sync();
+    ConfigHistory::instance().settingsChanged(
+        QStringLiteral("Consiglio settings: hermes/executable -> %1")
+            .arg(trimmed.isEmpty() ? QStringLiteral("(automatic)") : trimmed));
+    return true;
 }
 
+namespace {
+int g_statusCounter = 0;
+} // namespace
+
+void HermesCli::setRunExecutable(const QString &path) { HermesSetup::setRunExecutable(path); }
+QString HermesCli::runExecutable() { return HermesSetup::runExecutable(); }
+
 QString HermesCli::executable() {
+    if (!HermesSetup::runExecutable().isEmpty()) return HermesSetup::runExecutable();
     return AcpClient::resolveExecutable(HermesSetup::launchExecutable());
+}
+
+QStringList HermesCli::providerSetupArgs(const QList<QStringList> &terminalAuthArgs) {
+    for (const QStringList &args : terminalAuthArgs) {
+        if (args.isEmpty()) continue;
+        if (args.first().startsWith(QLatin1Char('-')))
+            return QStringList{QStringLiteral("acp")} + args;
+        return args;   // already a subcommand
+    }
+    return {QStringLiteral("model")};
 }
 
 QString HermesCli::stripAnsi(const QString &text) {
@@ -42,7 +73,20 @@ QProcess *HermesCli::run(const QStringList &args, QObject *context,
 QProcess *HermesCli::runOn(const QString &executable, const QStringList &args, QObject *context,
                            std::function<void(int, const QString &)> done, int timeoutMs,
                            std::function<void(const QString &)> progress) {
-    auto *proc = new QProcess(context);
+    // Not a child of `context`: a widget deletes its children before its
+    // QPointers clear, so a child process killed then would run `done` on a
+    // half-destroyed widget. Instead, when the context goes away the process
+    // is killed and `done` is dropped.
+    auto *proc = new QProcess();
+    auto dead = std::make_shared<bool>(false);
+    if (context) {
+        QObject::connect(context, &QObject::destroyed, proc, [proc, dead]() {
+            *dead = true;
+            proc->disconnect();
+            if (proc->state() != QProcess::NotRunning) proc->kill();
+            proc->deleteLater();
+        });
+    }
     QProcessEnvironment env = HermesSetup::processEnvironment();
     env.insert("NO_COLOR", "1");
     env.insert("TERM", "dumb");
@@ -52,8 +96,8 @@ QProcess *HermesCli::runOn(const QString &executable, const QStringList &args, Q
     proc->setProcessChannelMode(QProcess::MergedChannels);
     auto output = std::make_shared<QString>();
     auto finished = std::make_shared<bool>(false);
-    auto finish = [proc, done, output, finished](int code) {
-        if (*finished) return;
+    auto finish = [proc, done, output, finished, dead](int code) {
+        if (*finished || *dead) return;
         *finished = true;
         if (done) done(code, stripAnsi(*output));
         proc->deleteLater();
@@ -119,9 +163,14 @@ QStringList HermesCli::terminalCommandForScript(const QString &command) {
 #else
     struct Term { const char *bin; QStringList prefix; };
     const QList<Term> terms = {
-        {"x-terminal-emulator", {"-e"}}, {"gnome-terminal", {"--"}}, {"konsole", {"-e"}},
-        {"xfce4-terminal", {"-x"}}, {"kitty", {}}, {"alacritty", {"-e"}}, {"wezterm", {"start", "--"}},
-        {"foot", {}}, {"tilix", {"-e"}}, {"xterm", {"-e"}},
+        // The desktop's default first (Debian alternatives, then the
+        // freedesktop default-terminal launcher), then known terminals —
+        // Ptyxis and GNOME Console are the defaults on current Fedora/GNOME.
+        {"x-terminal-emulator", {"-e"}}, {"xdg-terminal-exec", {}}, {"ptyxis", {"--"}}, {"kgx", {"--"}},
+        {"gnome-terminal", {"--"}}, {"konsole", {"-e"}}, {"xfce4-terminal", {"-x"}}, {"mate-terminal", {"-x"}},
+        {"lxterminal", {"-e"}}, {"qterminal", {"-e"}}, {"terminator", {"-x"}}, {"ghostty", {"-e"}},
+        {"kitty", {}}, {"alacritty", {"-e"}}, {"wezterm", {"start", "--"}}, {"foot", {}}, {"tilix", {"-e"}},
+        {"xterm", {"-e"}},
     };
     QStringList candidates;
     const QString preferred = qEnvironmentVariable("TERMINAL");
@@ -141,7 +190,72 @@ QStringList HermesCli::terminalCommandForScript(const QString &command) {
 #endif
 }
 
+bool HermesCli::terminalAvailable() {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    return true;
+#else
+    return !terminalCommandForScript(QStringLiteral("true")).isEmpty();
+#endif
+}
+
+namespace {
+bool hermesExists(QString *exe) {
+    const QString e = HermesCli::executable();
+    if (exe) *exe = e;
+    if (QFileInfo(e).isAbsolute() || e.contains(QLatin1Char('/')) || e.contains(QLatin1Char('\\')))
+        return QFileInfo(e).isFile() && QFileInfo(e).isExecutable();
+    return !QStandardPaths::findExecutable(e).isEmpty();
+}
+} // namespace
+
+QString HermesCli::openInTerminalTracked(const QStringList &args, QString *error) {
+#if defined(Q_OS_WIN)
+    return openInTerminal(args, error) ? QString() : QString();
+#else
+    QString exe;
+    if (!hermesExists(&exe)) {
+        if (error) *error = QObject::tr("Hermes isn't installed (couldn't find “%1”), so there's nothing to run. "
+                                        "Install Hermes first.").arg(exe);
+        return QString();
+    }
+    const QString status = QDir::temp().filePath(QStringLiteral("consiglio-hermes-%1-%2.status")
+                                                     .arg(QCoreApplication::applicationPid()).arg(++g_statusCounter));
+    QFile::remove(status);
+    QStringList parts{shellQuote(executable())};
+    for (const QString &a : args) parts << shellQuote(a);
+    const QString f = shellQuote(status);
+    const QString script = QStringLiteral("trap 'echo 129 > %1; exit 129' HUP INT TERM; %2; s=$?; echo $s > %1; (exit $s)")
+                               .arg(f, parts.join(' '));
+    const QStringList cmd = terminalCommandForScript(script);
+    QString err;
+    if (cmd.isEmpty()) {
+        err = QObject::tr("No terminal emulator was found. Run this in a terminal instead:\n\n%1 %2")
+                  .arg(executable(), args.join(' '));
+    } else {
+        QProcess proc;
+        proc.setProgram(cmd.first());
+        proc.setArguments(cmd.mid(1));
+        proc.setProcessEnvironment(HermesSetup::processEnvironment());
+        if (!proc.startDetached()) err = QObject::tr("Could not open a terminal (%1).").arg(cmd.first());
+    }
+    if (!err.isEmpty()) {
+        if (error) *error = err;
+        return QString();
+    }
+    return status;
+#endif
+}
+
 bool HermesCli::openInTerminal(const QStringList &args, QString *error) {
+    QString exe;
+    const QString found = QFileInfo(exe).isAbsolute() || exe.contains(QLatin1Char('/'))
+                              ? (QFileInfo(exe).isExecutable() ? exe : QString())
+                              : QStandardPaths::findExecutable(exe);
+    if (!hermesExists(&exe)) {
+        if (error) *error = QObject::tr("Hermes isn't installed (couldn't find “%1”), so there's nothing to run. "
+                                        "Install Hermes first.").arg(exe);
+        return false;
+    }
     const QStringList cmd = terminalCommand(args);
     if (cmd.isEmpty()) {
         if (error) {
@@ -150,7 +264,14 @@ bool HermesCli::openInTerminal(const QStringList &args, QString *error) {
         }
         return false;
     }
-    if (!QProcess::startDetached(cmd.first(), cmd.mid(1))) {
+    // The terminal (and the hermes in it) gets the same environment as every
+    // other Hermes process Consiglio starts: a separate copy keeps its own
+    // HERMES_HOME instead of configuring the user's main Hermes.
+    QProcess proc;
+    proc.setProgram(cmd.first());
+    proc.setArguments(cmd.mid(1));
+    proc.setProcessEnvironment(HermesSetup::processEnvironment());
+    if (!proc.startDetached()) {
         if (error) *error = QObject::tr("Could not open a terminal (%1).").arg(cmd.first());
         return false;
     }
@@ -229,6 +350,18 @@ QList<HermesCli::ConfigSection> HermesCli::parseConfigShow(const QString &raw) {
     return sections;
 }
 
+QString HermesCli::installerTerminalScript(const HermesSetup::InstallCommand &command) {
+    if (command.statusFile.isEmpty()) return command.posixScript;
+    // Report how the installer ended: its exit code, or 129 when the terminal
+    // window is closed mid-install. The dialog watches this file instead of
+    // guessing from whether a hermes binary has appeared yet.
+    const QString f = HermesSetup::shellQuote(command.statusFile);
+    return QStringLiteral("trap 'echo 129 > %1; exit 129' HUP INT TERM; "
+                          "CONSIGLIO_HINT_FILE=%2 sh -c %3; s=$?; echo $s > %1; (exit $s)")
+        .arg(f, HermesSetup::shellQuote(command.statusFile + QStringLiteral(".hint")),
+             HermesSetup::shellQuote(command.posixScript));
+}
+
 bool HermesCli::openInstallerInTerminal(const HermesSetup::InstallCommand &command, QString *error) {
 #if defined(Q_OS_WIN)
     if (command.windowsArgv.isEmpty()) {
@@ -242,7 +375,7 @@ bool HermesCli::openInstallerInTerminal(const HermesSetup::InstallCommand &comma
     }
     return true;
 #else
-    const QStringList cmd = terminalCommandForScript(command.posixScript);
+    const QStringList cmd = terminalCommandForScript(installerTerminalScript(command));
     if (cmd.isEmpty()) {
         if (error) *error = QObject::tr("No terminal emulator was found. Run this in a terminal instead:\n\n%1").arg(command.display);
         return false;

@@ -6,6 +6,8 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include "acpclient.h"
 
 #ifndef FAKE_ACP_SCRIPT
@@ -39,9 +41,11 @@ private slots:
     void relaunchWorksAfterAgentExit();
     void agentUpdateAndRestartRestoresSession();
     void manualRestartRestoresSession();
+    void restartUsesUpdatedExecutableAndReportsBadOverride();
     void restartGivesUpAfterMaxAttempts();
     void protocolDriftIsTolerated();
     void resumeFallsBackToLoadSession();
+    void resumeNonAcpStartsFreshSession();
     void legacyAgentWithoutCapabilities();
     void listSessionsOmitsCwdAndFollowsPages();
     void staleUpdatesAfterStopAreDropped();
@@ -188,6 +192,7 @@ void AcpClientTest::cleanup() {
     if (m_savedHermesHome.isEmpty()) qunsetenv("HERMES_HOME");
     else qputenv("HERMES_HOME", m_savedHermesHome);
     qunsetenv("FAKE_ACP_SESSIONS");
+    qunsetenv("FAKE_ACP_RESUME_NO_ID");
     delete m_dir;
     m_dir = nullptr;
 }
@@ -232,8 +237,16 @@ bool AcpClientTest::logHasMethod(const QString &method) const {
     return false;
 }
 
+// The scripted agent is launched through a `#!/bin/sh` wrapper named
+// `hermes`, which Windows can't execute. Skip there explicitly rather than
+// depending on whether the runner happens to have python3 on PATH.
+#if defined(Q_OS_WIN)
+#define REQUIRE_PYTHON() \
+    do { QSKIP("the scripted ACP agent uses a POSIX shell wrapper"); } while (0)
+#else
 #define REQUIRE_PYTHON() \
     do { if (m_python.isEmpty()) QSKIP("python3 not found; scripted ACP agent unavailable"); } while (0)
+#endif
 
 void AcpClientTest::connectFresh(AcpClient &client, bool openSession) {
     QSignalSpy connected(&client, &AcpClient::connected);
@@ -404,12 +417,16 @@ void AcpClientTest::stopSessionCancelsTurnAndPermission() {
     QCOMPARE(permGone.count(), 1);
     QVERIFY(!client.isBusy());
     QTRY_VERIFY_WITH_TIMEOUT(logHasMethod("session/cancel"), 5000);
-    bool sawCancelledOutcome = false;
-    for (const auto &m : agentLog()) {
-        if (m.value("result").toObject().value("outcome").toObject().value("outcome").toString() == "cancelled")
-            sawCancelledOutcome = true;
-    }
-    QVERIFY(sawCancelledOutcome);
+    auto cancelledOutcome = [this]() {
+        for (const auto &m : agentLog()) {
+            if (m.value("result").toObject().value("outcome").toObject().value("outcome").toString() == "cancelled")
+                return true;
+        }
+        return false;
+    };
+    // The cancellation reply is written right around session/cancel; wait for
+    // the fake agent to have logged it instead of racing the first read.
+    QTRY_VERIFY_WITH_TIMEOUT(cancelledOutcome(), 5000);
 }
 
 void AcpClientTest::promptErrorLeavesClientUsable() {
@@ -509,6 +526,64 @@ void AcpClientTest::manualRestartRestoresSession() {
     QCOMPARE(versionChanged.count(), 1);
 }
 
+void AcpClientTest::restartUsesUpdatedExecutableAndReportsBadOverride() {
+    REQUIRE_PYTHON();
+    QVERIFY(writeWrapper("1.0.0", "full"));
+    const QString pathA = m_dir->filePath("hermes");
+    const QString pathB = m_dir->filePath("alt/hermes");
+    QDir().mkpath(QFileInfo(pathB).absolutePath());
+    {
+        QFile f(pathB);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QString("#!/bin/sh\nexport FAKE_ACP_VERSION='2.0.0' FAKE_ACP_CAPS='full' "
+                        "FAKE_ACP_LOG='%1'\nexec '%2' '%3' \"$@\"\n")
+                    .arg(m_dir->filePath("alt-agent.log"), m_python, QStringLiteral(FAKE_ACP_SCRIPT))
+                    .toUtf8());
+        f.close();
+        f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    }
+
+    AcpClient client;
+    QSignalSpy connected(&client, &AcpClient::connected);
+    QSignalSpy ready(&client, &AcpClient::ready);
+    QVERIFY(client.launch(pathA));
+    QTRY_COMPARE_WITH_TIMEOUT(connected.count(), 1, 10000);
+    QVERIFY(client.newSession(m_dir->path()));
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 10000);
+    const QString sid = client.sessionId();
+    QCOMPARE(client.resolvedExecutable(), pathA);
+
+    // A newly saved executable path is used on the next restart.
+    QSignalSpy restored(&client, &AcpClient::sessionRestored);
+    client.setRequestedExecutable(pathB);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(restored.count(), 1, 10000);
+    QCOMPARE(client.resolvedExecutable(), pathB);
+    QCOMPARE(client.agentVersion(), QStringLiteral("2.0.0"));
+    QCOMPARE(client.sessionId(), sid);
+
+    // A bogus override surfaces a clear error (never silently falls back to
+    // the old executable), and fixing it recovers.
+    const QString bogus = m_dir->filePath("missing/hermes-bogus");
+    QSignalSpy errors(&client, &AcpClient::errorOccurred);
+    client.setRequestedExecutable(bogus);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(errors.count(), 1, 5000);
+    const QString err = errors.first().at(0).toString();
+    QVERIFY2(err.contains(bogus), qPrintable(err));
+    QVERIFY2(err.contains("can't be used"), qPrintable(err));
+    QVERIFY(!client.isConnected());
+    QCOMPARE(client.resolvedExecutable(), bogus);
+
+    client.setRequestedExecutable(pathB);
+    QSignalSpy recovered(&client, &AcpClient::sessionRestored);
+    client.restartAgent();
+    QTRY_COMPARE_WITH_TIMEOUT(recovered.count(), 1, 10000);
+    QCOMPARE(client.resolvedExecutable(), pathB);
+    QCOMPARE(client.sessionId(), sid);
+    QCOMPARE(client.agentVersion(), QStringLiteral("2.0.0"));
+}
+
 void AcpClientTest::restartGivesUpAfterMaxAttempts() {
     REQUIRE_PYTHON();
     QVERIFY(writeWrapper("1.0.0", "full"));
@@ -569,6 +644,37 @@ void AcpClientTest::resumeFallsBackToLoadSession() {
     QVERIFY(logHasMethod("session/load"));
     QVERIFY(!logHasMethod("session/resume"));
     QCOMPARE(chunks.count(), 1);  // history replayed before the response
+}
+
+void AcpClientTest::resumeNonAcpStartsFreshSession() {
+    REQUIRE_PYTHON();
+    qputenv("FAKE_ACP_RESUME_NO_ID", "1");
+    QVERIFY(writeWrapper("1.0.0", "full"));
+    {
+        const QString dbName = QStringLiteral("nonacp-db-%1").arg(quintptr(this), 0, 16);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", dbName);
+            db.setDatabaseName(m_dir->filePath("state.db"));
+            QVERIFY(db.open());
+            {
+                QSqlQuery q(db);
+                QVERIFY(q.exec("CREATE TABLE sessions (id TEXT, source TEXT)"));
+                QVERIFY(q.exec("INSERT INTO sessions (id, source) VALUES ('S-store','oneshot')"));
+            }
+            db.close();
+        }
+        QSqlDatabase::removeDatabase(dbName);
+    }
+    AcpClient client;
+    connectFresh(client, false);
+    QSignalSpy ready(&client, &AcpClient::ready);
+    QSignalSpy recreated(&client, &AcpClient::sessionRecreated);
+    QVERIFY(client.resumeSession("S-store", m_dir->path()));
+    QTRY_COMPARE_WITH_TIMEOUT(ready.count(), 1, 5000);
+    QCOMPARE(client.sessionId(), QString("S-1"));
+    QVERIFY(logHasMethod("session/new"));
+    QCOMPARE(recreated.count(), 1);
+    QCOMPARE(recreated.first().at(0).toString(), QString("S-store"));
 }
 
 void AcpClientTest::legacyAgentWithoutCapabilities() {

@@ -132,6 +132,12 @@ public:
 
     // Kill the process entirely (app exit).
     void shutdown();
+    // True while the underlying transport process is alive (even if the
+    // handshake never completed).
+    bool isTransportRunning() const;
+    // Stop a still-running transport before relaunching on the same host,
+    // keeping the session to reopen (like restartAgent) instead of clearing it.
+    void prepareRelaunch();
 
     // Where the agent runs. Default: a local `hermes acp` process. setRemote()
     // points the same protocol at `ssh [-o …] <destination> -- <executable> acp`;
@@ -171,6 +177,10 @@ public:
     // Restart the agent process (e.g. after `hermes update`) and re-open the
     // active session if the agent supports resuming it.
     void restartAgent();
+    // Change the executable used for subsequent launch()/restartAgent() calls
+    // without disturbing the running agent (e.g. a Settings override edit).
+    void setRequestedExecutable(const QString &executable);
+    QString requestedExecutable() const { return m_requestedExecutable; }
 
     // Relaunch automatically when the agent exits unexpectedly (default on).
     void setAutoRestart(bool enabled);
@@ -193,6 +203,10 @@ public:
     // Resolve the Hermes executable: an explicit request, else $HERMES_BIN,
     // else PATH lookup, else the bare name for the OS to resolve.
     static QString resolveExecutable(const QString &requested = QString());
+    // A JSON-RPC error as a person should read it. Hermes reports most
+    // failures as -32603 "Internal error" with the real reason in
+    // data.details; that reason (or a plain sentence) is what we show.
+    static QString describeError(int code, const QString &message, const QJsonValue &data);
 
     // Run a slash command without showing it in the conversation (used to
     // discover Hermes's full command list with "/commands N"). Queued behind
@@ -202,6 +216,10 @@ public:
     // quietCommandFinished() so each response can be routed to its requester.
     // Returns 0 if no session is live or the line is empty.
     int runQuietCommand(const QString &text);
+    // Steering is only meaningful while a turn is running, and must reach the
+    // agent while it is still running (not queued behind the turn). The caller
+    // checks isBusy() first; this dispatches ahead of the quiet queue.
+    int runSteerCommand(const QString &text);
     bool hasQuietWork() const;
 
     // Session configuration (ACP session/set_config_option, session/set_mode).
@@ -211,6 +229,15 @@ public:
     bool setConfigOption(const QString &configId, const QString &value);
     bool setMode(const QString &modeId);
     QList<AuthMethod> authMethods() const;
+    // session/resume and session/load may answer without a config catalogue
+    // (session/new is the only reply that always carries it). When a caller
+    // has a recent catalogue from the same Hermes configuration, it can hand
+    // it to this client so the resumed tab keeps its toolbar pickers.
+    void adoptSessionConfig(const QList<ConfigOption> &options, const QList<SessionMode> &modes,
+                            const QString &currentMode, const QStringList &models,
+                            const QString &currentModelId);
+    QString currentModelId() const;
+    bool isResumedSession() const { return m_openedExisting; }
 
     QString sessionId() const;
     QString sessionCwd() const;
@@ -233,6 +260,10 @@ signals:
     void sessionForked(const QString &childId, const QString &parentId);
     void forkFailed(const QString &message);
     void messageChunk(const QString &text);   // streamed final answer
+    // Embedded image content blocks carried in agent messages or tool results.
+    void messageImage(const QByteArray &data, const QString &mimeType);
+    void toolCallImage(const QString &id, const QByteArray &data, const QString &mimeType);
+    void userMessageChunk(const QString &text); // replayed/echoed user message
     void thoughtChunk(const QString &text);   // streamed reasoning
     void toolCallStarted(const QString &id, const QString &title, const QString &kind);
     void toolCallUpdated(const QString &id, const QString &status, const QString &output);
@@ -259,6 +290,14 @@ signals:
     void agentVersionChanged(const QString &oldVersion, const QString &newVersion);
     // After a relaunch, the previously active session was re-opened.
     void sessionRestored(const QString &sessionId);
+    // Resuming a non-ACP session (source != acp) cannot be restored by Hermes
+    // session/resume — it silently created an ephemeral session and returned
+    // no id. Consiglio opened a fresh ACP session instead; `oldId` is the row
+    // whose transcript could not be reloaded.
+    void sessionRecreated(const QString &oldId);
+    // The agent is about to replay the session history for a reconnect restore
+    // (emitted before session/resume or session/load is sent).
+    void sessionRestoreStarted(const QString &sessionId);
     // A runQuietCommand() finished: `output` is the agent's reply text.
     void quietCommandFinished(const QString &command, const QString &output, bool ok, int token);
     void configOptionsChanged();
@@ -273,7 +312,7 @@ private slots:
 
 private:
     enum class ReqKind { Initialize, NewSession, ResumeSession, LoadSession, ListSessions, Prompt,
-                         QuietPrompt, SetConfigOption, SetMode, ForkSession };
+                         QuietPrompt, SetConfigOption, SetMode, SetModel, ForkSession };
 
     bool launchInternal();
     void stopProcess();
@@ -297,6 +336,9 @@ private:
     void finishQuiet(bool ok);
     void parseSessionConfig(const QJsonObject &result);
     void parseConfigOptions(const QJsonArray &options);
+    void rememberSessionConfig();
+    void restoreSessionConfig(const QString &sessionId);
+    void synthesizeModelConfigOption();
     static QString idKey(const QJsonValue &id);
 
     QPointer<AcpTransport> m_transport;
@@ -323,14 +365,26 @@ private:
     QList<ConfigOption> m_configOptions;
     QList<SessionMode> m_modes;
     QString m_currentMode;
+    QString m_currentModelId;
+    bool m_openedExisting = false;     // last open was resume/load, not session/new
     QList<AuthMethod> m_authMethods;
+    // Last catalogue seen for the active session id, kept across an unexpected
+    // agent exit so the reconnect resume can restore the toolbar pickers.
+    QList<ConfigOption> m_savedConfigOptions;
+    QList<SessionMode> m_savedModes;
+    QString m_savedMode;
+    QStringList m_savedModels;
+    QString m_savedModelId;
+    QString m_savedSessionId;
     // Pending optimistic config changes: request id -> (configId, previous, new).
-    struct ConfigChange { QString id; QString previous; QString value; bool mode = false; };
+    struct ConfigChange { QString id; QString previous; QString value; bool mode = false; bool fallbackTried = false; };
     QMap<QString, ConfigChange> m_configChanges;
+    bool hasPendingModelChange() const;
 
     // Quiet (hidden) slash commands.
-    struct QuietJob { QString text; int token = 0; };
+    struct QuietJob { QString text; int token = 0; bool urgent = false; };
     QList<QuietJob> m_quietQueue;
+    bool m_quietUrgent = false;
     QString m_quietCommand;
     QString m_quietOutput;
     int m_quietReqId = -1;
@@ -358,6 +412,7 @@ private:
     int m_restartMaxAttempts = 6;
     int m_restartAttempt = 0;
     QString m_restoreSessionId;        // session to re-open once reconnected
+    QString m_recreatedFrom;           // old session id when resume falls back to session/new
     QString m_restoreCwd;
     QTimer *m_restartTimer = nullptr;
 

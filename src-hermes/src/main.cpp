@@ -2,11 +2,21 @@
 #include <QCoreApplication>
 #include <QCommandLineParser>
 #include <cstdio>
+#ifdef Q_OS_WIN
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#else
+#include <unistd.h>
+#endif
 #include <QIcon>
+#include <QSettings>
 
 #include "appsandbox.h"
+#include "confighistory.h"
 #include "hermessetupdialog.h"
 #include "hermescli.h"
+#include "hermesconfig.h"
 #include "localmodel.h"
 #include "mainwindow.h"
 #include "theme.h"
@@ -20,6 +30,10 @@ int main(int argc, char *argv[]) {
     app.setOrganizationName(QStringLiteral("Aniviza"));
     app.setApplicationVersion(QStringLiteral(CONSIGLIO_HERMES_VERSION));
     app.setWindowIcon(QIcon(QStringLiteral(":/logo.svg")));
+    // Keep Consiglio's settings in an explicit INI file on every platform:
+    // ConfigHistory versions that file, and native backends (macOS plist,
+    // Windows registry) do not expose a synchronously writable settings file.
+    QSettings::setDefaultFormat(QSettings::IniFormat);
 
     QString sandboxDir;
     QStringList remaining;
@@ -77,11 +91,39 @@ int main(int argc, char *argv[]) {
             std::fprintf(stderr, "error: %s\n", qPrintable(error));
             return 1;
         }
-        if (!LocalModel::configureHermes(HermesCli::executable(), &error, say)) {
-            std::fprintf(stderr, "error: %s\n", qPrintable(error));
+        say(QStringLiteral("local model ready: %1").arg(LocalModel::baseUrl()));
+        // Pointing Hermes at it changes Hermes's config: show the exact
+        // changes and ask (on a terminal only); back config.yaml up first.
+        const auto result = HermesConfig::applySync(LocalModel::hermesSettings(),
+            [&](const QList<HermesConfig::Change> &changes) {
+                std::printf("\nThis would change Hermes's config (%s):\n%s\n",
+                            qPrintable(HermesConfig::configPath()), qPrintable(HermesConfig::describe(changes)));
+                if (!isatty(fileno(stdin))) {
+                    std::printf("Not a terminal, so nothing was changed. Use Settings › Connect a Local Model, "
+                                "or rerun this from a terminal.\n");
+                    return false;
+                }
+                std::printf("A backup is saved first. Apply? [y/N] ");
+                std::fflush(stdout);
+                char line[16] = {0};
+                if (!std::fgets(line, sizeof line, stdin)) return false;
+                return line[0] == 'y' || line[0] == 'Y';
+            });
+        switch (result.outcome) {
+        case HermesConfig::Outcome::Applied:
+            say(result.backupPath.isEmpty() ? QStringLiteral("Hermes default for new sessions now uses the local model.")
+                                            : QStringLiteral("Hermes default for new sessions now uses the local model (backup: %1).").arg(result.backupPath));
+            return 0;
+        case HermesConfig::Outcome::Unchanged:
+            say(QStringLiteral("Hermes already uses the local model."));
+            return 0;
+        case HermesConfig::Outcome::Cancelled:
+            say(QStringLiteral("Hermes's config was not changed."));
+            return 0;
+        case HermesConfig::Outcome::Failed:
+            std::fprintf(stderr, "error: %s\n", qPrintable(result.error));
             return 1;
         }
-        say(QStringLiteral("local model ready: %1").arg(LocalModel::baseUrl()));
         return 0;
     }
     if (parser.isSet(QStringLiteral("remove-local-model"))) {
@@ -93,13 +135,25 @@ int main(int argc, char *argv[]) {
     // Style, palette, stylesheet and font all come from the theme tokens.
     Theme::instance().apply(&app);
 
-    // First run: find an existing Hermes and ask before anything is installed
-    // or changed. Skipped when --hermes names an executable explicitly, and in
-    // sandbox mode (the official installer must not touch the real home).
-    if (!sandbox && !parser.isSet(hermesOpt)) HermesSetupDialog::runIfNeeded();
+    // Startup ordering: if a configuration already exists but is not yet
+    // versioned, commit/write the initial snapshot BEFORE anything (setup
+    // dialog, main window, config writes) can modify it. The notice is shown
+    // by the main window once it opens.
+    ConfigHistory::instance().ensureInitialized();
+
+    // First run, and any launch where no hermes resolves: find an existing
+    // Hermes and ask before anything is installed or changed. Skipped when
+    // --hermes names an executable explicitly. In sandbox mode it only appears
+    // when no hermes resolves, and an install stays inside the sandbox.
+    bool installedNow = false;
+    if (!parser.isSet(hermesOpt)) HermesSetupDialog::runIfNeeded(nullptr, &installedNow);
 
     MainWindow::Options options;
     options.executable = parser.value(hermesOpt);
+    // CLI and terminal actions (provider setup, model wizard, doctor, config)
+    // run the same hermes as the agent.
+    HermesCli::setRunExecutable(options.executable);
+    options.offerProviderSetup = installedNow;
     MainWindow window(options);
     window.show();
     return app.exec();

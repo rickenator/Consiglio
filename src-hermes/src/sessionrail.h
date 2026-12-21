@@ -20,8 +20,12 @@ public:
 
     QString workspace() const { return m_workspace; }
     void setWorkspace(const QString &dir);
+    // Clear host label in the rail: which machine runs Hermes for this window.
+    void setHost(const QString &name, bool remote);
+    QString hostLabelText() const;
     // Disable starting/resuming while Hermes isn't connected.
     void setConnected(bool connected);
+    void setActiveDotState(const QString &state);
     // Message shown when the list is empty ("No previous sessions", …).
     void setEmptyMessage(const QString &message);
     int sessionCount() const;
@@ -32,6 +36,8 @@ signals:
     void resumeRequested(const QString &sessionId, const QString &cwd);
     // Emitted when the user picks a workspace directory — refresh the list.
     void dirChanged(const QString &cwd);
+    // The workspace button asks the window for the unified Locations picker.
+    void chooseWorkspaceRequested();
 
 public slots:
     // Show/hide the live-session card.
@@ -48,6 +54,7 @@ private:
     QString m_activeId;
     bool m_connected = false;
     QPushButton *m_workspaceBtn = nullptr;
+    ui::ElidedLabel *m_hostLabel = nullptr;
     QPushButton *m_newBtn = nullptr;
     QFrame *m_activeCard = nullptr;
     ui::StatusDot *m_activeDot = nullptr;

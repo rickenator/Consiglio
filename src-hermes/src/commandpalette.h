@@ -35,6 +35,17 @@ public:
     void closeOverlay();
     bool isOpen() const { return isVisible(); }
 
+    // Slash suggestion menu anchored above the composer: the composer keeps
+    // keyboard focus and owns the typed text; the palette only mirrors the
+    // query and shows matches. No dim backdrop, no search field, no focus grab.
+    void openComposer(const QString &query, const QRect &anchorInParent);
+    // Refresh a composer-mode menu (same visibility, new query/anchor).
+    void updateComposer(const QString &query, const QRect &anchorInParent);
+    bool composerMode() const { return m_composerMode; }
+    bool lastActionFromComposer() const { return m_lastActionFromComposer; }
+    void resetLastActionFromComposer() { m_lastActionFromComposer = false; }
+    void stepSelection(int delta) { moveSelection(delta); }
+
     // For tests: ids currently listed (in order) for the current query.
     QStringList visibleIds() const;
     void setQuery(const QString &query);
@@ -42,6 +53,11 @@ public:
 
 signals:
     void actionSelected(const QString &id);
+    // The palette was dismissed (Esc, click outside) without running anything.
+    // Carries the typed text so a composer slash line can be put back.
+    void cancelled(const QString &query);
+    // A composer-mode suggestion menu closed (Esc, click-away, selection).
+    void composerMenuClosed();
 
 protected:
     bool eventFilter(QObject *obj, QEvent *event) override;
@@ -57,6 +73,7 @@ private:
     void selectFirst();
 
     QWidget *m_sheet = nullptr;
+    QWidget *m_searchRow = nullptr;
     QLabel *m_searchIcon = nullptr;
     QLineEdit *m_filter = nullptr;
     QListView *m_list = nullptr;
@@ -64,4 +81,7 @@ private:
     QLabel *m_footer = nullptr;
     QLabel *m_count = nullptr;
     QList<PaletteAction> m_actions;
+    bool m_composerMode = false;
+    bool m_lastActionFromComposer = false;
+    QRect m_anchor;
 };
