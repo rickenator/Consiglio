@@ -7,6 +7,7 @@
 #include "locations.h"
 
 class QCheckBox;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -37,13 +38,26 @@ public:
     QSpinBox *portSpin() const { return m_port; }
     QLineEdit *pathEdit() const { return m_path; }
     QCheckBox *saveCheck() const { return m_save; }
+    QPushButton *scanButton() const { return m_scan; }
+    QComboBox *foundHostsCombo() const { return m_foundHosts; }
+    QLabel *scanStatusLabel() const { return m_scanStatus; }
+    // Probe these instead of LocalProvider::lanHosts() (tests / embedders).
+    void setScanTargetsForTests(const QStringList &hosts, const QList<quint16> &ports);
 
 private:
+    void scanLocalNetwork();
+
     QLineEdit *m_host = nullptr;
     QLineEdit *m_user = nullptr;
     QSpinBox *m_port = nullptr;
     QLineEdit *m_path = nullptr;
     QCheckBox *m_save = nullptr;
+    QPushButton *m_scan = nullptr;
+    QLabel *m_scanStatus = nullptr;
+    QComboBox *m_foundHosts = nullptr;
+    QStringList m_scanHostsOverride;
+    QList<quint16> m_scanPortsOverride;
+    bool m_scanning = false;
     Spec m_spec;
 };
 

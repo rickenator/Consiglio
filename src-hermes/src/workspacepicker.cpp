@@ -1,11 +1,13 @@
 #include "workspacepicker.h"
 
 #include "locations.h"
+#include "localprovider.h"
 #include "remotemount.h"
 #include "theme.h"
 #include "uiutil.h"
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
@@ -73,8 +75,55 @@ ConnectDialog::ConnectDialog(QWidget *parent) : QDialog(parent) {
     form->addRow(tr("Host"), hostRow);
     form->addRow(tr("User"), m_user);
     form->addRow(tr("Remote path"), m_path);
+
+    // Optional LAN discovery: only on explicit click, only TCP SSH banners.
+    auto *scanRow = new QWidget(this);
+    auto *scanLayout = new QVBoxLayout(scanRow);
+    scanLayout->setContentsMargins(0, 0, 0, 0);
+    scanLayout->setSpacing(Theme::instance().px(4));
+    auto *scanLine = new QHBoxLayout();
+    scanLine->setContentsMargins(0, 0, 0, 0);
+    scanLine->setSpacing(Theme::instance().px(6));
+    m_scan = new QPushButton(tr("Scan local network"), scanRow);
+    m_scan->setObjectName(QStringLiteral("connectScan"));
+    ui::describe(m_scan, tr("Scan local network"),
+                 tr("Probe this computer's local network for SSH servers on ports 22 and 2222"));
+    scanLine->addWidget(m_scan);
+    m_scanStatus = new QLabel(tr("Optional: find SSH servers on your local network."), scanRow);
+    m_scanStatus->setObjectName(QStringLiteral("connectScanStatus"));
+    m_scanStatus->setProperty("role", "faint");
+    m_scanStatus->setWordWrap(true);
+    scanLine->addWidget(m_scanStatus, 1);
+    scanLayout->addLayout(scanLine);
+    m_foundHosts = new QComboBox(scanRow);
+    m_foundHosts->setObjectName(QStringLiteral("connectFoundHosts"));
+    ui::describe(m_foundHosts, tr("Found SSH servers"),
+                 tr("SSH servers found on the local network; choose one to fill Host and Port"));
+    m_foundHosts->setVisible(false);
+    scanLayout->addWidget(m_foundHosts);
+    form->addRow(QString(), scanRow);
+
     form->addRow(QString(), m_save);
     outer->addLayout(form);
+    connect(m_scan, &QPushButton::clicked, this, &ConnectDialog::scanLocalNetwork);
+    connect(m_foundHosts, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        const QString endpoint = m_foundHosts->itemData(idx).toString();
+        if (endpoint.isEmpty()) return;
+        QString host = endpoint;
+        int port = 22;
+        const int colon = endpoint.lastIndexOf(QLatin1Char(':'));
+        if (colon > 0) {
+            bool ok = false;
+            const int parsed = endpoint.mid(colon + 1).toInt(&ok);
+            if (ok && parsed > 0 && parsed <= 65535) {
+                port = parsed;
+                host = endpoint.left(colon);
+            }
+        }
+        m_host->setText(host);
+        m_port->setValue(port);
+        m_scanStatus->setText(tr("Selected %1 on port %2.").arg(host).arg(port));
+    });
 
     auto *hint = new QLabel(tr("sshfs connects in batch mode, so it needs a key: run `ssh-copy-id host` once. "
                                "Mounts are user-space and live under Consiglio’s own data directory."),
@@ -93,6 +142,37 @@ ConnectDialog::ConnectDialog(QWidget *parent) : QDialog(parent) {
     ui::describe(m_user, tr("SSH user"), tr("Optional user name; leave blank to use your own"));
     ui::describe(m_port, tr("SSH port"), tr("SSH port, 22 by default"));
     ui::describe(m_path, tr("Remote path"), tr("Folder to mount from the server"));
+}
+
+void ConnectDialog::setScanTargetsForTests(const QStringList &hosts, const QList<quint16> &ports) {
+    m_scanHostsOverride = hosts;
+    m_scanPortsOverride = ports;
+}
+
+void ConnectDialog::scanLocalNetwork() {
+    if (m_scanning) return;
+    m_scanning = true;
+    m_scan->setEnabled(false);
+    m_scanStatus->setText(tr("Scanning local network for SSH servers…"));
+    m_foundHosts->clear();
+    m_foundHosts->setVisible(false);
+    const QStringList hosts = m_scanHostsOverride.isEmpty() ? LocalProvider::lanHosts()
+                                                             : m_scanHostsOverride;
+    const QList<quint16> ports = m_scanPortsOverride.isEmpty()
+                                     ? QList<quint16>{22, 2222}
+                                     : m_scanPortsOverride;
+    Locations::scanSshHosts(hosts, ports, this, [this](const QStringList &found) {
+        m_scanning = false;
+        m_scan->setEnabled(true);
+        m_scan->setText(tr("Scan again"));
+        if (found.isEmpty()) {
+            m_scanStatus->setText(tr("No SSH servers found on the local network."));
+            return;
+        }
+        m_scanStatus->setText(tr("Found %1 SSH server(s). Choose one or type a host.").arg(found.size()));
+        for (const QString &endpoint : found) m_foundHosts->addItem(endpoint, endpoint);
+        m_foundHosts->setVisible(true);
+    });
 }
 
 void ConnectDialog::accept() {

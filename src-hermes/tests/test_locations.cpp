@@ -17,6 +17,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -29,6 +30,8 @@
 #include <QScopedPointer>
 #include <QSettings>
 #include <QSpinBox>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -546,6 +549,28 @@ private slots:
         QCOMPARE(s.remotePath, QStringLiteral("/srv/app"));
         QCOMPARE(s.options, QStringLiteral("-p 2222"));
         QVERIFY(!s.saveBookmark);
+    }
+
+    void connectDialogScanFindsSshServer() {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        connect(&server, &QTcpServer::newConnection, &server, [&server]() {
+            while (QTcpSocket *s = server.nextPendingConnection()) {
+                s->write("SSH-2.0-ConsiglioTest\r\n");
+                s->flush();
+            }
+        });
+        ConnectDialog dlg;
+        dlg.setScanTargetsForTests({QStringLiteral("127.0.0.1")},
+                                   {static_cast<quint16>(server.serverPort())});
+        dlg.scanButton()->click();
+        QComboBox *combo = dlg.foundHostsCombo();
+        QTRY_VERIFY_WITH_TIMEOUT(!combo->isHidden() && combo->count() == 1, 4000);
+        const QString expected = QStringLiteral("127.0.0.1:%1").arg(server.serverPort());
+        QCOMPARE(combo->itemData(0).toString(), expected);
+        combo->activated(0);
+        QCOMPARE(dlg.hostEdit()->text(), QStringLiteral("127.0.0.1"));
+        QCOMPARE(dlg.portSpin()->value(), int(server.serverPort()));
     }
 
     // ── Workspace affinity rule ──────────────────────────────────────────

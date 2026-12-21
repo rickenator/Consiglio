@@ -12,6 +12,11 @@
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QTcpSocket>
+#include <QTimer>
+
+#include <algorithm>
+#include <memory>
 
 namespace {
 QString g_sshConfig;
@@ -414,6 +419,69 @@ QList<Location> Locations::discover(const QString &activeHostId) {
     out.append(connectLocation());
     out += bookmarks();
     return out;
+}
+
+// ─── Optional LAN SSH discovery (explicit scan, never automatic) ──────────
+
+void Locations::scanSshHosts(const QStringList &hosts, const QList<quint16> &ports,
+                             QObject *context,
+                             std::function<void(const QStringList &endpoints)> done,
+                             int timeoutMs) {
+    if (!context) return;
+    struct State {
+        int pending = 0;
+        bool finished = false;
+        QStringList found;
+    };
+    auto state = std::make_shared<State>();
+    if (hosts.isEmpty() || ports.isEmpty()) {
+        QTimer::singleShot(0, context, [done]() { if (done) done({}); });
+        return;
+    }
+    auto finishIfDone = [state, done]() {
+        if (state->finished || state->pending != 0) return;
+        state->finished = true;
+        std::sort(state->found.begin(), state->found.end());
+        if (done) done(state->found);
+    };
+    for (const QString &host : hosts) {
+        const QString h = host.trimmed();
+        if (h.isEmpty()) continue;
+        for (quint16 port : ports) {
+            ++state->pending;
+            auto *sock = new QTcpSocket(context);
+            auto *timer = new QTimer(sock);
+            timer->setSingleShot(true);
+            auto finishedForSocket = std::make_shared<bool>(false);
+            auto banner = std::make_shared<QByteArray>();
+            auto complete = [sock, timer, finishedForSocket, state, finishIfDone]() {
+                if (*finishedForSocket) return;
+                *finishedForSocket = true;
+                timer->stop();
+                sock->abort();
+                sock->deleteLater();
+                --state->pending;
+                finishIfDone();
+            };
+            QObject::connect(sock, &QTcpSocket::readyRead, sock,
+                             [sock, h, port, state, banner, complete]() {
+                banner->append(sock->readAll());
+                if (banner->contains("SSH-")) {
+                    state->found << (port == 22 ? h : QStringLiteral("%1:%2").arg(h).arg(port));
+                    complete();
+                }
+            });
+            QObject::connect(sock, &QTcpSocket::errorOccurred, sock, [complete](QAbstractSocket::SocketError) {
+                complete();
+            });
+            QObject::connect(sock, &QTcpSocket::disconnected, sock, [complete]() {
+                complete();
+            });
+            QObject::connect(timer, &QTimer::timeout, sock, [complete]() { complete(); });
+            timer->start(timeoutMs);
+            sock->connectToHost(h, port);
+        }
+    }
 }
 
 // ─── Bookmarks ────────────────────────────────────────────────────────────

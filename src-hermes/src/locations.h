@@ -3,8 +3,11 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 #include "hostmanager.h"
+
+class QObject;
 
 // One entry in the unified filesystem locations model. The model is
 // independent of the active Hermes host: it describes what the Files pane
@@ -76,6 +79,15 @@ public:
     static QList<Location> sshfsMounts();
     static QList<Location> bookmarks();
     static Location connectLocation();
+
+    // Optional explicit LAN scan: TCP-connect to each host/port and keep the
+    // ones that send an SSH banner ("SSH-..."). Returns endpoints as "host"
+    // for port 22 or "host:port" otherwise. No credentials, no login attempt;
+    // sockets are children of `context`, so destroying it cancels the scan.
+    static void scanSshHosts(const QStringList &hosts, const QList<quint16> &ports,
+                             QObject *context,
+                             std::function<void(const QStringList &endpoints)> done,
+                             int timeoutMs = 600);
 
     // Pure parsers (pin them in tests).
     static QStringList parseSshConfigHosts(const QString &text);
