@@ -80,6 +80,18 @@ public:
     static QList<Location> bookmarks();
     static Location connectLocation();
 
+    // Fleet-global shared store. Every fleet host exposes the same user path
+    // (~/fleet-share -> apex NFS export); any Hermes host can read it.
+    // CONSIGLIO_FLEET_SHARE overrides the root (tests / non-fleet hosts).
+    static QString fleetShareRoot();
+    static bool fleetShareAvailable();
+    static Location fleetShareLocation();
+    // Copy `localDir` into <root>/consiglio-shares/<hostName>/<basename> and
+    // return that shared path (same string on every fleet host). The source
+    // directory is copied; this is a snapshot, not a live mirror.
+    static QString stageToFleetShare(const QString &localDir, const QString &hostName,
+                                     QString *error = nullptr);
+
     // Optional explicit LAN scan: TCP-connect to each host/port and keep the
     // ones that send an SSH banner ("SSH-..."). Returns endpoints as "host"
     // for port 22 or "host:port" otherwise. No credentials, no login attempt;

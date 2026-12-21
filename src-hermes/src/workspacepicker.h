@@ -93,6 +93,7 @@ public:
     bool isRemoteLocation() const { return m_currentRemote; }
     QString messageText() const;
     QPushButton *switchButton() const { return m_switch; }
+    QPushButton *shareFleetButton() const { return m_shareFleet; }
     void selectLocationById(const QString &id);
     bool goToPath(const QString &path);     // path on the selected location
     void chooseCurrent();                   // evaluate affinity and accept when allowed
@@ -110,6 +111,7 @@ private:
     void updateAffinityHint();
     void setMessage(const QString &text, bool error = false);
     void acceptSwitchToLocal();
+    void shareCurrentOnFleet();
 
     HostProfile m_host;
     QList<Location> m_locationsData;
@@ -120,6 +122,7 @@ private:
     QLabel *m_message = nullptr;
     QLineEdit *m_pathEdit = nullptr;
     QPushButton *m_switch = nullptr;
+    QPushButton *m_shareFleet = nullptr;
     QPushButton *m_choose = nullptr;
     QPushButton *m_up = nullptr;
     bool m_currentRemote = false;

@@ -43,7 +43,7 @@ QString humanSize(qint64 bytes) {
 }
 
 QString sectionOfKind(const QString &kind) {
-    if (kind == QLatin1String("place")) return QStringLiteral("Places");
+    if (kind == QLatin1String("place") || kind == QLatin1String("fleet")) return QStringLiteral("Places");
     if (kind == QLatin1String("device")) return QStringLiteral("Devices");
     if (kind == QLatin1String("hermes") || kind == QLatin1String("ssh")) return QStringLiteral("Hosts");
     if (kind == QLatin1String("fstab") || kind == QLatin1String("mount")) return QStringLiteral("Mounts & Shares");
@@ -368,7 +368,8 @@ void FilePane::openLocation(const Location &loc) {
         openConnectDialog();
         return;
     }
-    if (kind == QLatin1String("place") || kind == QLatin1String("device")) {
+    if (kind == QLatin1String("place") || kind == QLatin1String("device")
+        || kind == QLatin1String("fleet")) {
         if (!loc.path.isEmpty()) setRoot(loc.path);
         refreshLocations();
         return;
