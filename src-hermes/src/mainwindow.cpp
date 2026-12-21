@@ -5448,7 +5448,7 @@ void MainWindow::onPathSelected(const QString &path) {
         const QString rel = relativeToCwd(cwd(), path);
         if (!rel.isEmpty() && !rel.startsWith(QLatin1String(".."))) insert = QStringLiteral("./") + rel;
     }
-    // m_filePickerColumn is just after the inserted "/"; the "/" itself (and a
-    // "." before it for "./") is replaced along with the path.
-    m_chat->insertPathAt(qMax(0, m_filePickerColumn - 1), insert, m_filePickerRelative);
+    // m_filePickerColumn is the exact cursor column where the picker opened;
+    // the chosen path is inserted there.
+    m_chat->insertPathAt(m_filePickerColumn, insert);
 }

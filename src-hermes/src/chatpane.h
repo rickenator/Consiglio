@@ -255,11 +255,9 @@ signals:
     void commandMenuNavigate(int delta);
     void commandMenuTrigger();
     void commandMenuDismissed();
-    // Reserved for an explicit file-system picker trigger: carries the cursor
-    // column and whether the path is relative to cwd ("./"). MainWindow wires
-    // this to the remote-aware FilePicker; no composer gesture emits it yet
-    // because a slash inside prose deliberately stays plain text (#117), so
-    // Phase 1 leaves the trigger for a later explicit action (e.g. a menu item).
+    // Opens the remote-aware FilePicker at the cursor position for an explicit
+    // insert action (the composer path button); carries the exact cursor column
+    // and whether inserted paths should be relative to the workspace cwd.
     void filePathRequested(int column, bool relative);
     void stopRequested();
     void quickActionTriggered(const QString &id);
@@ -270,11 +268,9 @@ signals:
 public slots:
     void appendUserMessage(const QString &text);
     void appendNotice(const QString &text, ChatBlock::Level level = ChatBlock::Info);
-    // Insert `path` into the composer at `column` (where the "/" was typed),
-    // replacing that character, then return focus to the composer. When
-    // `replaceDot` is true the user typed "./" — the dot before the "/" is also
-    // replaced (the whole "./" becomes the chosen path).
-    void insertPathAt(int column, const QString &path, bool replaceDot = false);
+    // Insert `path` into the composer at `column` (the cursor position where the
+    // explicit path button opened the picker), then return focus to the composer.
+    void insertPathAt(int column, const QString &path);
     void appendAgentChunk(const QString &text);
     // Inline ACP image content blocks: attach to the active agent block, or to
     // the tool card with this id. Data is raw decoded image bytes.
@@ -401,6 +397,7 @@ private:
     QTimer *m_linkToastTimer = nullptr;
     QToolButton *m_sendBtn = nullptr;
     QToolButton *m_commandsBtn = nullptr;
+    QToolButton *m_pathBtn = nullptr;
     SpellChecker *m_spellChecker = nullptr;
     SpellHighlighter *m_spellHighlighter = nullptr;
     ui::ElidedLabel *m_hint = nullptr;

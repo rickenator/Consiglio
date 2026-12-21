@@ -1329,6 +1329,9 @@ void ChatPane::setupUI() {
     m_commandsBtn = ui::iconButton("command", ui::withShortcut(tr("Commands"), QKeySequence(Qt::CTRL | Qt::Key_K)),
                                    m_composerCard, "composerTool", 17);
     row->addWidget(m_commandsBtn);
+    m_pathBtn = ui::iconButton("folder-open", tr("Insert file or folder path"),
+                               m_composerCard, "composerTool", 17);
+    row->addWidget(m_pathBtn);
     m_spinner = new ui::Spinner(m_composerCard, 14);
     m_spinner->setVisible(false);
     row->addWidget(m_spinner);
@@ -1358,6 +1361,10 @@ void ChatPane::setupUI() {
         else submit();
     });
     connect(m_commandsBtn, &QToolButton::clicked, this, &ChatPane::commandsButtonClicked);
+    connect(m_pathBtn, &QToolButton::clicked, this, [this]() {
+        if (m_input->isReadOnly()) return;
+        emit filePathRequested(m_input->textCursor().position(), true);
+    });
 
     // ── Selection action bubble (floating over the transcript) ──
     m_selBubble = new QFrame(this);
@@ -1425,6 +1432,7 @@ void ChatPane::restyle() {
     const auto &tk = t.tokens();
     m_emptyLogo->setPixmap(QIcon(QStringLiteral(":/logo.svg")).pixmap(m_emptyLogo->size()));
     m_commandsBtn->setIcon(t.icon("command"));
+    m_pathBtn->setIcon(t.icon("folder-open"));
     if (m_quoteIcon) m_quoteIcon->setPixmap(t.pixmap(QStringLiteral("message-square-plus"), t.px(15), tk.accent));
     if (m_quoteRemoveBtn) m_quoteRemoveBtn->setIcon(t.icon(QStringLiteral("x")));
     if (m_selQuoteBtn) m_selQuoteBtn->setIcon(t.icon(QStringLiteral("message-square-plus"), tk.accent));
@@ -2156,19 +2164,14 @@ void ChatPane::closeActiveBlocks() {
     if (m_activeAgent) { m_activeAgent->finalize(); m_activeAgent = nullptr; }
 }
 
-void ChatPane::insertPathAt(int column, const QString &path, bool replaceDot) {
-    // The "/" that triggered the picker was never inserted (the eventFilter
-    // swallowed it), so the composer text is exactly as it was before the key
-    // press. Insert the chosen path at the recorded cursor position — the spot
-    // where the user typed the "/" — then return focus to the composer. When
-    // replaceDot is true the user typed "./": the dot before the "/" is also
-    // replaced, so the whole "./" becomes the chosen path.
+void ChatPane::insertPathAt(int column, const QString &path) {
+    // Insert the chosen path at the exact cursor column recorded when the
+    // explicit path button opened the picker, then return focus to the composer.
     const QString text = m_input->toPlainText();
     const int pos = qBound(0, column, text.length());
-    const int start = (replaceDot && pos > 0) ? pos - 1 : pos;
-    m_input->setPlainText(text.left(start) + path + text.mid(pos));
+    m_input->setPlainText(text.left(pos) + path + text.mid(pos));
     QTextCursor c = m_input->textCursor();
-    c.setPosition(start + path.length());
+    c.setPosition(pos + path.length());
     m_input->setTextCursor(c);
     m_input->setFocus();
 }

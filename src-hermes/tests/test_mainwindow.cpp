@@ -11,6 +11,7 @@
 #include "hermessetupdialog.h"
 #include "hostmanager.h"
 #include "workspacepicker.h"
+#include "filepicker.h"
 #include "commanddialog.h"
 #include "commandui.h"
 #include "settingsdialog.h"
@@ -2127,6 +2128,50 @@ private slots:
         QTest::keyClick(input, Qt::Key_Escape);
         QVERIFY(!w->palette()->isOpen());
         QCOMPARE(input->toPlainText(), QStringLiteral("/title Another name"));
+    }
+
+    void composerPathButtonOpensPickerAndInsertsAtCursor() {
+        QScopedPointer<MainWindow> w(makeWindow());
+        QVERIFY(waitDiscovered(w.data()));
+        QTemporaryDir ws;
+        QVERIFY(ws.isValid());
+        QFile f(ws.filePath(QStringLiteral("note.txt")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("hello\n");
+        f.close();
+        w->applyWorkspace(ws.path(), HostManager::active());
+
+        auto *ch = w->chat();
+        ch->setComposerText(QStringLiteral("open  please"));
+        auto *input = ch->findChild<QPlainTextEdit *>(QStringLiteral("composerInput"));
+        QVERIFY(input);
+        QTextCursor cur = input->textCursor();
+        cur.setPosition(5);   // between "open " and the second space
+        input->setTextCursor(cur);
+
+        QToolButton *pathBtn = nullptr;
+        for (auto *b : ch->findChildren<QToolButton *>())
+            if (b->toolTip().contains(QStringLiteral("Insert file or folder path"))) pathBtn = b;
+        QVERIFY(pathBtn);
+        pathBtn->click();
+
+        auto *picker = w->findChild<FilePicker *>();
+        QVERIFY(picker);
+        QVERIFY(picker->isVisible());
+        QListWidgetItem *row = nullptr;
+        for (int i = 0; i < picker->listWidget()->count(); ++i) {
+            if (picker->listWidget()->item(i)->text() == QStringLiteral("note.txt")) {
+                row = picker->listWidget()->item(i);
+                break;
+            }
+        }
+        QVERIFY(row);
+        picker->listWidget()->setCurrentItem(row);
+        picker->onRunHighlighted();
+
+        QCOMPARE(ch->composerText(), QStringLiteral("open ./note.txt please"));
+        QVERIFY(!picker->isVisible());
+        QVERIFY(input->hasFocus());
     }
 
     // #197: a message that starts with "/" is still the user's own text; the
