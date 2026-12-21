@@ -3,6 +3,7 @@
 #include "remotemount.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -393,10 +394,98 @@ Location Locations::connectLocation() {
     return loc;
 }
 
+QString Locations::fleetShareRoot() {
+    const QString env = qEnvironmentVariable("CONSIGLIO_FLEET_SHARE").trimmed();
+    if (!env.isEmpty()) return QDir::cleanPath(env);
+    return QDir::cleanPath(QDir::home().filePath(QStringLiteral("fleet-share")));
+}
+
+bool Locations::fleetShareAvailable() {
+    const QString root = fleetShareRoot();
+    return QFileInfo(root).exists() && QFileInfo(QDir(root).filePath(QStringLiteral("consiglio-shares"))).isDir();
+}
+
+Location Locations::fleetShareLocation() {
+    Location loc;
+    loc.id = QStringLiteral("fleet:share");
+    loc.kind = QStringLiteral("fleet");
+    loc.label = QStringLiteral("Fleet share");
+    loc.badge = QStringLiteral("All hosts");
+    loc.path = QDir(fleetShareRoot()).filePath(QStringLiteral("consiglio-shares"));
+    loc.local = true;
+    loc.detail = QStringLiteral("Fleet-wide shared folder (%1) visible to every Hermes host")
+                     .arg(fleetShareRoot());
+    return loc;
+}
+
+QString Locations::stageToFleetShare(const QString &localDir, const QString &hostName,
+                                     QString *error) {
+    if (error) error->clear();
+    const QString source = QDir::cleanPath(localDir);
+    if (source.isEmpty() || !QFileInfo(source).isDir()) {
+        if (error) *error = QStringLiteral("Local folder not found: %1").arg(source);
+        return {};
+    }
+    if (!fleetShareAvailable()) {
+        if (error)
+            *error = QStringLiteral("Fleet share not available at %1 — is the fleet NFS share mounted?")
+                         .arg(fleetShareRoot());
+        return {};
+    }
+    QString host = hostName.trimmed();
+    host.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]")), QStringLiteral("_"));
+    if (host.isEmpty()) host = QStringLiteral("local");
+    const QString base = QFileInfo(source).fileName();
+    if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")) {
+        if (error) *error = QStringLiteral("Cannot share that folder.");
+        return {};
+    }
+    const QString shares = QDir(fleetShareRoot()).filePath(QStringLiteral("consiglio-shares"));
+    const QString dest = QDir(shares).filePath(host + QLatin1Char('/') + base);
+    if (QFileInfo(source).canonicalFilePath() == QFileInfo(dest).canonicalFilePath()
+        || QDir::cleanPath(source) == QDir::cleanPath(dest)) {
+        if (error) *error = QStringLiteral("That folder is already the fleet share copy.");
+        return {};
+    }
+    if (!QDir().mkpath(QFileInfo(dest).absolutePath())) {
+        if (error) *error = QStringLiteral("Could not create %1").arg(QFileInfo(dest).absolutePath());
+        return {};
+    }
+    if (QDir(dest).exists() && !QDir(dest).removeRecursively()) {
+        if (error) *error = QStringLiteral("Could not replace the previous fleet copy at %1").arg(dest);
+        return {};
+    }
+    if (!QDir().mkpath(dest)) {
+        if (error) *error = QStringLiteral("Could not create %1").arg(dest);
+        return {};
+    }
+    QDirIterator it(source, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        const QFileInfo info = it.fileInfo();
+        const QString rel = QDir(source).relativeFilePath(info.absoluteFilePath());
+        const QString target = QDir(dest).filePath(rel);
+        if (info.isDir()) {
+            if (!QDir().mkpath(target)) {
+                if (error) *error = QStringLiteral("Could not copy folder %1").arg(target);
+                return {};
+            }
+        } else if (info.isSymLink()) {
+            QFile::link(info.symLinkTarget(), target);
+        } else if (!QFile::copy(info.absoluteFilePath(), target)) {
+            if (error) *error = QStringLiteral("Could not copy %1").arg(info.absoluteFilePath());
+            return {};
+        }
+    }
+    return dest;
+}
+
 QList<Location> Locations::discover(const QString &activeHostId) {
     QList<Location> out;
     out += localPlaces();
     out += localDevices();
+    if (fleetShareAvailable()) out.append(fleetShareLocation());
     const QList<Location> hosts = hermesHosts(activeHostId);
     out += hosts;
 

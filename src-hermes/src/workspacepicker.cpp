@@ -14,6 +14,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHostInfo>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -266,11 +267,16 @@ WorkspacePicker::WorkspacePicker(const HostProfile &host, const QString &current
     m_switch = new QPushButton(tr("Switch Hermes connection to This machine"), this);
     m_switch->setObjectName(QStringLiteral("pickerSwitchLocal"));
     m_switch->setVisible(false);
+    m_shareFleet = new QPushButton(tr("Share on fleet share"), this);
+    m_shareFleet->setObjectName(QStringLiteral("pickerShareFleet"));
+    m_shareFleet->setToolTip(tr("Copy this folder to the fleet-wide share (visible to every Hermes host)"));
+    m_shareFleet->setVisible(false);
     m_choose = new QPushButton(tr("Use This Folder"), this);
     m_choose->setObjectName(QStringLiteral("pickerChoose"));
     m_choose->setProperty("role", "primary");
     rowButtons->addWidget(m_up);
     rowButtons->addWidget(m_switch);
+    rowButtons->addWidget(m_shareFleet);
     rowButtons->addStretch(1);
     rowButtons->addWidget(m_choose);
     right->addLayout(rowButtons);
@@ -301,6 +307,7 @@ WorkspacePicker::WorkspacePicker(const HostProfile &host, const QString &current
     connect(m_choose, &QPushButton::clicked, this, &WorkspacePicker::chooseCurrent);
     connect(cancel, &QPushButton::clicked, this, &WorkspacePicker::reject);
     connect(m_switch, &QPushButton::clicked, this, &WorkspacePicker::acceptSwitchToLocal);
+    connect(m_shareFleet, &QPushButton::clicked, this, &WorkspacePicker::shareCurrentOnFleet);
     connect(m_pathEdit, &QLineEdit::returnPressed, this, [this]() {
         const QString typed = m_pathEdit->text().trimmed();
         if (!typed.isEmpty()) goToPath(typed);
@@ -345,7 +352,7 @@ void WorkspacePicker::buildLocations() {
     const auto &tk = t.tokens();
     QString lastSection;
     auto sectionOf = [](const Location &l) {
-        if (l.kind == QLatin1String("place")) return QStringLiteral("Places");
+        if (l.kind == QLatin1String("place") || l.kind == QLatin1String("fleet")) return QStringLiteral("Places");
         if (l.kind == QLatin1String("device")) return QStringLiteral("Devices");
         if (l.kind == QLatin1String("hermes") || l.kind == QLatin1String("ssh")) return QStringLiteral("Hosts");
         if (l.kind == QLatin1String("fstab") || l.kind == QLatin1String("mount")) return QStringLiteral("Mounts & Shares");
@@ -460,6 +467,7 @@ void WorkspacePicker::showLocation(const Location &loc) {
     m_failMessage.clear();
     m_message->clear();
     m_switch->setVisible(false);
+    m_shareFleet->setVisible(false);
     m_choose->setEnabled(true);
     m_entries->clear();
 
@@ -469,7 +477,8 @@ void WorkspacePicker::showLocation(const Location &loc) {
         return;
     }
     if (loc.kind == QLatin1String("place") || loc.kind == QLatin1String("device")
-        || loc.kind == QLatin1String("mount") || loc.kind == QLatin1String("fstab")) {
+        || loc.kind == QLatin1String("fleet") || loc.kind == QLatin1String("mount")
+        || loc.kind == QLatin1String("fstab")) {
         if (loc.kind == QLatin1String("fstab") && !loc.mounted && !loc.remote) {
             m_currentRemote = false;
             m_localRoot.clear();
@@ -659,17 +668,27 @@ bool WorkspacePicker::goToPath(const QString &path) {
 void WorkspacePicker::updateAffinityHint() {
     const QString path = currentPath();
     if (path.isEmpty() || m_mountFailed) return;
+    if (m_current.kind == QLatin1String("fleet")) {
+        setMessage(tr("Fleet share — visible to every Hermes host."), false);
+        m_switch->setVisible(false);
+        m_shareFleet->setVisible(false);
+        return;
+    }
     const WorkspacePlan plan = Locations::resolveWorkspace(
         m_host, m_currentRemote, m_current.destination, path);
     if (plan.status == WorkspacePlan::Incompatible) {
         setMessage(plan.message, true);
         m_switch->setVisible(plan.switchToLocalOffered);
+        m_shareFleet->setVisible(!m_currentRemote && !m_current.kind.isEmpty()
+                                 && Locations::fleetShareAvailable());
     } else if (plan.status == WorkspacePlan::MountRemote) {
         setMessage(plan.message, false);
         m_switch->setVisible(false);
+        m_shareFleet->setVisible(false);
     } else {
         setMessage(QString(), false);
         m_switch->setVisible(false);
+        m_shareFleet->setVisible(false);
     }
 }
 
@@ -686,6 +705,17 @@ void WorkspacePicker::chooseCurrent() {
     const QString path = currentPath();
     if (path.isEmpty() || m_mountFailed) {
         if (m_mountFailed) setMessage(m_failMessage, true);
+        return;
+    }
+    if (m_current.kind == QLatin1String("fleet")) {
+        m_result = Result();
+        m_result.accepted = true;
+        m_result.locationId = m_current.id;
+        m_result.path = path;
+        m_result.remotePath = path;
+        m_result.workspacePath = path;
+        m_result.label = m_current.label;
+        accept();
         return;
     }
     const WorkspacePlan plan = Locations::resolveWorkspace(
@@ -727,5 +757,25 @@ void WorkspacePicker::acceptSwitchToLocal() {
     m_result.path = path;
     m_result.workspacePath = path;
     m_result.label = m_current.label;
+    accept();
+}
+
+void WorkspacePicker::shareCurrentOnFleet() {
+    const QString source = currentPath();
+    if (source.isEmpty() || m_currentRemote) return;
+    QString err;
+    const QString dest = Locations::stageToFleetShare(source, QHostInfo::localHostName(), &err);
+    if (dest.isEmpty()) {
+        setMessage(err.isEmpty() ? tr("Could not share that folder on the fleet share.") : err, true);
+        m_shareFleet->setVisible(true);
+        return;
+    }
+    m_result = Result();
+    m_result.accepted = true;
+    m_result.locationId = QStringLiteral("fleet:share");
+    m_result.path = dest;
+    m_result.remotePath = dest;
+    m_result.workspacePath = dest;
+    m_result.label = tr("Fleet share");
     accept();
 }

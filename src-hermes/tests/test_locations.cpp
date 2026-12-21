@@ -573,6 +573,46 @@ private slots:
         QCOMPARE(dlg.portSpin()->value(), int(server.serverPort()));
     }
 
+    void fleetShareStagesLocalFolderForRemoteHost() {
+        const QString root = QDir(m_home).filePath(QStringLiteral("fleet-share"));
+        QVERIFY(QDir().mkpath(QDir(root).filePath(QStringLiteral("consiglio-shares"))));
+        QVERIFY(Locations::fleetShareAvailable());
+        bool seenFleet = false;
+        for (const Location &l : Locations::discover())
+            if (l.kind == QLatin1String("fleet")) seenFleet = true;
+        QVERIFY(seenFleet);
+
+        const QString src = QDir(m_home).filePath(QStringLiteral("workproj"));
+        write(QDir(src).filePath(QStringLiteral("note.txt")), QStringLiteral("hello fleet\n"));
+        write(QDir(src).filePath(QStringLiteral("sub/inner.txt")), QStringLiteral("inner\n"));
+
+        HostProfile remote;
+        remote.id = QStringLiteral("box");
+        remote.label = QStringLiteral("box");
+        remote.destination = QStringLiteral("deploy@box");
+
+        WorkspacePicker picker(remote, src);
+        picker.selectLocationById(QStringLiteral("place:Home"));
+        QVERIFY(picker.goToPath(src));
+        QVERIFY(!picker.shareFleetButton()->isHidden());
+        picker.shareFleetButton()->click();
+        QVERIFY(picker.result().accepted);
+        const QString dest = picker.result().workspacePath;
+        QVERIFY2(dest.startsWith(QDir(root).filePath(QStringLiteral("consiglio-shares")) + QLatin1Char('/')),
+                 qPrintable(dest));
+        QVERIFY(dest.endsWith(QStringLiteral("/workproj")));
+        QCOMPARE(read(QDir(dest).filePath(QStringLiteral("note.txt"))), QStringLiteral("hello fleet\n"));
+        QCOMPARE(read(QDir(dest).filePath(QStringLiteral("sub/inner.txt"))), QStringLiteral("inner\n"));
+
+        // Selecting the Fleet share location is native on every host.
+        WorkspacePicker fleetPicker(remote, src);
+        fleetPicker.selectLocationById(QStringLiteral("fleet:share"));
+        fleetPicker.chooseCurrent();
+        QVERIFY(fleetPicker.result().accepted);
+        QCOMPARE(fleetPicker.result().workspacePath,
+                 QDir(root).filePath(QStringLiteral("consiglio-shares")));
+    }
+
     // ── Workspace affinity rule ──────────────────────────────────────────
     void workspaceAffinityMatrix() {
         const HostProfile local = HostManager::localProfile();
